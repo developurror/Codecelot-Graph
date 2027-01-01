@@ -73,7 +73,8 @@ export type WebviewMessage =
   | { type: "stopLive" }
   | { type: "setBudget"; nodeId: string; budgetMillis: number }
   | { type: "requestDiff" }
-  | { type: "openDiff"; nodeId: string };
+  | { type: "openDiff"; nodeId: string }
+  | { type: "openMockEditor"; nodeId: string; inputName: string; jsonText: string };
 
 // Messages from the extension host to the webview.
 export type HostMessage =
@@ -83,4 +84,12 @@ export type HostMessage =
   | { type: "liveEvent"; nodeId: string; atMillis: number }
   | { type: "liveState"; running: boolean; note: string }
   | { type: "error"; message: string }
-  | { type: "diff"; diff: DiffState };
+  | { type: "diff"; diff: DiffState }
+  | {
+      type: "mockEditorSync";
+      nodeId: string;
+      inputName: string;
+      jsonText: string;
+      // Set when the editor text is not valid JSON yet.
+      error?: string;
+    };

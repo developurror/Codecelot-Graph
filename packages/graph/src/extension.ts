@@ -13,6 +13,7 @@ import {
   buildDiffState, mergeFileDiffs, parseUnifiedDiff, untrackedFileDiff,
   type FileDiff,
 } from "../../shared/src/diff.ts";
+import { checkMockJson, mockEditorKey } from "../../shared/src/mockJson.ts";
 import type { GraphIndex, HostMessage, WebviewMessage } from "../../shared/src/types.js";
 import { startLive, type LiveSession } from "./live.js";
 
@@ -29,6 +30,17 @@ let currentFiles: SourceFile[] = [];
 let liveSession: LiveSession | undefined;
 let errorDecoration: vscode.TextEditorDecorationType | undefined;
 let currentDiffFiles: FileDiff[] = [];
+
+// Open mock JSON editors, one per structured input. The document
+// object is tracked, not only its uri, so untitled save-as (which
+// retargets the same document to a file) keeps syncing.
+interface MockEditor {
+  nodeId: string;
+  inputName: string;
+  document: vscode.TextDocument;
+  syncTimer: ReturnType<typeof setTimeout> | undefined;
+}
+const mockEditors = new Map<string, MockEditor>();
 
 // Read workspace source files for indexing.
 async function readWorkspaceFiles(): Promise<SourceFile[]> {
@@ -200,6 +212,61 @@ async function revealNode(nodeId: string): Promise<vscode.TextEditor | undefined
   return editor;
 }
 
+// Send one mock editor's current text back to the webview.
+// Invalid JSON travels with its error; the panel notes it and
+// Run probe blocks, same as invalid JSON typed in the panel.
+function syncMockEditor(entry: MockEditor): void {
+  const check = checkMockJson(entry.document.getText());
+  post({
+    type: "mockEditorSync",
+    nodeId: entry.nodeId,
+    inputName: entry.inputName,
+    jsonText: entry.document.getText(),
+    error: check.valid ? undefined : check.error,
+  });
+}
+
+// Find the tracked mock editor for a document, if any.
+function mockEditorFor(document: vscode.TextDocument): MockEditor | undefined {
+  for (const entry of mockEditors.values()) {
+    if (entry.document === document
+      || entry.document.uri.toString() === document.uri.toString()) {
+      entry.document = document; // follow untitled save-as retargeting
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+// Open one structured mock as preformatted JSON in VS Code's own
+// editor, beside the graph, focus in the editor for typing.
+// Reopening the same input reveals its document instead of duplicating.
+async function openMockEditor(
+  nodeId: string, inputName: string, jsonText: string,
+): Promise<void> {
+  const key = mockEditorKey(nodeId, inputName);
+  const existing = mockEditors.get(key);
+  if (existing && !existing.document.isClosed) {
+    await vscode.window.showTextDocument(existing.document, {
+      preview: false,
+      viewColumn: codeColumn(),
+      preserveFocus: false,
+    });
+    return;
+  }
+  const check = checkMockJson(jsonText);
+  const document = await vscode.workspace.openTextDocument({
+    language: "json",
+    content: check.text,
+  });
+  mockEditors.set(key, { nodeId, inputName, document, syncTimer: undefined });
+  await vscode.window.showTextDocument(document, {
+    preview: false,
+    viewColumn: codeColumn(),
+    preserveFocus: false,
+  });
+}
+
 // Mark error lines in the editor for Debug mode.
 async function markErrorLines(nodeId: string): Promise<void> {
   const node = currentIndex?.nodes.find((candidate) => candidate.id === nodeId);
@@ -276,6 +343,9 @@ async function handleMessage(
     case "openDiff":
       await openNodeDiff(message.nodeId);
       break;
+    case "openMockEditor":
+      await openMockEditor(message.nodeId, message.inputName, message.jsonText);
+      break;
     case "setBudget": {
       const budgets = context.workspaceState.get<Record<string, number>>("budgets", {});
       budgets[message.nodeId] = message.budgetMillis;
@@ -339,8 +409,25 @@ export function activate(context: vscode.ExtensionContext): void {
       { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.commands.registerCommand("codecelotGraph.open", () => openPanel(context)),
     vscode.commands.registerCommand("codecelotGraph.refresh", () => refreshIndex(context)),
-    vscode.workspace.onDidSaveTextDocument(() => {
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      const entry = mockEditorFor(document);
+      if (entry) syncMockEditor(entry);
       if (graphOpen()) void refreshIndex(context);
+    }),
+    // Live-sync mock editor edits back to the panel, debounced so
+    // the form view follows without a message per keystroke.
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      const entry = mockEditorFor(event.document);
+      if (!entry) return;
+      if (entry.syncTimer) clearTimeout(entry.syncTimer);
+      entry.syncTimer = setTimeout(() => syncMockEditor(entry), 400);
+    }),
+    vscode.workspace.onDidCloseTextDocument((document) => {
+      const entry = mockEditorFor(document);
+      if (!entry) return;
+      if (entry.syncTimer) clearTimeout(entry.syncTimer);
+      syncMockEditor(entry);
+      mockEditors.delete(mockEditorKey(entry.nodeId, entry.inputName));
     }),
     vscode.window.onDidChangeTextEditorSelection((event) => {
       if (!graphOpen() || !currentIndex) return;

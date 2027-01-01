@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { indexFiles } from "../../shared/src/indexer.ts";
 import { parseMockValue, runProbe } from "../../shared/src/probe.ts";
+import { checkMockJson, mockEditorKey } from "../../shared/src/mockJson.ts";
 
 const files = [
   {
@@ -447,4 +448,19 @@ test("stripTypes removes destructured parameter annotations", () => {
   assert.equal(
     stripTypes("const x = f({ a: 1, b: 2 });").trim(),
     "const x = f({ a: 1, b: 2 });");
+});
+
+test("checkMockJson pretty-prints valid JSON and keeps invalid text", () => {
+  const good = checkMockJson('{"id":1,"tags":["cat"]}');
+  assert.equal(good.valid, true);
+  assert.equal(good.text, '{\n  "id": 1,\n  "tags": [\n    "cat"\n  ]\n}\n');
+  const bad = checkMockJson('{"id": }');
+  assert.equal(bad.valid, false);
+  assert.equal(bad.text, '{"id": }');
+  assert.ok(bad.error && bad.error.length > 0);
+});
+
+test("mockEditorKey separates node and input names", () => {
+  assert.notEqual(mockEditorKey("a:b", "c"), mockEditorKey("a", "b:c"));
+  assert.equal(mockEditorKey("n1", "post"), mockEditorKey("n1", "post"));
 });
