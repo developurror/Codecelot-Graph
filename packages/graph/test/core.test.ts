@@ -129,3 +129,217 @@ test("mock bare value for array type wraps into one element", () => {
   assert.deepEqual(parseMockValue("cat!", "string[]"), ["cat!"]);
   assert.deepEqual(parseMockValue("[a, b]", "string[]"), ["a", "b"]);
 });
+
+// --- Structured probe mocks: named types expand to JSON templates ---
+
+const postFiles = [
+  {
+    path: "server/src/schema.ts",
+    text: `export interface DbAuthor { id: number; username: string }
+export interface DbPost {
+  id: number;
+  title: string;
+  imagePath: string | null;
+  commentsAllowed: boolean;
+  createdAt: Date;
+  author: DbAuthor;
+  tags: string[];
+  score?: number;
+}`,
+  },
+  {
+    path: "server/src/db.ts",
+    text: `import type { DbPost } from "./schema.ts";
+export function toPostCard(post: DbPost) {
+  return { id: post.id, title: post.title, author: post.author.username,
+    tags: post.tags.join(","), created: post.createdAt };
+}
+export function toPostCards(postRows: DbPost[]) {
+  return postRows.map((post) => toPostCard(post));
+}
+export function mystery(thing: NotDeclared) { return thing; }`,
+  },
+];
+
+test("index resolves DbPost into a structured mock template", () => {
+  const index = indexFiles(postFiles);
+  const node = index.nodes.find((candidate) => candidate.name === "toPostCard");
+  const input = node?.inputs[0];
+  assert.equal(input?.typeText, "DbPost");
+  assert.ok(input?.mockTemplate);
+  const template = JSON.parse(input.mockTemplate);
+  assert.deepEqual(template, {
+    id: 0,
+    title: "",
+    imagePath: "",
+    commentsAllowed: false,
+    createdAt: "2027-01-01T00:00:00.000Z",
+    author: { id: 0, username: "" },
+    tags: [],
+    score: 0,
+  });
+  assert.ok(input?.mockNote?.includes("server/src/schema.ts"));
+  // Array of a named type templates one element.
+  const rows = index.nodes.find((candidate) => candidate.name === "toPostCards");
+  const rowsTemplate = JSON.parse(rows?.inputs[0].mockTemplate ?? "null");
+  assert.equal(Array.isArray(rowsTemplate), true);
+  assert.equal(rowsTemplate[0].author.username, "");
+  // Unknown types stay honest: editable JSON plus a plain note.
+  const mystery = index.nodes.find((candidate) => candidate.name === "mystery");
+  assert.equal(mystery?.inputs[0].mockTemplate, "{}");
+  assert.ok(mystery?.inputs[0].mockNote?.includes("NotDeclared not found"));
+});
+
+test("probe runs with an edited object mock", async () => {
+  const index = indexFiles(postFiles);
+  const node = index.nodes.find((candidate) => candidate.name === "toPostCard");
+  assert.ok(node);
+  const mock = JSON.parse(node.inputs[0].mockTemplate ?? "{}");
+  mock.id = 7;
+  mock.title = "Cat post";
+  mock.author.username = "semy";
+  mock.tags = ["cat", "palette"];
+  const result = await runProbe(postFiles, index, node.id, {
+    post: JSON.stringify(mock),
+  });
+  assert.equal(result.errorText, undefined);
+  assert.ok(result.returnText?.includes('"id":7'));
+  assert.ok(result.returnText?.includes('"author":"semy"'));
+  assert.ok(result.returnText?.includes('"tags":"cat,palette"'));
+});
+
+// --- stripTypes: the forms behind "Missing initializer" ---
+
+import { stripTypes } from "../../shared/src/probe.ts";
+
+test("stripTypes handles annotations the old regex left behind", () => {
+  const cases: Array<[string, string]> = [
+    ["const x: Record<'a', number> = { a: 1 };", "const x = { a: 1 };"],
+    ["const { a, b }: SomeType = obj;", "const { a, b } = obj;"],
+    ["let db!: Database;", "let db;"],
+    ["const rows = db.select<{ id: number }>().from(users);",
+      "const rows = db.select().from(users);"],
+    ["const cfg = load() as { port: number };", "const cfg = load();"],
+    ["const cfg = load() satisfies Config;", "const cfg = load();"],
+    ["const handler: (req: Request) => Response = (req) => ok(req);",
+      "const handler = (req) => ok(req);"],
+    ["function getUserById(id: number): DbUser | null { return db.get(id); }",
+      "function getUserById(id) { return db.get(id); }"],
+    ["const fn = (post: DbPost): string => post.title;",
+      "const fn = (post) => post.title;"],
+    ["const pair: [string, number] = ['a', 1];", "const pair = ['a', 1];"],
+    ["let a: string, b: number = 2;", "let a, b = 2;"],
+    ["const x = f({ a: 1, b: 2 });", "const x = f({ a: 1, b: 2 });"],
+    ["enum Dir { Up, Down = 5, Left }",
+      "const Dir = { Up: 0, Down: 5, Left: 6 };"],
+  ];
+  for (const [source, expected] of cases) {
+    assert.equal(stripTypes(source).trim(), expected, source);
+  }
+  const classOut = stripTypes(
+    "class Repo {\n  private db: Db;\n  count: number = 0;\n  get(id: number): Row { return this.db.get(id)!; }\n}");
+  assert.ok(!classOut.includes(": Db"), classOut);
+  assert.ok(!classOut.includes(": number"), classOut);
+  assert.ok(!classOut.includes(": Row"), classOut);
+});
+
+test("probe runs db-shaped code with typed declarations", async () => {
+  const files = [
+    {
+      path: "server/src/db.ts",
+      text: `import { drizzle } from "drizzle-orm/better-sqlite3";
+import * as schema from "./schema.ts";
+type DbUser = typeof schema.users.$inferSelect;
+const sqlite: { pragma: (text: string) => void } = makeSqlite();
+export const db: ReturnType<typeof drizzle> = drizzle(sqlite, { schema });
+const cache: Record<string, DbUser> = {};
+export function getUserById(id: number): DbUser | null {
+  const rows = db.select<{ id: number }>().from(schema.users);
+  const { length }: { length: number } = rows;
+  return cache[String(id)] ?? (length ? rows[0] : null);
+}
+function makeSqlite() { return { pragma: (_text: string) => {} }; }`,
+    },
+    {
+      path: "server/src/schema.ts",
+      text: `export const users = { id: "id" };`,
+    },
+  ];
+  const index = indexFiles(files);
+  const node = index.nodes.find((candidate) => candidate.name === "getUserById");
+  assert.ok(node);
+  const result = await runProbe(files, index, node.id, { id: "3" });
+  assert.equal(result.errorText, undefined, result.errorText);
+  assert.ok(result.returnText?.includes("drizzle-orm/better-sqlite3"));
+});
+
+// --- Diff parsing and node mapping ---
+
+import {
+  buildDiffState, mapDiffToNodes, mergeFileDiffs, parseUnifiedDiff,
+  untrackedFileDiff,
+} from "../../shared/src/diff.ts";
+
+const sampleDiff = `diff --git a/server/src/db.ts b/server/src/db.ts
+index 1111111..2222222 100644
+--- a/server/src/db.ts
++++ b/server/src/db.ts
+@@ -50,3 +50,4 @@ export function setTagsForPost
+ const a = 1;
+-const b = 2;
++const b = 3;
++const c = 4;
+ const d = 5;
+@@ -151,2 +152,2 @@ export function toPostCard
+-  return old;
++  return fresh;
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1 +1,2 @@
+ # Title
++New line
+`;
+
+test("parseUnifiedDiff counts lines and ranges per file", () => {
+  const diffs = parseUnifiedDiff(sampleDiff);
+  assert.equal(diffs.length, 2);
+  const db = diffs[0];
+  assert.equal(db.file, "server/src/db.ts");
+  assert.equal(db.added, 3);
+  assert.equal(db.removed, 2);
+  assert.deepEqual(db.ranges, [
+    { startLine: 50, endLine: 53 },
+    { startLine: 152, endLine: 153 },
+  ]);
+  assert.equal(diffs[1].added, 1);
+});
+
+test("diff maps onto nodes with clipped ranges and counts", () => {
+  const index = indexFiles(postFiles);
+  const overlapDiff = `diff --git a/server/src/db.ts b/server/src/db.ts
+--- a/server/src/db.ts
++++ b/server/src/db.ts
+@@ -2,3 +2,4 @@
+ export function toPostCard(post: DbPost) {
+-  return { id: post.id };
++  return { id: post.id, title: post.title };
++  // extra
+ }
+`;
+  const diffs = mergeFileDiffs([
+    ...parseUnifiedDiff(overlapDiff),
+    untrackedFileDiff("server/src/new.ts", 4),
+  ]);
+  const nodes = mapDiffToNodes(index, diffs);
+  const card = Object.values(nodes).find((entry) =>
+    entry.file === "server/src/db.ts" && entry.changed);
+  assert.ok(card);
+  assert.ok(card.added >= 1);
+  const state = buildDiffState(index, diffs, true);
+  assert.equal(state.isGitRepo, true);
+  assert.equal(state.files.find((file) => file.untracked)?.added, 4);
+  const noRepo = buildDiffState(index, [], false, "Not a git repository.");
+  assert.equal(noRepo.isGitRepo, false);
+  assert.ok(Object.values(noRepo.nodes).every((entry) => !entry.changed));
+});

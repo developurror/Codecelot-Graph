@@ -4,9 +4,15 @@
 // Stable VS Code APIs only, so forks can run the same extension.
 
 import * as vscode from "vscode";
+import { execFile } from "node:child_process";
 import { readdirSync } from "node:fs";
+import * as path from "node:path";
 import { indexFiles, type SourceFile } from "../../shared/src/indexer.js";
 import { runProbe } from "../../shared/src/probe.js";
+import {
+  buildDiffState, mergeFileDiffs, parseUnifiedDiff, untrackedFileDiff,
+  type FileDiff,
+} from "../../shared/src/diff.ts";
 import type { GraphIndex, HostMessage, WebviewMessage } from "../../shared/src/types.js";
 import { startLive, type LiveSession } from "./live.js";
 
@@ -22,6 +28,7 @@ let currentIndex: GraphIndex | undefined;
 let currentFiles: SourceFile[] = [];
 let liveSession: LiveSession | undefined;
 let errorDecoration: vscode.TextEditorDecorationType | undefined;
+let currentDiffFiles: FileDiff[] = [];
 
 // Read workspace source files for indexing.
 async function readWorkspaceFiles(): Promise<SourceFile[]> {
@@ -55,6 +62,109 @@ async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
   currentIndex = indexFiles(currentFiles);
   const budgets = context.workspaceState.get<Record<string, number>>("budgets", {});
   post({ type: "index", index: currentIndex, budgets });
+  await refreshDiff();
+}
+
+// Run one git command in a folder; never throws.
+function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string }> {
+  return new Promise((resolve) => {
+    execFile("git", args, { cwd, maxBuffer: 16 * 1024 * 1024 },
+      (error, stdout) => resolve({ ok: !error, stdout: stdout ?? "" }));
+  });
+}
+
+// Read the working tree diff and map it onto the indexed nodes.
+// git diff HEAD covers staged and unstaged changes in one pass, so
+// counts never double; untracked files are added on top.
+async function refreshDiff(): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!folder || !currentIndex) return;
+  const root = folder.uri.fsPath;
+  const topLevel = await runGit(root, ["rev-parse", "--show-toplevel"]);
+  if (!topLevel.ok) {
+    currentDiffFiles = [];
+    post({
+      type: "diff",
+      diff: buildDiffState(currentIndex, [], false,
+        "Not a git repository. Diff mode needs git history to compare against."),
+    });
+    return;
+  }
+  const gitRoot = topLevel.stdout.trim();
+  // Paths in git output are relative to the git root; node paths are
+  // relative to the workspace folder. Convert, dropping outside files.
+  const prefix = path.relative(gitRoot, root).split(path.sep).join("/");
+  const toWorkspacePath = (file: string): string | undefined => {
+    if (!prefix) return file;
+    return file.startsWith(`${prefix}/`) ? file.slice(prefix.length + 1) : undefined;
+  };
+  const headDiff = await runGit(root, ["diff", "HEAD", "--no-color", "--unified=3"]);
+  let diffs: FileDiff[];
+  if (headDiff.ok) {
+    diffs = parseUnifiedDiff(headDiff.stdout);
+  } else {
+    // No commits yet: staged plus unstaged is the whole story.
+    const unstaged = await runGit(root, ["diff", "--no-color", "--unified=3"]);
+    const staged = await runGit(root, ["diff", "--cached", "--no-color", "--unified=3"]);
+    diffs = mergeFileDiffs([
+      ...parseUnifiedDiff(unstaged.stdout),
+      ...parseUnifiedDiff(staged.stdout),
+    ]);
+  }
+  diffs = diffs.flatMap((diff) => {
+    const file = toWorkspacePath(diff.file);
+    return file ? [{ ...diff, file }] : [];
+  });
+  // Untracked files: whole file counts as added.
+  const untracked = await runGit(root,
+    ["ls-files", "--others", "--exclude-standard"]);
+  if (untracked.ok) {
+    const names = untracked.stdout.split("\n").filter(Boolean).slice(0, 200);
+    for (const name of names) {
+      const file = toWorkspacePath(name);
+      if (!file) continue;
+      try {
+        const bytes = await vscode.workspace.fs.readFile(
+          vscode.Uri.joinPath(folder.uri, file));
+        const text = Buffer.from(bytes).toString("utf8");
+        if (text.includes("\u0000")) continue; // binary
+        const lineCount = text === "" ? 0 : text.split("\n").length
+          - (text.endsWith("\n") ? 1 : 0);
+        diffs.push(untrackedFileDiff(file, lineCount));
+      } catch {
+        // File vanished between listing and reading; skip it.
+      }
+    }
+  }
+  currentDiffFiles = mergeFileDiffs(diffs);
+  post({ type: "diff", diff: buildDiffState(currentIndex, currentDiffFiles, true) });
+}
+
+// Open the VS Code diff editor for a node's file, beside the graph.
+// Falls back to revealing the node when the git scheme is unavailable
+// (untracked file, fork without the git extension, ...).
+async function openNodeDiff(nodeId: string): Promise<void> {
+  const node = currentIndex?.nodes.find((candidate) => candidate.id === nodeId);
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!node || !folder) return;
+  const fileDiff = currentDiffFiles.find((diff) => diff.file === node.range.file);
+  if (!fileDiff || fileDiff.untracked) {
+    await revealNode(nodeId);
+    return;
+  }
+  const fileUri = vscode.Uri.joinPath(folder.uri, node.range.file);
+  const gitUri = fileUri.with({
+    scheme: "git",
+    query: JSON.stringify({ path: fileUri.fsPath, ref: "HEAD" }),
+  });
+  try {
+    await vscode.commands.executeCommand(
+      "vscode.diff", gitUri, fileUri,
+      `${node.range.file} (HEAD ↔ working tree)`,
+      { viewColumn: codeColumn(), preserveFocus: true });
+  } catch {
+    await revealNode(nodeId);
+  }
 }
 
 // Pick the editor column for code: an existing text editor group that
@@ -159,6 +269,12 @@ async function handleMessage(
     case "stopLive":
       liveSession?.stop();
       liveSession = undefined;
+      break;
+    case "requestDiff":
+      await refreshDiff();
+      break;
+    case "openDiff":
+      await openNodeDiff(message.nodeId);
       break;
     case "setBudget": {
       const budgets = context.workspaceState.get<Record<string, number>>("budgets", {});

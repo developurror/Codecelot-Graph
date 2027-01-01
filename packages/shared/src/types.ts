@@ -1,6 +1,10 @@
 // Shared shapes between the extension host, the webview, and the fence.
 // Plain data only, so every part can read and write the same records.
 
+import type { DiffState } from "./diff.js";
+
+export type { DiffState, FileDiff, NodeDiff, ChangedRange } from "./diff.js";
+
 export type Confidence = "resolved" | "guessed" | "unresolved";
 export type GraphMode = "edition" | "debug" | "performance" | "diff";
 
@@ -13,6 +17,11 @@ export interface SourceRange {
 export interface BlockInput {
   name: string;
   typeText: string; // as written in the signature, "unknown" when absent
+  // Editable JSON mock for structured types (DbPost, Colour[], ...),
+  // resolved from interface/type declarations in the workspace.
+  mockTemplate?: string;
+  // Where the type resolved from, or that it could not be found.
+  mockNote?: string;
 }
 
 export interface GraphNode {
@@ -62,7 +71,9 @@ export type WebviewMessage =
   | { type: "probe"; nodeId: string; inputs: Record<string, string> }
   | { type: "startLive" }
   | { type: "stopLive" }
-  | { type: "setBudget"; nodeId: string; budgetMillis: number };
+  | { type: "setBudget"; nodeId: string; budgetMillis: number }
+  | { type: "requestDiff" }
+  | { type: "openDiff"; nodeId: string };
 
 // Messages from the extension host to the webview.
 export type HostMessage =
@@ -71,4 +82,5 @@ export type HostMessage =
   | { type: "probeResult"; result: ProbeResult }
   | { type: "liveEvent"; nodeId: string; atMillis: number }
   | { type: "liveState"; running: boolean; note: string }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+  | { type: "diff"; diff: DiffState };

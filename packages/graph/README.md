@@ -20,12 +20,17 @@ Both surfaces show the same graph and stay in sync.
   highlight red.
 - **Performance** — call count and self time per node, with a budget
   you set per node. Over-budget nodes are flagged.
-- **Diff** — card labels for now; full visual diff is planned.
+- **Diff** — changed nodes show added/removed line counts from
+  `git diff HEAD` plus untracked files. Clicking a node opens the
+  VS Code diff editor for its file and a summary panel, no probe.
 
 ## Probe
 
 Select a node to open the probe panel.
 Inputs come from the function signature, with types shown.
+Structured types (a `DbPost` parameter, say) resolve against the
+interface or type alias in your workspace and open as an editable
+JSON mock with the real field names and guessed values.
 Edit the mock values, run the probe, and see values, call counts, and
 time per node in the chain.
 Probe code runs in a sandbox with no file, network, or process access.

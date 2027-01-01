@@ -22,13 +22,34 @@ function defaultValue(typeText: string): string {
 
 export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
+  const [formError, setFormError] = useState("");
 
-  // Reset the form when another node is selected.
+  // Reset the form when another node is selected. Structured types
+  // start from the resolved JSON template for that type.
   useEffect(() => {
     const next: Record<string, string> = {};
-    for (const input of node.inputs) next[input.name] = defaultValue(input.typeText);
+    for (const input of node.inputs) {
+      next[input.name] = input.mockTemplate ?? defaultValue(input.typeText);
+    }
     setValues(next);
+    setFormError("");
   }, [node]);
+
+  // Structured fields must hold valid JSON before the probe runs.
+  const run = () => {
+    for (const input of node.inputs) {
+      if (input.mockTemplate === undefined) continue;
+      try {
+        JSON.parse(values[input.name] ?? "");
+      } catch (error) {
+        setFormError(
+          `${input.name}: JSON is not valid — ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+    }
+    setFormError("");
+    onRun(node.id, values);
+  };
 
   const ownResult = result;
 
@@ -58,7 +79,23 @@ export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }:
           <span className="probe-field-name">
             {input.name} <span className="probe-field-type">{input.typeText}</span>
           </span>
-          {input.typeText === "boolean" ? (
+          {input.mockTemplate !== undefined ? (
+            <>
+              <textarea
+                className="probe-json"
+                rows={Math.min(16, (values[input.name] ?? "").split("\n").length + 1)}
+                value={values[input.name] ?? ""}
+                spellCheck={false}
+                title="Structured mock as JSON. Edit the values, keep the field names."
+                onChange={(event) =>
+                  setValues((old) => ({ ...old, [input.name]: event.target.value }))
+                }
+              />
+              {input.mockNote && (
+                <span className="probe-field-note">{input.mockNote}</span>
+              )}
+            </>
+          ) : input.typeText === "boolean" ? (
             <select
               value={values[input.name] ?? "false"}
               onChange={(event) =>
@@ -80,10 +117,15 @@ export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }:
           )}
         </label>
       ))}
+      {formError && (
+        <div className="probe-error" role="alert">
+          <span className="codicon codicon-error" aria-hidden="true" /> {formError}
+        </div>
+      )}
       <button
         className="primary-button"
         title="Run this node with the inputs above"
-        onClick={() => onRun(node.id, values)}
+        onClick={run}
       >
         <span className="codicon codicon-debug-start" aria-hidden="true" /> Run probe
       </button>

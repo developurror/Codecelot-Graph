@@ -1,6 +1,8 @@
 // One node on the canvas. Card content changes with the current mode.
 // External nodes render as a dashed circle instead of a card.
-import type { GraphMode, GraphNode, NodeRunResult } from "../../../../shared/src/types";
+import type {
+  GraphMode, GraphNode, NodeDiff, NodeRunResult,
+} from "../../../../shared/src/types";
 import { NODE_HEIGHT, NODE_WIDTH } from "../layout";
 
 interface Props {
@@ -10,6 +12,7 @@ interface Props {
   mode: GraphMode;
   calleeNames: string[];
   run: NodeRunResult | undefined;
+  diff: NodeDiff | undefined;
   budgetMillis: number | undefined;
   selected: boolean;
   highlighted: boolean;
@@ -97,7 +100,7 @@ export function NodeCard(props: Props) {
         {mode === "edition" && <EditionBody {...props} />}
         {mode === "debug" && <DebugBody run={run} lit={props.lit} />}
         {mode === "performance" && <PerformanceBody {...props} overBudget={overBudget} />}
-        {mode === "diff" && <div className="node-line node-muted">unchanged</div>}
+        {mode === "diff" && <DiffBody diff={props.diff} />}
       </div>
     </div>
   );
@@ -183,5 +186,18 @@ function PerformanceBody(props: Props & { overBudget: boolean }) {
         ms
       </label>
     </>
+  );
+}
+
+// Diff: changed or not, with added/removed line counts in the node.
+function DiffBody({ diff }: { diff: NodeDiff | undefined }) {
+  if (!diff) return <div className="node-line node-muted">no diff data</div>;
+  if (!diff.changed) return <div className="node-line node-muted">unchanged</div>;
+  return (
+    <div className="node-line" title="Lines added and removed inside this node">
+      <span className="diff-changed">changed</span>{" "}
+      <span className="diff-added">+{diff.added}</span>{" "}
+      <span className="diff-removed">−{diff.removed}</span>
+    </div>
   );
 }

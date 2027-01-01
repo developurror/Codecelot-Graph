@@ -1,6 +1,6 @@
 // Demo data for previewing outside VS Code (plain browser / vite dev).
 // It mirrors a palette app's export chain: one entry, callees, one external.
-import type { GraphIndex, ProbeResult } from "../../../shared/src/types";
+import type { DiffState, GraphIndex, ProbeResult } from "../../../shared/src/types";
 import { callOrder } from "./layout";
 
 export const demoIndex: GraphIndex = {
@@ -14,7 +14,14 @@ export const demoIndex: GraphIndex = {
       range: { file: "src/export.ts", startLine: 12, endLine: 38 },
       entryPoint: true,
       inputs: [
-        { name: "palette", typeText: "Palette" },
+        {
+          name: "palette",
+          typeText: "Palette",
+          mockTemplate: JSON.stringify(
+            { id: 0, title: "", colors: [], createdAt: "2027-01-01T00:00:00.000Z" },
+            null, 2),
+          mockNote: "Palette from src/types.ts",
+        },
         { name: "format", typeText: "string" },
         { name: "minify", typeText: "boolean" },
       ],
@@ -117,3 +124,21 @@ export function demoProbeResult(entryNodeId: string): ProbeResult {
   }));
   return { entryNodeId, results, returnText: '"palette.css"' };
 }
+
+// A made-up diff so Diff mode cards have something to show in demo.
+export const demoDiff: DiffState = {
+  isGitRepo: true,
+  files: [
+    {
+      file: "src/colors.ts", added: 6, removed: 2, untracked: false,
+      ranges: [{ startLine: 18, endLine: 24 }],
+    },
+  ],
+  nodes: {
+    normalizeColors: {
+      nodeId: "normalizeColors", file: "src/colors.ts",
+      changed: true, added: 6, removed: 2,
+      ranges: [{ startLine: 18, endLine: 24 }],
+    },
+  },
+};
