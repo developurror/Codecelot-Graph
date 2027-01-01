@@ -50,26 +50,44 @@ async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
   post({ type: "index", index: currentIndex, budgets });
 }
 
-// Reveal a node's definition in the editor.
-async function revealNode(nodeId: string): Promise<void> {
+// Pick the editor column for code: an existing text editor group that
+// is not the graph panel's group, else the first column. Code never
+// opens inside the graph's own group, so the panel and probe stay put.
+function codeColumn(): vscode.ViewColumn {
+  const panelColumn = panel?.viewColumn;
+  const other = vscode.window.visibleTextEditors.find(
+    (editor) => editor.viewColumn !== undefined && editor.viewColumn !== panelColumn);
+  if (other?.viewColumn) return other.viewColumn;
+  return panelColumn === vscode.ViewColumn.One
+    ? vscode.ViewColumn.Two
+    : vscode.ViewColumn.One;
+}
+
+// Reveal a node's definition in the editor beside the graph.
+// Focus stays on the graph so the probe menu is not lost.
+async function revealNode(nodeId: string): Promise<vscode.TextEditor | undefined> {
   const node = currentIndex?.nodes.find((candidate) => candidate.id === nodeId);
   const folder = vscode.workspace.workspaceFolders?.[0];
-  if (!node || !folder) return;
+  if (!node || !folder) return undefined;
   const uri = vscode.Uri.joinPath(folder.uri, node.range.file);
   const document = await vscode.workspace.openTextDocument(uri);
-  const editor = await vscode.window.showTextDocument(document, { preview: false });
+  const editor = await vscode.window.showTextDocument(document, {
+    preview: false,
+    viewColumn: codeColumn(),
+    preserveFocus: true,
+  });
   const range = new vscode.Range(
     node.range.startLine - 1, 0, node.range.endLine - 1, 0);
   editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
   editor.selection = new vscode.Selection(range.start, range.start);
+  return editor;
 }
 
 // Mark error lines in the editor for Debug mode.
 async function markErrorLines(nodeId: string): Promise<void> {
   const node = currentIndex?.nodes.find((candidate) => candidate.id === nodeId);
   if (!node) return;
-  await revealNode(nodeId);
-  const editor = vscode.window.activeTextEditor;
+  const editor = await revealNode(nodeId);
   if (!editor || !errorDecoration) return;
   const range = new vscode.Range(
     node.range.startLine - 1, 0, node.range.endLine - 1, 0);
