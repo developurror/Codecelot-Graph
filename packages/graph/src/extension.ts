@@ -16,8 +16,11 @@ import {
 } from "../../shared/src/diff.ts";
 import { checkMockJson, mockEditorKey } from "../../shared/src/mockJson.ts";
 import type {
-  GraphIndex, HostMessage, SavedLayouts, WebviewMessage,
+  GraphIndex, GraphSettings, HostMessage, SavedLayouts, WebviewMessage,
 } from "../../shared/src/types.js";
+import {
+  normalizeSettings, validateSetting,
+} from "../../shared/src/settings.ts";
 import { startLive, startLiveAttach, type LiveSession } from "./live.js";
 import {
   inspectorListHasTarget, parseAttachUrl,
@@ -116,6 +119,27 @@ function post(message: HostMessage): void {
   void sidebarView?.webview.postMessage(message);
 }
 
+// Current settings: workspace configuration, with the older
+// workspaceState grid preference as fallback until it is written
+// to configuration from the Settings tab.
+function readSettings(context: vscode.ExtensionContext): GraphSettings {
+  const config = vscode.workspace.getConfiguration("codecelotGraph");
+  const raw: Record<string, unknown> = {};
+  for (const key of [
+    "gridOn", "hideFilteredDefault", "liveRunSource", "liveComposeFile",
+    "liveComposeService", "livePackageScript", "liveCommand",
+    "liveAttachUrl", "probeTimeoutMs", "mockDefaultView",
+  ]) {
+    const inspected = config.inspect(key);
+    const value = inspected?.workspaceValue ?? inspected?.globalValue;
+    if (value !== undefined) raw[key] = value;
+  }
+  if (raw.gridOn === undefined) {
+    raw.gridOn = context.workspaceState.get<boolean>("gridOn", true);
+  }
+  return normalizeSettings(raw);
+}
+
 // True when the graph is visible somewhere (panel or sidebar).
 function graphOpen(): boolean {
   return panel !== undefined || sidebarView !== undefined;
@@ -142,8 +166,11 @@ async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
   }
   const budgets = context.workspaceState.get<Record<string, number>>("budgets", {});
   const layouts = context.workspaceState.get<SavedLayouts>("layouts", {});
-  const gridOn = context.workspaceState.get<boolean>("gridOn", true);
-  post({ type: "index", index: currentIndex, budgets, layouts, gridOn });
+  const settings = readSettings(context);
+  post({
+    type: "index", index: currentIndex, budgets, layouts,
+    gridOn: settings.gridOn, settings,
+  });
   await refreshDiff();
 }
 
@@ -913,6 +940,32 @@ async function startLiveChosen(
   await runChoice(picked.choice);
 }
 
+// Validate and persist one setting from the Settings tab into
+// workspace configuration, then broadcast the full settings so
+// panel and sidebar agree. Invalid pairs are refused plainly.
+async function applySetting(
+  context: vscode.ExtensionContext, key: string, value: unknown,
+): Promise<void> {
+  const valid = validateSetting(key, value);
+  if (!valid) {
+    post({
+      type: "error",
+      message: `Codecelot Graph: setting "${key}" was not accepted.`,
+    });
+    post({ type: "settingsChanged", settings: readSettings(context) });
+    return;
+  }
+  const config = vscode.workspace.getConfiguration("codecelotGraph");
+  await config.update(
+    valid.key, valid.value, vscode.ConfigurationTarget.Workspace);
+  if (valid.key === "gridOn") {
+    await context.workspaceState.update("gridOn", valid.value);
+  }
+  const settings = readSettings(context);
+  post({ type: "settingsChanged", settings });
+  post({ type: "gridChanged", gridOn: settings.gridOn });
+}
+
 // Handle one message coming from the webview. Failures are reported
 // to the webview as an error message, never an unhandled rejection
 // that leaves the panel silently stale.
@@ -957,7 +1010,8 @@ async function handleMessageInner(
       // and only the latest result reaches the webview.
       const sequence = ++probeSequence;
       const result = await probeClient.run(
-        currentFiles, currentIndex, message.nodeId, message.inputs);
+        currentFiles, currentIndex, message.nodeId, message.inputs,
+        readSettings(context).probeTimeoutMs);
       if (sequence !== probeSequence) break;
       post({ type: "probeResult", result });
       const failed = result.results.find((entry) => entry.status === "error");
@@ -1042,9 +1096,11 @@ async function handleMessageInner(
       break;
     }
     case "setGrid": {
-      // Dotted grid + snap preference, shared by panel and sidebar.
-      await context.workspaceState.update("gridOn", message.gridOn);
-      post({ type: "gridChanged", gridOn: message.gridOn });
+      await applySetting(context, "gridOn", message.gridOn);
+      break;
+    }
+    case "updateSetting": {
+      await applySetting(context, message.key, message.value);
       break;
     }
     case "setBudget": {
@@ -1120,6 +1176,11 @@ export function activate(context: vscode.ExtensionContext): void {
             error instanceof Error ? error.message : String(error)}`,
         });
       });
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("codecelotGraph") && graphOpen()) {
+        post({ type: "settingsChanged", settings: readSettings(context) });
+      }
     }),
     vscode.workspace.onDidSaveTextDocument((document) => {
       const entry = mockEditorFor(document);

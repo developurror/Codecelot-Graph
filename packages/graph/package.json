@@ -101,6 +101,32 @@
           "type": "string",
           "default": "",
           "description": "Compose service Start live runs with a temporary inspector override. Empty asks when there are several services."
+        },
+        "codecelotGraph.gridOn": {
+          "type": "boolean",
+          "default": true,
+          "description": "Dotted grid behind the graph; dragged nodes snap to it."
+        },
+        "codecelotGraph.hideFilteredDefault": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hide filtered-out nodes by default instead of dimming them."
+        },
+        "codecelotGraph.probeTimeoutMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 500,
+          "maximum": 60000,
+          "description": "Probe worker deadline in milliseconds."
+        },
+        "codecelotGraph.mockDefaultView": {
+          "type": "string",
+          "enum": [
+            "form",
+            "json"
+          ],
+          "default": "form",
+          "description": "Structured probe inputs open as a generated form or as JSON."
         }
       }
     }

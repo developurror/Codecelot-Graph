@@ -23,6 +23,13 @@ Both surfaces show the same graph and stay in sync.
 - **Diff** — changed nodes show added/removed line counts from
   `git diff HEAD` plus untracked files. Clicking a node opens the
   VS Code diff editor for its file and a summary panel, no probe.
+- **Settings** — grid, hide-filtered default, live run starting
+  point, and probe options. Changes write workspace configuration
+  (`codecelotGraph.*`) and apply immediately.
+
+Feedback (live state, armed counts, errors) appears as a dismissible
+toast at the bottom of the graph view; info toasts expire on their
+own, errors stay until dismissed.
 
 ## Probe
 

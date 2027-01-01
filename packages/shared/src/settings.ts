@@ -1,0 +1,82 @@
+// Graph settings shared by host and webview. One shape, validated
+// in one place, so the Settings tab cannot write values the host
+// would not accept from settings.json either.
+
+export interface GraphSettings {
+  gridOn: boolean;
+  hideFilteredDefault: boolean;
+  liveRunSource: "auto" | "package" | "compose" | "command";
+  liveComposeFile: string;
+  liveComposeService: string;
+  livePackageScript: string;
+  liveCommand: string;
+  liveAttachUrl: string;
+  probeTimeoutMs: number;
+  mockDefaultView: "form" | "json";
+}
+
+export const DEFAULT_SETTINGS: GraphSettings = {
+  gridOn: true,
+  hideFilteredDefault: true,
+  liveRunSource: "auto",
+  liveComposeFile: "",
+  liveComposeService: "",
+  livePackageScript: "",
+  liveCommand: "node src/server.ts",
+  liveAttachUrl: "http://127.0.0.1:9229",
+  probeTimeoutMs: 5000,
+  mockDefaultView: "form",
+};
+
+export const PROBE_TIMEOUT_MIN_MS = 500;
+export const PROBE_TIMEOUT_MAX_MS = 60000;
+
+const STRING_KEYS = [
+  "liveComposeFile", "liveComposeService", "livePackageScript",
+  "liveCommand", "liveAttachUrl",
+] as const;
+
+// Validate one setting update from the webview. Returns the value
+// to store, or undefined when the key/value pair is not accepted.
+export function validateSetting(
+  key: string, value: unknown,
+): { key: keyof GraphSettings; value: GraphSettings[keyof GraphSettings] } | undefined {
+  switch (key) {
+    case "gridOn":
+    case "hideFilteredDefault":
+      return typeof value === "boolean" ? { key, value } : undefined;
+    case "liveRunSource":
+      return value === "auto" || value === "package"
+        || value === "compose" || value === "command"
+        ? { key, value } : undefined;
+    case "mockDefaultView":
+      return value === "form" || value === "json"
+        ? { key, value } : undefined;
+    case "probeTimeoutMs": {
+      if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+      const clamped = Math.min(
+        PROBE_TIMEOUT_MAX_MS, Math.max(PROBE_TIMEOUT_MIN_MS, Math.round(value)));
+      return { key, value: clamped };
+    }
+    default:
+      if ((STRING_KEYS as readonly string[]).includes(key)
+        && typeof value === "string" && value.length <= 500) {
+        return { key: key as keyof GraphSettings, value };
+      }
+      return undefined;
+  }
+}
+
+// Merge raw config values over the defaults, dropping anything
+// invalid instead of trusting settings.json blindly.
+export function normalizeSettings(raw: Partial<Record<string, unknown>>): GraphSettings {
+  const settings = { ...DEFAULT_SETTINGS };
+  for (const key of Object.keys(DEFAULT_SETTINGS)) {
+    if (!(key in raw)) continue;
+    const valid = validateSetting(key, raw[key]);
+    if (valid) {
+      (settings as Record<string, unknown>)[valid.key] = valid.value;
+    }
+  }
+  return settings;
+}

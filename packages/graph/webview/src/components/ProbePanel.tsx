@@ -22,6 +22,7 @@ interface Props {
   // Opens this input's JSON in VS Code's own editor; absent in demo mode.
   onOpenMockEditor?: (nodeId: string, inputName: string, jsonText: string) => void;
   mockSync?: MockEditorSync | null;
+  mockDefaultView?: "form" | "json";
 }
 
 // Sensible starting text for a field, based on its written type.
@@ -201,6 +202,7 @@ function StructuredMock({ text, note, editorError, viewMode, onViewMode, onText,
 
 export function ProbePanel({
   node, result, nodeName, onRun, onSelect, onClose, onOpenMockEditor, mockSync,
+  mockDefaultView = "form",
 }: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState("");
@@ -286,7 +288,7 @@ export function ProbePanel({
               onOpenEditor={onOpenMockEditor
                 ? () => onOpenMockEditor(node.id, input.name, values[input.name] ?? "")
                 : undefined}
-              viewMode={viewModes[input.name] ?? "form"}
+              viewMode={viewModes[input.name] ?? mockDefaultView}
               onViewMode={(mode) =>
                 setViewModes((old) => ({ ...old, [input.name]: mode }))}
               onText={(text) =>

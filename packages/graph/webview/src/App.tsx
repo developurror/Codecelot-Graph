@@ -6,6 +6,7 @@ import type {
   DiffState,
   GraphIndex,
   GraphMode,
+  GraphSettings,
   HostMessage,
   NodeRunResult,
   ProbeResult,
@@ -17,6 +18,8 @@ import {
 } from "../../../shared/src/scope";
 import { NodeCard } from "./components/NodeCard";
 import { DiffPanel } from "./components/DiffPanel";
+import { SettingsPanel } from "./components/SettingsPanel";
+import { DEFAULT_SETTINGS } from "../../../shared/src/settings";
 import { ProbePanel, type MockEditorSync } from "./components/ProbePanel";
 import { demoBudgets, demoDiff, demoIndex, demoProbeResult } from "./demo";
 import {
@@ -45,6 +48,10 @@ export default function App() {
   const [layouts, setLayouts] = useState<SavedLayouts>({});
   const [scope, setScope] = useState<Scope>({ level: "app" });
   const [mode, setMode] = useState<GraphMode>("edition");
+  // Settings is a tab on the same hierarchy as the graph modes;
+  // it replaces the canvas, the mode underneath stays selected.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settings, setSettings] = useState<GraphSettings>(DEFAULT_SETTINGS);
   const [search, setSearch] = useState("");
   const [hideFiltered, setHideFiltered] = useState(true);
   const [gridOn, setGridOn] = useState(true);
@@ -56,8 +63,23 @@ export default function App() {
   const [diffState, setDiffState] = useState<DiffState | undefined>(
     isDemo ? demoDiff : undefined);
   const [liveRunning, setLiveRunning] = useState(false);
-  const [liveNote, setLiveNote] = useState("");
-  const [error, setError] = useState("");
+  // Feedback toast: latest message only, never a stack. Info
+  // auto-expires; errors stay until dismissed or replaced. Live
+  // armed-count updates rewrite the same toast.
+  const [toast, setToast] = useState<
+    { kind: "info" | "error"; text: string; seq: number } | null>(null);
+  const toastSeq = useRef(0);
+  const showToast = useCallback((kind: "info" | "error", text: string) => {
+    if (!text) return;
+    toastSeq.current += 1;
+    setToast({ kind, text, seq: toastSeq.current });
+  }, []);
+  useEffect(() => {
+    if (!toast || toast.kind !== "info") return;
+    const timer = window.setTimeout(
+      () => setToast((old) => (old?.seq === toast.seq ? null : old)), 8000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
   const [litId, setLitId] = useState<string | null>(null);
@@ -105,8 +127,7 @@ export default function App() {
     }
     setLitId(null);
     setLiveRunning(false);
-    setLiveNote("");
-    setError("");
+    setToast(null);
   }, []);
 
   const applyProbeResult = useCallback(
@@ -130,7 +151,14 @@ export default function App() {
           setIndex(message.index);
           setBudgets(message.budgets);
           setLayouts(message.layouts);
-          setGridOn(message.gridOn);
+          setGridOn(message.settings.gridOn);
+          setSettings(message.settings);
+          setHideFiltered(message.settings.hideFilteredDefault);
+          break;
+        case "settingsChanged":
+          setSettings(message.settings);
+          setGridOn(message.settings.gridOn);
+          setHideFiltered(message.settings.hideFilteredDefault);
           break;
         case "gridChanged":
           setGridOn(message.gridOn);
@@ -151,10 +179,15 @@ export default function App() {
         case "liveState":
           if (message.reset) clearLiveVisuals();
           setLiveRunning(message.running);
-          setLiveNote(message.note);
+          // Failures read as errors and stay; progress notes are
+          // info and expire. Armed-count updates land here too.
+          showToast(message.running
+            || !/fail|error|cancelled|cannot|already in use|not available|no services|no compose|no scripts/i
+              .test(message.note)
+            ? "info" : "error", message.note);
           break;
         case "error":
-          setError(message.message);
+          showToast("error", message.message);
           break;
         case "diff":
           setDiffState(message.diff);
@@ -174,7 +207,7 @@ export default function App() {
     window.addEventListener("message", onMessage);
     postToHost({ type: "ready" });
     return () => window.removeEventListener("message", onMessage);
-  }, [isDemo, applyProbeResult, enqueueLit, clearLiveVisuals]);
+  }, [isDemo, applyProbeResult, enqueueLit, clearLiveVisuals, showToast]);
 
   // Demo live mode: walk the export chain on a timer.
   useEffect(() => {
@@ -345,7 +378,7 @@ export default function App() {
   const startLive = () => {
     if (isDemo) {
       setLiveRunning(true);
-      setLiveNote("Demo live events");
+      showToast("info", "Demo live events");
     } else {
       postToHost({ type: "startLive" });
     }
@@ -357,7 +390,7 @@ export default function App() {
   const stopLive = () => {
     clearLiveVisuals();
     if (!isDemo) postToHost({ type: "stopLive" });
-    setLiveNote("Live stopped. State reset.");
+    showToast("info", "Live stopped. State reset.");
   };
 
   const setBudget = (nodeId: string, budgetMillis: number) => {
@@ -387,10 +420,13 @@ export default function App() {
     });
   };
 
-  const toggleGrid = () => {
-    const next = !gridOn;
-    setGridOn(next);
-    if (!isDemo) postToHost({ type: "setGrid", gridOn: next });
+  const updateSetting = (key: keyof GraphSettings, value: unknown) => {
+    // Apply locally at once; the host writes workspace config and
+    // broadcasts settingsChanged so both surfaces agree.
+    setSettings((old) => ({ ...old, [key]: value }));
+    if (key === "gridOn") setGridOn(value as boolean);
+    if (key === "hideFilteredDefault") setHideFiltered(value as boolean);
+    if (!isDemo) postToHost({ type: "updateSetting", key, value });
   };
 
   const savePositions = (positions: Positions) => {
@@ -539,13 +575,23 @@ export default function App() {
           {MODES.map((entry) => (
             <button
               key={entry.id}
-              className={mode === entry.id ? "mode-button mode-button-active" : "mode-button"}
+              className={!settingsOpen && mode === entry.id
+                ? "mode-button mode-button-active" : "mode-button"}
               title={`${entry.label} mode`}
-              onClick={() => changeMode(entry.id)}
+              onClick={() => { setSettingsOpen(false); changeMode(entry.id); }}
             >
               <span className={`codicon ${entry.icon}`} aria-hidden="true" /> {entry.label}
             </button>
           ))}
+          <button
+            className={settingsOpen
+              ? "mode-button mode-button-active" : "mode-button"}
+            title="Settings"
+            aria-pressed={settingsOpen}
+            onClick={() => setSettingsOpen((open) => !open)}
+          >
+            <span className="codicon codicon-gear" aria-hidden="true" /> Settings
+          </button>
         </nav>
         <span className="header-spacer" />
         <button
@@ -569,6 +615,7 @@ export default function App() {
         </button>
       </header>
 
+      {!settingsOpen && (<>
       <div className="scope-bar">
         <nav className="scope-buttons" aria-label="Graph scope">
           {scopeButtons.map((entry) => (
@@ -657,16 +704,6 @@ export default function App() {
         >
           <span className="codicon codicon-type-hierarchy" aria-hidden="true" /> Auto-layout
         </button>
-        <button
-          className={gridOn ? "toolbar-button toolbar-button-active" : "toolbar-button"}
-          title={gridOn
-            ? "Dotted grid on; dragged nodes snap to it. Click to hide the grid."
-            : "Show the dotted grid; dragged nodes snap to it."}
-          aria-pressed={gridOn}
-          onClick={toggleGrid}
-        >
-          <span className="codicon codicon-layout" aria-hidden="true" /> Grid
-        </button>
         {Object.keys(manualPositions).length > 0 && (
           <button
             className="toolbar-button"
@@ -676,7 +713,6 @@ export default function App() {
             <span className="codicon codicon-discard" aria-hidden="true" /> Reset layout
           </button>
         )}
-        {liveNote && <span className="toolbar-note">{liveNote}</span>}
         <span className="header-spacer" />
         <div className="zoom-controls">
           <button className="icon-button" title="Zoom out" aria-label="Zoom out" onClick={() => changeZoom(0.85)}>
@@ -707,21 +743,13 @@ export default function App() {
           </button>
         </div>
       </div>
+      </>)}
 
-      {error && (
-        <div className="error-banner" role="alert">
-          <span className="codicon codicon-error" aria-hidden="true" /> {error}
-          <button
-            className="icon-button"
-            title="Dismiss"
-            aria-label="Dismiss"
-            onClick={() => setError("")}
-          >
-            <span className="codicon codicon-close" aria-hidden="true" />
-          </button>
+      {settingsOpen ? (
+        <div className="main">
+          <SettingsPanel settings={settings} onUpdate={updateSetting} />
         </div>
-      )}
-
+      ) : (
       <div className="main">
         <div
           className={gridOn ? "viewport viewport-grid" : "viewport"}
@@ -892,9 +920,32 @@ export default function App() {
             onOpenMockEditor={isDemo ? undefined : (nodeId, inputName, jsonText) =>
               postToHost({ type: "openMockEditor", nodeId, inputName, jsonText })}
             mockSync={mockSync}
+            mockDefaultView={settings.mockDefaultView}
           />
         )}
+        {toast && (
+          <div
+            className={toast.kind === "error" ? "toast toast-error" : "toast"}
+            role={toast.kind === "error" ? "alert" : "status"}
+          >
+            <span
+              className={`codicon ${toast.kind === "error"
+                ? "codicon-error" : "codicon-info"}`}
+              aria-hidden="true"
+            />
+            <span className="toast-text">{toast.text}</span>
+            <button
+              className="icon-button toast-close"
+              title="Dismiss"
+              aria-label="Dismiss"
+              onClick={() => setToast(null)}
+            >
+              <span className="codicon codicon-close" aria-hidden="true" />
+            </button>
+          </div>
+        )}
       </div>
+      )}
 
       <footer className="footer">
         {index ? (
