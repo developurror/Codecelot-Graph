@@ -228,6 +228,12 @@ export default function App() {
       (wire) => visibleIds.has(wire.fromId) && visibleIds.has(wire.toId)),
     [view, visibleIds]);
 
+  // Reciprocal pairs (A->B and B->A) stay two separate wires; each
+  // curve offsets sideways so both arrows stay readable.
+  const wireKeys = useMemo(
+    () => new Set(visibleWires.map((wire) => `${wire.fromId}->${wire.toId}`)),
+    [visibleWires]);
+
   // Hierarchy layout, with dragged positions overriding their nodes.
   const layout = useMemo(
     () => layoutHierarchy(visibleNodes, visibleWires),
@@ -726,9 +732,13 @@ export default function App() {
                   // connect at their centre height instead.
                   const fromExternal = from.display.kind === "external";
                   const toExternal = to.display.kind === "external";
-                  const x1 = from.x + NODE_WIDTH / 2;
+                  const reciprocal = wireKeys.has(`${wire.toId}->${wire.fromId}`);
+                  const sideOffset = reciprocal
+                    ? (wire.fromId < wire.toId ? -16 : 16)
+                    : 0;
+                  const x1 = from.x + NODE_WIDTH / 2 + sideOffset;
                   const y1 = fromExternal ? from.y + 58 : from.y + NODE_HEIGHT;
-                  const x2 = to.x + NODE_WIDTH / 2;
+                  const x2 = to.x + NODE_WIDTH / 2 + sideOffset;
                   const y2 = toExternal ? to.y + 2 : to.y;
                   const bend = Math.max(36, Math.abs(y2 - y1) / 2);
                   // End the line at the arrowhead base; the marker
@@ -756,7 +766,7 @@ export default function App() {
                         ]
                           .filter(Boolean)
                           .join(" ")}
-                        d={`M ${x1} ${y1} C ${x1} ${y1 + bend}, ${x2} ${endY - bend}, ${x2} ${endY}`}
+                        d={`M ${x1} ${y1} C ${x1 + sideOffset} ${y1 + bend}, ${x2 + sideOffset} ${endY - bend}, ${x2} ${endY}`}
                         markerEnd="url(#wire-arrow)"
                       />
                       {wire.count > 1 && (
