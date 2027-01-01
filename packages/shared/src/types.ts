@@ -58,6 +58,10 @@ export interface NodeRunResult {
   selfMillis: number;
 }
 
+// Manually dragged node positions, per scope key, then node id.
+export type SavedLayouts = Record<
+  string, Record<string, { x: number; y: number }>>;
+
 export interface ProbeResult {
   entryNodeId: string;
   results: NodeRunResult[];
@@ -75,11 +79,26 @@ export type WebviewMessage =
   | { type: "setBudget"; nodeId: string; budgetMillis: number }
   | { type: "requestDiff" }
   | { type: "openDiff"; nodeId: string }
-  | { type: "openMockEditor"; nodeId: string; inputName: string; jsonText: string };
+  | { type: "openMockEditor"; nodeId: string; inputName: string; jsonText: string }
+  | {
+      type: "saveLayout";
+      scopeKey: string;
+      positions: Record<string, { x: number; y: number }>;
+    };
 
 // Messages from the extension host to the webview.
 export type HostMessage =
-  | { type: "index"; index: GraphIndex; budgets: Record<string, number> }
+  | {
+      type: "index";
+      index: GraphIndex;
+      budgets: Record<string, number>;
+      layouts: SavedLayouts;
+    }
+  | {
+      type: "layoutSaved";
+      scopeKey: string;
+      positions: Record<string, { x: number; y: number }>;
+    }
   | { type: "highlightNode"; nodeId: string | null }
   | { type: "probeResult"; result: ProbeResult }
   | { type: "liveEvent"; nodeId: string; atMillis: number }

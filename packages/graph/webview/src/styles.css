@@ -694,3 +694,152 @@ summary.mock-key {
 .mock-add:hover {
   background: var(--vscode-list-hoverBackground, #2a2d2e);
 }
+
+/* Scope bar and breadcrumbs */
+
+.scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--vscode-panel-border, #2b2b2b);
+  flex-wrap: wrap;
+}
+
+.scope-buttons {
+  display: flex;
+  gap: 2px;
+}
+
+.scope-buttons button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.breadcrumb {
+  padding: 2px 6px;
+  border-radius: 3px;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+
+.breadcrumb:hover {
+  background: var(--vscode-list-hoverBackground, #2a2d2e);
+  color: var(--vscode-editor-foreground, #cccccc);
+}
+
+.breadcrumb-current {
+  color: var(--vscode-editor-foreground, #cccccc);
+  font-weight: 600;
+}
+
+.breadcrumb-sep {
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+
+/* Node kinds: coloured header strip and icon, dark card body.
+   Colours come from the theme chart palette with dark fallbacks. */
+
+.node {
+  border-radius: 8px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+  cursor: grab;
+}
+
+.node:active {
+  cursor: grabbing;
+}
+
+.node-head {
+  margin: -8px -10px 0;
+  padding: 6px 10px;
+  border-radius: 8px 8px 0 0;
+  border-bottom: 1px solid var(--vscode-panel-border, #3c3c3c);
+  background: var(--node-kind-tint, transparent);
+}
+
+.node-head .codicon {
+  color: var(--node-kind-color, inherit);
+}
+
+.node-kind-function,
+.node-kind-method {
+  --node-kind-color: var(--vscode-charts-blue, #4da3ff);
+  --node-kind-tint: color-mix(in srgb, var(--vscode-charts-blue, #4da3ff) 16%, transparent);
+}
+
+.node-kind-route {
+  --node-kind-color: var(--vscode-charts-green, #89d185);
+  --node-kind-tint: color-mix(in srgb, var(--vscode-charts-green, #89d185) 16%, transparent);
+}
+
+.node-kind-component {
+  --node-kind-color: var(--vscode-charts-purple, #b180d7);
+  --node-kind-tint: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 18%, transparent);
+}
+
+.node-kind-store {
+  --node-kind-color: var(--vscode-charts-orange, #d18616);
+  --node-kind-tint: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 16%, transparent);
+}
+
+.node-kind-group {
+  --node-kind-color: var(--vscode-charts-yellow, #cca700);
+  --node-kind-tint: color-mix(in srgb, var(--vscode-charts-yellow, #cca700) 14%, transparent);
+  border-width: 1.5px;
+}
+
+.node-kind-file {
+  --node-kind-color: var(--vscode-charts-blue, #4da3ff);
+  --node-kind-tint: color-mix(in srgb, var(--vscode-charts-blue, #4da3ff) 10%, transparent);
+}
+
+.node-kind-external {
+  --node-kind-color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+
+.node-external .node-head {
+  margin: 0;
+  padding: 0;
+  border-bottom: none;
+  background: none;
+}
+
+/* Outside-scope stub: dashed, slightly muted until hovered. */
+.node-edge {
+  border-style: dashed;
+  opacity: 0.82;
+}
+
+.node-edge:hover {
+  opacity: 1;
+}
+
+.node-edge.node-dimmed {
+  opacity: 0.18;
+}
+
+.badge-live {
+  background: var(--vscode-charts-orange, #d18616);
+  color: #1e1e1e;
+  font-weight: 700;
+}
+
+/* Wires */
+
+.wire-hot {
+  stroke: var(--vscode-focusBorder, #007fd4);
+  stroke-width: 2.4;
+}
+
+.wire-count {
+  fill: var(--vscode-descriptionForeground, #9d9d9d);
+  font-size: 11px;
+  font-family: var(--vscode-editor-font-family, monospace);
+}

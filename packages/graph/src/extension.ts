@@ -14,7 +14,9 @@ import {
   type FileDiff,
 } from "../../shared/src/diff.ts";
 import { checkMockJson, mockEditorKey } from "../../shared/src/mockJson.ts";
-import type { GraphIndex, HostMessage, WebviewMessage } from "../../shared/src/types.js";
+import type {
+  GraphIndex, HostMessage, SavedLayouts, WebviewMessage,
+} from "../../shared/src/types.js";
 import { startLive, startLiveAttach, type LiveSession } from "./live.js";
 
 const CONFIG = {
@@ -73,7 +75,8 @@ async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
   currentFiles = await readWorkspaceFiles();
   currentIndex = indexFiles(currentFiles);
   const budgets = context.workspaceState.get<Record<string, number>>("budgets", {});
-  post({ type: "index", index: currentIndex, budgets });
+  const layouts = context.workspaceState.get<SavedLayouts>("layouts", {});
+  post({ type: "index", index: currentIndex, budgets, layouts });
   await refreshDiff();
 }
 
@@ -357,6 +360,23 @@ async function handleMessage(
     case "openMockEditor":
       await openMockEditor(message.nodeId, message.inputName, message.jsonText);
       break;
+    case "saveLayout": {
+      // Dragged node positions, kept per scope in workspace state.
+      // Broadcast so panel and sidebar agree on the layout.
+      const layouts = context.workspaceState.get<SavedLayouts>("layouts", {});
+      if (Object.keys(message.positions).length === 0) {
+        delete layouts[message.scopeKey];
+      } else {
+        layouts[message.scopeKey] = message.positions;
+      }
+      await context.workspaceState.update("layouts", layouts);
+      post({
+        type: "layoutSaved",
+        scopeKey: message.scopeKey,
+        positions: message.positions,
+      });
+      break;
+    }
     case "setBudget": {
       const budgets = context.workspaceState.get<Record<string, number>>("budgets", {});
       budgets[message.nodeId] = message.budgetMillis;
