@@ -1,5 +1,6 @@
-// Codecelot Graph webview: header, graph canvas, probe panel, footer.
-// Talks to the extension host with postMessage; demo data outside VS Code.
+// Codecelot Graph webview: header, scope bar, graph canvas, probe
+// panel, footer. Talks to the extension host with postMessage; demo
+// data outside VS Code.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   DiffState,
@@ -8,12 +9,19 @@ import type {
   HostMessage,
   NodeRunResult,
   ProbeResult,
+  SavedLayouts,
 } from "../../../shared/src/types";
+import {
+  breadcrumbs, buildScopeView, scopeKey,
+  type DisplayNode, type Scope,
+} from "../../../shared/src/scope";
 import { NodeCard } from "./components/NodeCard";
 import { DiffPanel } from "./components/DiffPanel";
 import { ProbePanel, type MockEditorSync } from "./components/ProbePanel";
 import { demoBudgets, demoDiff, demoIndex, demoProbeResult } from "./demo";
-import { NODE_HEIGHT, NODE_WIDTH, callOrder, chainOf, layoutGraph } from "./layout";
+import {
+  NODE_HEIGHT, NODE_WIDTH, callOrder, chainOf, layoutHierarchy,
+} from "./layout";
 import { getVsCodeApi, postToHost } from "./vscode";
 
 const MODES: { id: GraphMode; label: string; icon: string }[] = [
@@ -23,19 +31,25 @@ const MODES: { id: GraphMode; label: string; icon: string }[] = [
   { id: "diff", label: "Diff", icon: "codicon-diff" },
 ];
 
-const MIN_ZOOM = 0.3;
+const MIN_ZOOM = 0.15;
 const MAX_ZOOM = 2;
+const DRAG_THRESHOLD = 4; // px before a press becomes a node drag
+
+type Positions = Record<string, { x: number; y: number }>;
 
 export default function App() {
   const isDemo = getVsCodeApi() === null;
   const [index, setIndex] = useState<GraphIndex | null>(isDemo ? demoIndex : null);
   const [budgets, setBudgets] = useState<Record<string, number>>(isDemo ? demoBudgets : {});
+  const [layouts, setLayouts] = useState<SavedLayouts>({});
+  const [scope, setScope] = useState<Scope>({ level: "app" });
   const [mode, setMode] = useState<GraphMode>("edition");
   const [search, setSearch] = useState("");
   const [hideFiltered, setHideFiltered] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
+  const [hoverId, setHoverId] = useState<string | null>(null);
   const [probeResult, setProbeResult] = useState<ProbeResult | undefined>(undefined);
   const [diffState, setDiffState] = useState<DiffState | undefined>(
     isDemo ? demoDiff : undefined);
@@ -74,7 +88,6 @@ export default function App() {
   const applyProbeResult = useCallback(
     (result: ProbeResult) => {
       setProbeResult(result);
-      // Light the chain in the order the nodes ran.
       enqueueLit(
         result.results.filter((entry) => entry.status !== "not-run").map((entry) => entry.nodeId),
         350,
@@ -92,6 +105,10 @@ export default function App() {
         case "index":
           setIndex(message.index);
           setBudgets(message.budgets);
+          setLayouts(message.layouts);
+          break;
+        case "layoutSaved":
+          setLayouts((old) => ({ ...old, [message.scopeKey]: message.positions }));
           break;
         case "highlightNode":
           setHighlightedId(message.nodeId);
@@ -176,43 +193,104 @@ export default function App() {
     [index, focusId],
   );
 
+  // The current scope as display nodes and aggregated wires.
+  const view = useMemo(
+    () => (index ? buildScopeView(index, scope) : null), [index, scope]);
+  const currentScopeKey = scopeKey(scope);
+  const manualPositions: Positions = layouts[currentScopeKey] ?? {};
+
   const query = search.trim().toLowerCase();
-  const matchCount = query
-    ? (index?.nodes.filter((node) => node.name.toLowerCase().includes(query)).length ?? 0)
-    : (index?.nodes.length ?? 0);
-
-  // A node is excluded when search or a focused chain leaves it out.
-  // Excluded nodes hide entirely when hideFiltered is on, else they dim.
-  const isExcluded = (nodeId: string, name: string) =>
-    (query !== "" && !name.toLowerCase().includes(query)) ||
-    (focusChain !== null && !focusChain.has(nodeId));
-  const isDimmed = (nodeId: string, name: string) =>
-    !hideFiltered && isExcluded(nodeId, name);
-
-  const visibleIndex = useMemo(() => {
-    if (!index || !hideFiltered || (query === "" && focusChain === null)) return index;
-    const nodes = index.nodes.filter((node) => !isExcluded(node.id, node.name));
-    const visibleIds = new Set(nodes.map((node) => node.id));
-    const wires = index.wires.filter(
-      (wire) => visibleIds.has(wire.fromId) && visibleIds.has(wire.toId));
-    return { ...index, nodes, wires };
-    // isExcluded reads query and focusChain, both listed here.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, hideFiltered, query, focusChain]);
-  const layout = useMemo(
-    () => (visibleIndex ? layoutGraph(visibleIndex) : null), [visibleIndex]);
-  const placedById = useMemo(
-    () => new Map((layout?.placed ?? []).map((placed) => [placed.node.id, placed])),
-    [layout],
+  // A display node is excluded when search or a focused chain leaves
+  // all of its members out. Excluded nodes hide or dim per the switch.
+  const isExcluded = useCallback(
+    (display: DisplayNode) =>
+      (query !== "" && !display.name.toLowerCase().includes(query)) ||
+      (focusChain !== null &&
+        !display.memberIds.some((id) => focusChain.has(id))),
+    [query, focusChain],
   );
+  const filtering = query !== "" || focusChain !== null;
+  const visibleNodes = useMemo(() => {
+    if (!view) return [];
+    if (!hideFiltered || !filtering) return view.nodes;
+    return view.nodes.filter((display) => !isExcluded(display));
+  }, [view, hideFiltered, filtering, isExcluded]);
+  const visibleIds = useMemo(
+    () => new Set(visibleNodes.map((display) => display.id)), [visibleNodes]);
+  const visibleWires = useMemo(
+    () => (view?.wires ?? []).filter(
+      (wire) => visibleIds.has(wire.fromId) && visibleIds.has(wire.toId)),
+    [view, visibleIds]);
 
-  const selectNode = (nodeId: string) => {
-    setSelectedId(nodeId);
-    // Diff mode opens the diff editor; other modes reveal the code.
-    if (mode === "diff") {
-      if (!isDemo) postToHost({ type: "openDiff", nodeId });
-    } else {
-      postToHost({ type: "revealNode", nodeId });
+  // Hierarchy layout, with dragged positions overriding their nodes.
+  const layout = useMemo(
+    () => layoutHierarchy(visibleNodes, visibleWires),
+    [visibleNodes, visibleWires],
+  );
+  const placedById = useMemo(() => {
+    const map = new Map<string, { display: DisplayNode; x: number; y: number }>();
+    for (const placed of layout.placed) {
+      const manual = manualPositions[placed.node.id];
+      map.set(placed.node.id, {
+        display: placed.node,
+        x: manual?.x ?? placed.x,
+        y: manual?.y ?? placed.y,
+      });
+    }
+    return map;
+  }, [layout, manualPositions]);
+  const canvasSize = useMemo(() => {
+    let width = layout.width;
+    let height = layout.height;
+    for (const placed of placedById.values()) {
+      width = Math.max(width, placed.x + NODE_WIDTH + 24);
+      height = Math.max(height, placed.y + NODE_HEIGHT + 24);
+    }
+    return { width, height };
+  }, [layout, placedById]);
+
+  // Neighbours of the hovered or selected card, for wire highlighting
+  // and dimming the rest.
+  const activeId = hoverId ?? selectedId;
+  const neighbourIds = useMemo(() => {
+    if (!activeId) return null;
+    const set = new Set<string>([activeId]);
+    for (const wire of visibleWires) {
+      if (wire.fromId === activeId) set.add(wire.toId);
+      if (wire.toId === activeId) set.add(wire.fromId);
+    }
+    return set.size > 1 ? set : null;
+  }, [activeId, visibleWires]);
+
+  const changeScope = (next: Scope) => {
+    setScope(next);
+    setPan({ x: 0, y: 0 });
+    setZoom(1);
+    setFocusId(null);
+  };
+
+  const selectDisplay = (display: DisplayNode) => {
+    if (dragMoved.current) return; // that press was a drag, not a click
+    if (display.drill) {
+      changeScope(display.drill);
+      return;
+    }
+    if (display.realNodeId) {
+      setSelectedId(display.realNodeId);
+      if (mode === "diff") {
+        if (!isDemo) postToHost({ type: "openDiff", nodeId: display.realNodeId });
+      } else {
+        postToHost({ type: "revealNode", nodeId: display.realNodeId });
+      }
+    }
+  };
+
+  const focusDisplay = (display: DisplayNode) => {
+    if (display.realNodeId) {
+      setFocusId((current) =>
+        current === display.realNodeId ? null : display.realNodeId ?? null);
+    } else if (display.drill) {
+      changeScope(display.drill);
     }
   };
 
@@ -220,9 +298,6 @@ export default function App() {
     setMode(next);
     if (next === "diff" && !isDemo) postToHost({ type: "requestDiff" });
   };
-
-  const toggleFocus = (nodeId: string) =>
-    setFocusId((current) => (current === nodeId ? null : nodeId));
 
   const runProbe = (nodeId: string, inputs: Record<string, string>) => {
     if (isDemo) {
@@ -249,22 +324,86 @@ export default function App() {
   const changeZoom = (factor: number) =>
     setZoom((current) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current * factor)));
 
+  const savePositions = (positions: Positions) => {
+    setLayouts((old) => ({ ...old, [currentScopeKey]: positions }));
+    if (!isDemo) {
+      postToHost({ type: "saveLayout", scopeKey: currentScopeKey, positions });
+    }
+  };
+
   // Pan by dragging the canvas background.
-  const drag = useRef<{ startX: number; startY: number; panX: number; panY: number } | null>(null);
+  const panDrag = useRef<
+    { startX: number; startY: number; panX: number; panY: number } | null>(null);
+  // Drag a node to move it; a plain click still selects or drills.
+  const nodeDrag = useRef<{
+    displayId: string;
+    startX: number;
+    startY: number;
+    nodeX: number;
+    nodeY: number;
+  } | null>(null);
+  const dragMoved = useRef(false);
+  const dragPositions = useRef<Positions | null>(null);
+
+  const onNodeDragStart = (display: DisplayNode, event: React.PointerEvent) => {
+    if ((event.target as HTMLElement).closest("input, button, select, textarea")) return;
+    const placed = placedById.get(display.id);
+    if (!placed) return;
+    dragMoved.current = false;
+    nodeDrag.current = {
+      displayId: display.id,
+      startX: event.clientX,
+      startY: event.clientY,
+      nodeX: placed.x,
+      nodeY: placed.y,
+    };
+  };
+
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if ((event.target as HTMLElement).closest(".node, button, input, select")) return;
-    drag.current = { startX: event.clientX, startY: event.clientY, panX: pan.x, panY: pan.y };
+    panDrag.current = {
+      startX: event.clientX, startY: event.clientY, panX: pan.x, panY: pan.y,
+    };
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!drag.current) return;
+    if (nodeDrag.current) {
+      const deltaX = (event.clientX - nodeDrag.current.startX) / zoom;
+      const deltaY = (event.clientY - nodeDrag.current.startY) / zoom;
+      if (Math.hypot(deltaX, deltaY) * zoom > DRAG_THRESHOLD) {
+        dragMoved.current = true;
+      }
+      if (dragMoved.current) {
+        // Local only while moving; the host save happens on release.
+        const positions = {
+          ...manualPositions,
+          [nodeDrag.current.displayId]: {
+            x: Math.round(nodeDrag.current.nodeX + deltaX),
+            y: Math.round(nodeDrag.current.nodeY + deltaY),
+          },
+        };
+        dragPositions.current = positions;
+        setLayouts((old) => ({ ...old, [currentScopeKey]: positions }));
+      }
+      return;
+    }
+    if (!panDrag.current) return;
     setPan({
-      x: drag.current.panX + event.clientX - drag.current.startX,
-      y: drag.current.panY + event.clientY - drag.current.startY,
+      x: panDrag.current.panX + event.clientX - panDrag.current.startX,
+      y: panDrag.current.panY + event.clientY - panDrag.current.startY,
     });
   };
   const endDrag = () => {
-    drag.current = null;
+    if (nodeDrag.current && dragMoved.current) {
+      // Persist the final positions once, on release.
+      if (dragPositions.current) savePositions(dragPositions.current);
+      dragPositions.current = null;
+      window.setTimeout(() => {
+        dragMoved.current = false;
+      }, 0);
+    }
+    nodeDrag.current = null;
+    panDrag.current = null;
   };
 
   // Wheel zoom. Attached natively so the page itself does not scroll.
@@ -281,6 +420,42 @@ export default function App() {
   }, []);
 
   const selectedNode = selectedId ? nodeById.get(selectedId) : undefined;
+  const selectedDisplayId = view?.nodes.find(
+    (display) => display.realNodeId === selectedId)?.id;
+  const firstComponent = index?.nodes.find((node) => node.kind === "component");
+  const scopeButtons: { level: Scope["level"]; label: string; target: Scope | null }[] = [
+    { level: "app", label: "App", target: { level: "app" } },
+    {
+      level: "folder",
+      label: "Folder",
+      target: {
+        level: "folder",
+        path: scope.level === "folder"
+          ? scope.path
+          : selectedNode
+            ? selectedNode.range.file.split("/").slice(0, -1).join("/")
+            : "",
+      },
+    },
+    {
+      level: "file",
+      label: "File",
+      target: selectedNode
+        ? { level: "file", path: selectedNode.range.file }
+        : index?.nodes[0]
+          ? { level: "file", path: index.nodes[0].range.file }
+          : null,
+    },
+    {
+      level: "component",
+      label: "Component",
+      target: selectedNode?.kind === "component"
+        ? { level: "component", nodeId: selectedNode.id }
+        : firstComponent
+          ? { level: "component", nodeId: firstComponent.id }
+          : null,
+    },
+  ];
 
   return (
     <div className="app">
@@ -312,6 +487,39 @@ export default function App() {
           {liveRunning ? "Stop live" : "Start live"}
         </button>
       </header>
+
+      <div className="scope-bar">
+        <nav className="scope-buttons" aria-label="Graph scope">
+          {scopeButtons.map((entry) => (
+            <button
+              key={entry.level}
+              className={scope.level === entry.level
+                ? "mode-button mode-button-active"
+                : "mode-button"}
+              disabled={entry.target === null}
+              title={entry.target === null
+                ? `No ${entry.label.toLowerCase()} in this workspace`
+                : `${entry.label} scope`}
+              onClick={() => entry.target && changeScope(entry.target)}
+            >
+              {entry.label}
+            </button>
+          ))}
+        </nav>
+        <nav className="breadcrumbs" aria-label="Scope breadcrumb">
+          {index && breadcrumbs(index, scope).map((crumb, i, trail) => (
+            <span key={`${crumb.label}-${i}`}>
+              {i > 0 && <span className="breadcrumb-sep">›</span>}
+              <button
+                className={i === trail.length - 1 ? "breadcrumb breadcrumb-current" : "breadcrumb"}
+                onClick={() => changeScope(crumb.scope)}
+              >
+                {crumb.label}
+              </button>
+            </span>
+          ))}
+        </nav>
+      </div>
 
       <div className="toolbar">
         <label className="search-box" title="Filter nodes by name">
@@ -349,16 +557,32 @@ export default function App() {
         </button>
         {query && (
           <span className="toolbar-note">
-            {matchCount}/{index?.nodes.length ?? 0}
+            {visibleNodes.length}/{view?.nodes.length ?? 0}
           </span>
         )}
         {focusId && (
           <button
             className="toolbar-button"
-            title="Show the whole graph again (Esc)"
+            title="Show the whole scope again (Esc)"
             onClick={() => setFocusId(null)}
           >
             <span className="codicon codicon-clear-all" aria-hidden="true" /> Clear focus
+          </button>
+        )}
+        <button
+          className="toolbar-button"
+          title="Sort nodes by hierarchy: entries and parents above children. Clears dragged positions in this scope."
+          onClick={() => savePositions({})}
+        >
+          <span className="codicon codicon-type-hierarchy" aria-hidden="true" /> Auto-layout
+        </button>
+        {Object.keys(manualPositions).length > 0 && (
+          <button
+            className="toolbar-button"
+            title="Forget dragged node positions in this scope"
+            onClick={() => savePositions({})}
+          >
+            <span className="codicon codicon-discard" aria-hidden="true" /> Reset layout
           </button>
         )}
         {liveNote && <span className="toolbar-note">{liveNote}</span>}
@@ -408,20 +632,20 @@ export default function App() {
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
         >
-          {!index || !layout ? (
+          {!index || !view ? (
             <div className="empty-state">Waiting for index…</div>
-          ) : index.nodes.length === 0 ? (
-            <div className="empty-state">No nodes found.</div>
+          ) : view.nodes.length === 0 ? (
+            <div className="empty-state">No nodes in this scope.</div>
           ) : (
             <div
               className="canvas"
               style={{
-                width: layout.width,
-                height: layout.height,
+                width: canvasSize.width,
+                height: canvasSize.height,
                 transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
               }}
             >
-              <svg className="wires" width={layout.width} height={layout.height}>
+              <svg className="wires" width={canvasSize.width} height={canvasSize.height}>
                 <defs>
                   <marker
                     id="wire-arrow"
@@ -435,59 +659,96 @@ export default function App() {
                     <path d="M 0 0 L 10 5 L 0 10 z" className="wire-arrow-head" />
                   </marker>
                 </defs>
-                {(visibleIndex?.wires ?? []).map((wire) => {
+                {visibleWires.map((wire) => {
                   const from = placedById.get(wire.fromId);
                   const to = placedById.get(wire.toId);
                   if (!from || !to) return null;
-                  // External nodes are circles centred in their box.
-                  const x1 =
-                    from.node.kind === "external"
-                      ? from.x + (NODE_WIDTH + NODE_HEIGHT) / 2
-                      : from.x + NODE_WIDTH;
-                  const y1 = from.y + NODE_HEIGHT / 2;
-                  const x2 =
-                    to.node.kind === "external" ? to.x + (NODE_WIDTH - NODE_HEIGHT) / 2 : to.x;
-                  const y2 = to.y + NODE_HEIGHT / 2;
-                  const bend = Math.max(32, Math.abs(x2 - x1) / 2);
+                  // Vertical tree wires: out of the parent's bottom,
+                  // into the child's top, curved. External circles
+                  // connect at their centre height instead.
+                  const fromExternal = from.display.kind === "external";
+                  const toExternal = to.display.kind === "external";
+                  const x1 = from.x + NODE_WIDTH / 2;
+                  const y1 = fromExternal ? from.y + NODE_HEIGHT / 2 : from.y + NODE_HEIGHT;
+                  const x2 = to.x + NODE_WIDTH / 2;
+                  const y2 = toExternal ? to.y + NODE_HEIGHT / 2 : to.y;
+                  const bend = Math.max(36, Math.abs(y2 - y1) / 2);
                   const dimmed =
-                    isDimmed(wire.fromId, from.node.name) || isDimmed(wire.toId, to.node.name);
+                    (!hideFiltered && (isExcluded(from.display) || isExcluded(to.display))) ||
+                    (neighbourIds !== null &&
+                      wire.fromId !== activeId && wire.toId !== activeId);
+                  const hot = neighbourIds !== null &&
+                    (wire.fromId === activeId || wire.toId === activeId);
+                  const lit = litId !== null &&
+                    to.display.memberIds.includes(litId);
                   return (
-                    <path
-                      key={`${wire.fromId}->${wire.toId}`}
-                      className={[
-                        "wire",
-                        wire.confidence !== "resolved" ? "wire-guessed" : "",
-                        dimmed ? "wire-dimmed" : "",
-                        litId === wire.toId ? "wire-lit" : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                      d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`}
-                      markerEnd="url(#wire-arrow)"
-                    />
+                    <g key={`${wire.fromId}->${wire.toId}`}>
+                      <path
+                        className={[
+                          "wire",
+                          wire.confidence !== "resolved" ? "wire-guessed" : "",
+                          dimmed ? "wire-dimmed" : "",
+                          hot ? "wire-hot" : "",
+                          lit ? "wire-lit" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
+                        d={`M ${x1} ${y1} C ${x1} ${y1 + bend}, ${x2} ${y2 - bend}, ${x2} ${y2}`}
+                        markerEnd="url(#wire-arrow)"
+                      />
+                      {wire.count > 1 && (
+                        <text
+                          className="wire-count"
+                          x={(x1 + x2) / 2 + 6}
+                          y={(y1 + y2) / 2}
+                        >
+                          ×{wire.count}
+                        </text>
+                      )}
+                    </g>
                   );
                 })}
               </svg>
-              {layout.placed.map(({ node, x, y }) => (
-                <NodeCard
-                  key={node.id}
-                  node={node}
-                  x={x}
-                  y={y}
-                  mode={mode}
-                  calleeNames={calleeNames.get(node.id) ?? []}
-                  run={runById.get(node.id)}
-                  diff={diffState?.nodes[node.id]}
-                  budgetMillis={budgets[node.id]}
-                  selected={selectedId === node.id}
-                  highlighted={highlightedId === node.id}
-                  lit={litId === node.id}
-                  dimmed={isDimmed(node.id, node.name)}
-                  onSelect={selectNode}
-                  onFocus={toggleFocus}
-                  onBudget={setBudget}
-                />
-              ))}
+              {visibleNodes.map((display) => {
+                const placed = placedById.get(display.id);
+                if (!placed) return null;
+                const realNode = display.realNodeId
+                  ? nodeById.get(display.realNodeId)
+                  : undefined;
+                const litInside = litId !== null && display.memberIds.includes(litId);
+                return (
+                  <NodeCard
+                    key={display.id}
+                    display={display}
+                    node={realNode}
+                    x={placed.x}
+                    y={placed.y}
+                    mode={mode}
+                    calleeNames={display.realNodeId
+                      ? calleeNames.get(display.realNodeId) ?? []
+                      : []}
+                    run={display.realNodeId ? runById.get(display.realNodeId) : undefined}
+                    diff={display.realNodeId ? diffState?.nodes[display.realNodeId] : undefined}
+                    changedCount={display.memberIds.filter(
+                      (id) => diffState?.nodes[id]?.changed).length}
+                    budgetMillis={display.realNodeId
+                      ? budgets[display.realNodeId]
+                      : undefined}
+                    selected={selectedDisplayId === display.id}
+                    highlighted={highlightedId !== null &&
+                      display.memberIds.includes(highlightedId)}
+                    lit={litInside}
+                    liveBadge={litInside && !display.realNodeId}
+                    dimmed={(!hideFiltered && isExcluded(display)) ||
+                      (neighbourIds !== null && !neighbourIds.has(display.id))}
+                    onSelect={selectDisplay}
+                    onFocus={focusDisplay}
+                    onBudget={setBudget}
+                    onDragStart={onNodeDragStart}
+                    onHover={setHoverId}
+                  />
+                );
+              })}
             </div>
           )}
         </div>
@@ -508,7 +769,12 @@ export default function App() {
             result={probeResult}
             nodeName={(nodeId) => nodeById.get(nodeId)?.name ?? nodeId}
             onRun={runProbe}
-            onSelect={selectNode}
+            onSelect={(nodeId) => {
+              const display = view?.nodes.find(
+                (candidate) => candidate.realNodeId === nodeId);
+              if (display) selectDisplay(display);
+              else setSelectedId(nodeId);
+            }}
             onClose={() => setSelectedId(null)}
             onOpenMockEditor={isDemo ? undefined : (nodeId, inputName, jsonText) =>
               postToHost({ type: "openMockEditor", nodeId, inputName, jsonText })}
@@ -521,8 +787,8 @@ export default function App() {
         {index ? (
           <>
             <span>
-              {index.nodes.length} node(s) · {index.wires.length} wire(s) · {index.filesScanned}{" "}
-              file(s)
+              {view?.nodes.length ?? 0} shown · {index.nodes.length} node(s) ·{" "}
+              {index.wires.length} wire(s) · {index.filesScanned} file(s)
             </span>
             <span>indexed in {index.indexMillis} ms</span>
           </>
@@ -531,8 +797,8 @@ export default function App() {
         )}
         {isDemo && <span className="badge" title="Preview data, not a real index">demo data</span>}
         <span className="header-spacer" />
-        <span title="Click selects and reveals the code. Double-click focuses the chain.">
-          click: reveal · double-click: focus chain · drag: pan
+        <span title="Click selects or opens a scope. Double-click focuses the chain. Drag a node to move it, drag the background to pan.">
+          click: open/reveal · double-click: focus chain · drag node: move · drag: pan
         </span>
       </footer>
     </div>

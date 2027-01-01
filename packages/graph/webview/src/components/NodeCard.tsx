@@ -1,39 +1,53 @@
 // One node on the canvas. Card content changes with the current mode.
-// External nodes render as a dashed circle instead of a card.
+// External nodes render as a dashed circle; scope groups and files as
+// container cards; outside-scope stubs dashed. Coloured header strip
+// per kind, like the standalone Codecelot graph.
 import type {
   GraphMode, GraphNode, NodeDiff, NodeRunResult,
 } from "../../../../shared/src/types";
+import type { DisplayNode } from "../../../../shared/src/scope";
 import { NODE_HEIGHT, NODE_WIDTH } from "../layout";
 
 interface Props {
-  node: GraphNode;
+  display: DisplayNode;
+  // The real node behind the card, when it stands for exactly one.
+  node: GraphNode | undefined;
   x: number;
   y: number;
   mode: GraphMode;
   calleeNames: string[];
   run: NodeRunResult | undefined;
   diff: NodeDiff | undefined;
+  // Aggregates for group/file cards.
+  changedCount: number;
   budgetMillis: number | undefined;
   selected: boolean;
   highlighted: boolean;
   lit: boolean;
+  // A member lit up while this card stands for many nodes.
+  liveBadge: boolean;
   dimmed: boolean;
-  onSelect: (nodeId: string) => void;
-  onFocus: (nodeId: string) => void;
+  onSelect: (display: DisplayNode) => void;
+  onFocus: (display: DisplayNode) => void;
   onBudget: (nodeId: string, budgetMillis: number) => void;
+  onDragStart: (display: DisplayNode, event: React.PointerEvent) => void;
+  onHover: (displayId: string | null) => void;
 }
 
-const KIND_ICONS: Record<GraphNode["kind"], string> = {
+const KIND_ICONS: Record<DisplayNode["kind"], string> = {
   function: "codicon-symbol-method",
   method: "codicon-symbol-method",
   route: "codicon-globe",
   external: "codicon-link-external",
   component: "codicon-symbol-class",
   store: "codicon-database",
+  group: "codicon-folder",
+  file: "codicon-file-code",
 };
 
 export function NodeCard(props: Props) {
-  const { node, mode, run } = props;
+  const { display, node, mode, run } = props;
+  const isExternal = display.kind === "external";
   const overBudget =
     mode === "performance" &&
     run !== undefined &&
@@ -43,7 +57,9 @@ export function NodeCard(props: Props) {
 
   const classes = [
     "node",
-    node.kind === "external" ? "node-external" : "",
+    `node-kind-${display.kind}`,
+    isExternal ? "node-external" : "",
+    display.edge ? "node-edge" : "",
     props.selected ? "node-selected" : "",
     props.highlighted ? "node-highlighted" : "",
     props.lit ? "node-lit" : "",
@@ -58,7 +74,7 @@ export function NodeCard(props: Props) {
     <div
       className={classes}
       style={
-        node.kind === "external"
+        isExternal
           ? // A true circle, centred in the node's layout box.
             {
               left: props.x + (NODE_WIDTH - NODE_HEIGHT) / 2,
@@ -68,48 +84,92 @@ export function NodeCard(props: Props) {
             }
           : { left: props.x, top: props.y, width: NODE_WIDTH, height: NODE_HEIGHT }
       }
-      title={`${node.name} — ${node.range.file}:${node.range.startLine}`}
+      title={`${display.name} — ${display.subtitle}${
+        display.drill ? " · click to open" : ""} · drag to move`}
+      onPointerDown={(event) => props.onDragStart(display, event)}
+      onMouseEnter={() => props.onHover(display.id)}
+      onMouseLeave={() => props.onHover(null)}
       onClick={(event) => {
         event.stopPropagation();
-        props.onSelect(node.id);
+        props.onSelect(display);
       }}
       onDoubleClick={(event) => {
         event.stopPropagation();
-        props.onFocus(node.id);
+        props.onFocus(display);
       }}
     >
       <div className="node-head">
-        <span className={`codicon ${KIND_ICONS[node.kind]}`} aria-hidden="true" />
-        <span className="node-name">{node.name}</span>
-        {node.entryPoint && (
+        <span className={`codicon ${KIND_ICONS[display.kind]}`} aria-hidden="true" />
+        <span className="node-name">{display.name}</span>
+        {display.entryPoint && (
           <span className="badge badge-entry" title="Entry point">
             entry
           </span>
         )}
+        {props.liveBadge && (
+          <span className="badge badge-live" title="A node inside is running live">
+            live
+          </span>
+        )}
       </div>
 
-      <div className="node-file">
-        {node.range.file}:{node.range.startLine}
-      </div>
+      <div className="node-file">{display.subtitle}</div>
 
-      {node.confidence !== "resolved" && (
+      {display.confidence !== "resolved" && (
         <div className="node-confidence" title="How sure the index is about this node">
-          <span className="codicon codicon-question" aria-hidden="true" /> {node.confidence}
+          <span className="codicon codicon-question" aria-hidden="true" />{" "}
+          {display.confidence}
         </div>
       )}
 
       <div className="node-body">
-        {mode === "edition" && <EditionBody {...props} />}
-        {mode === "debug" && <DebugBody run={run} lit={props.lit} />}
-        {mode === "performance" && <PerformanceBody {...props} overBudget={overBudget} />}
-        {mode === "diff" && <DiffBody diff={props.diff} />}
+        {node ? (
+          <>
+            {mode === "edition" && <EditionBody {...props} node={node} />}
+            {mode === "debug" && <DebugBody run={run} lit={props.lit} />}
+            {mode === "performance" && (
+              <PerformanceBody {...props} node={node} overBudget={overBudget} />
+            )}
+            {mode === "diff" && <DiffBody diff={props.diff} />}
+          </>
+        ) : (
+          <GroupBody {...props} />
+        )}
       </div>
     </div>
   );
 }
 
+// Group/file card: member counts, side effects, diff aggregate.
+function GroupBody({ display, mode, changedCount, lit, liveBadge }: Props) {
+  return (
+    <>
+      <div className="node-line node-muted">
+        {mode === "diff"
+          ? changedCount > 0
+            ? `${changedCount} changed node(s) inside`
+            : "unchanged inside"
+          : lit || liveBadge
+            ? "running inside…"
+            : display.edge
+              ? "outside this scope · click to open"
+              : "click to open"}
+      </div>
+      {display.sideEffects.length > 0 && (
+        <div className="tag-row">
+          {display.sideEffects.map((effect) => (
+            <span key={effect} className="tag" title={`Side effect: ${effect}`}>
+              {effect}
+            </span>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
 // Edition: who this node calls, and its side effects.
-function EditionBody({ calleeNames, node }: Props) {
+function EditionBody({ calleeNames, node }: Props & { node: GraphNode }) {
   return (
     <>
       <div className="node-line" title={calleeNames.join(", ") || "Calls nothing"}>
@@ -156,7 +216,9 @@ function DebugBody({ run, lit }: { run: NodeRunResult | undefined; lit: boolean 
 }
 
 // Performance: call count, own time, and an editable budget in ms.
-function PerformanceBody(props: Props & { overBudget: boolean }) {
+function PerformanceBody(
+  props: Props & { node: GraphNode; overBudget: boolean },
+) {
   const { node, run } = props;
   return (
     <>

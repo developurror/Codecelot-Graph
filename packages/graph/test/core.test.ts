@@ -702,3 +702,103 @@ test("attach to a dead inspector reports plain instructions", async () => {
   assert.ok(note.includes("could not reach"), note);
   assert.ok(note.includes("9229"), note);
 });
+
+// --- Scopes and hierarchy layout ---
+
+import { breadcrumbs, buildScopeView, scopeKey } from "../../shared/src/scope.ts";
+import { depthsById, layoutHierarchy } from "../../shared/src/layout.ts";
+import type { GraphIndex } from "../../shared/src/types.ts";
+
+const scopeIndex: GraphIndex = {
+  filesScanned: 4,
+  indexMillis: 1,
+  nodes: [
+    { id: "app", name: "App", kind: "component", entryPoint: true, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "client/src/App.vue", startLine: 1, endLine: 40 } },
+    { id: "feed", name: "Feed", kind: "component", entryPoint: true, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "client/src/views/Feed.vue", startLine: 1, endLine: 90 } },
+    { id: "loadFeed", name: "loadFeed", kind: "function", entryPoint: false, inputs: [], sideEffects: ["network"], confidence: "resolved", range: { file: "client/src/views/Feed.vue", startLine: 30, endLine: 45 } },
+    { id: "card", name: "PostCard", kind: "component", entryPoint: false, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "client/src/components/PostCard.vue", startLine: 1, endLine: 60 } },
+    { id: "route", name: "GET /feed", kind: "route", entryPoint: true, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "server/src/routes/feed.ts", startLine: 17, endLine: 30 } },
+    { id: "toCards", name: "toPostCards", kind: "function", entryPoint: false, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "server/src/db.ts", startLine: 102, endLine: 151 } },
+  ],
+  wires: [
+    { fromId: "app", toId: "feed", confidence: "resolved" },
+    { fromId: "feed", toId: "card", confidence: "resolved" },
+    { fromId: "feed", toId: "loadFeed", confidence: "resolved" },
+    { fromId: "loadFeed", toId: "route", confidence: "guessed" },
+    { fromId: "route", toId: "toCards", confidence: "resolved" },
+  ],
+};
+
+test("app scope aggregates top-level groups and counted wires", () => {
+  const view = buildScopeView(scopeIndex, { level: "app" });
+  assert.deepEqual(view.nodes.map((node) => node.name).sort(), ["client", "server"]);
+  const client = view.nodes.find((node) => node.name === "client");
+  assert.equal(client?.memberIds.length, 4);
+  assert.deepEqual(client?.drill, { level: "folder", path: "client" });
+  assert.equal(view.wires.length, 1);
+  assert.equal(view.wires[0].count, 1);
+  assert.equal(view.wires[0].confidence, "guessed");
+});
+
+test("folder scope shows subfolders, files, and outside edge stubs", () => {
+  const view = buildScopeView(scopeIndex, { level: "folder", path: "client/src" });
+  const names = view.nodes.map((node) => node.name).sort();
+  assert.deepEqual(names, ["App.vue", "components", "server/src/routes", "views"]);
+  const stub = view.nodes.find((node) => node.edge);
+  assert.equal(stub?.name, "server/src/routes");
+  assert.deepEqual(stub?.memberIds, ["route"]);
+  const views = view.nodes.find((node) => node.name === "views");
+  assert.deepEqual(views?.drill, { level: "folder", path: "client/src/views" });
+});
+
+test("file scope shows blocks plus dashed outside neighbours", () => {
+  const view = buildScopeView(scopeIndex,
+    { level: "file", path: "client/src/views/Feed.vue" });
+  const byName = new Map(view.nodes.map((node) => [node.name, node]));
+  assert.equal(byName.get("Feed")?.edge, undefined);
+  assert.equal(byName.get("loadFeed")?.realNodeId, "loadFeed");
+  assert.equal(byName.get("App")?.edge, true);
+  assert.equal(byName.get("GET /feed")?.edge, true);
+  assert.deepEqual(byName.get("PostCard")?.drill,
+    { level: "component", nodeId: "card" });
+});
+
+test("component scope and breadcrumbs", () => {
+  const view = buildScopeView(scopeIndex, { level: "component", nodeId: "feed" });
+  assert.ok(view.nodes.some((node) => node.name === "loadFeed" && !node.edge));
+  const trail = breadcrumbs(scopeIndex, { level: "component", nodeId: "feed" });
+  assert.deepEqual(trail.map((crumb) => crumb.label),
+    ["App", "client", "src", "views", "Feed.vue", "Feed"]);
+  assert.equal(scopeKey({ level: "folder", path: "client/src" }), "folder:client/src");
+});
+
+test("hierarchy depth: parents above children, entries at top", () => {
+  const depth = depthsById(scopeIndex.nodes, scopeIndex.wires);
+  assert.equal(depth.get("app"), 0);
+  assert.equal(depth.get("feed"), 1);
+  assert.equal(depth.get("card"), 2);
+  assert.equal(depth.get("loadFeed"), 2);
+  assert.equal(depth.get("route"), 3);
+  assert.equal(depth.get("toCards"), 4);
+});
+
+test("hierarchy layout orders children under parents", () => {
+  const nodes = [
+    { id: "root", name: "main", entryPoint: true },
+    { id: "b", name: "B", entryPoint: false },
+    { id: "a", name: "A", entryPoint: false },
+    { id: "bChild", name: "bChild", entryPoint: false },
+    { id: "aChild", name: "aChild", entryPoint: false },
+  ];
+  const wires = [
+    { fromId: "root", toId: "b" }, { fromId: "root", toId: "a" },
+    { fromId: "b", toId: "bChild" }, { fromId: "a", toId: "aChild" },
+  ];
+  const layout = layoutHierarchy(nodes, wires);
+  const at = (id: string) => layout.placed.find((placed) => placed.node.id === id);
+  assert.ok((at("root")?.y ?? 0) < (at("a")?.y ?? 0));
+  assert.ok((at("a")?.y ?? 0) < (at("aChild")?.y ?? 0));
+  // A sorts before B, and aChild stays on A's side (no crossing).
+  assert.ok((at("a")?.x ?? 0) < (at("b")?.x ?? 0));
+  assert.ok((at("aChild")?.x ?? 0) < (at("bChild")?.x ?? 0));
+});

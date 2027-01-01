@@ -94,6 +94,25 @@ container prefix to a workspace prefix, for example
 The inspector port allows full control of the Node process.
 Keep it bound to `127.0.0.1` and never publish it publicly.
 
+## Scopes and layout
+
+The graph opens at **App** scope: one group per top-level folder
+(client, server, ...), wires aggregated with counts.
+Click a group to drill into its **Folder**, a file to see its blocks
+(**File**), or a component for its handlers, props, and calls
+(**Component**).
+The breadcrumb walks back up.
+Connections leaving the current scope show as dashed edge nodes;
+click one to jump to where it lives.
+A live node inside a group lights the group with a **live** badge.
+
+Nodes sort themselves as a hierarchy tree: entry points and parents
+above children.
+Drag any node to move it; positions are kept per scope in the
+workspace.
+**Auto-layout** re-sorts and clears dragged positions,
+**Reset layout** forgets them.
+
 ## Filter
 
 Type in the filter box to narrow the graph.
