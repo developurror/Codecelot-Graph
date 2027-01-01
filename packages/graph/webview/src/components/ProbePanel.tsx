@@ -3,6 +3,15 @@
 import { useEffect, useState } from "react";
 import type { GraphNode, ProbeResult } from "../../../../shared/src/types";
 
+// One edit coming back from the VS Code editor for a structured mock.
+export interface MockEditorSync {
+  nodeId: string;
+  inputName: string;
+  jsonText: string;
+  error?: string;
+  seq: number;
+}
+
 interface Props {
   node: GraphNode;
   result: ProbeResult | undefined;
@@ -10,6 +19,9 @@ interface Props {
   onRun: (nodeId: string, inputs: Record<string, string>) => void;
   onSelect: (nodeId: string) => void;
   onClose: () => void;
+  // Opens this input's JSON in VS Code's own editor; absent in demo mode.
+  onOpenMockEditor?: (nodeId: string, inputName: string, jsonText: string) => void;
+  mockSync?: MockEditorSync | null;
 }
 
 // Sensible starting text for a field, based on its written type.
@@ -112,12 +124,14 @@ function ValueEditor({ label, value, onChange }: {
 // One structured mock input with a Form / JSON toggle. The form is
 // generated from the resolved type shape; JSON is the same value as
 // text for pasting or bulk edits.
-function StructuredMock({ text, note, viewMode, onViewMode, onText }: {
+function StructuredMock({ text, note, editorError, viewMode, onViewMode, onText, onOpenEditor }: {
   text: string;
   note?: string;
+  editorError?: string;
   viewMode: "form" | "json";
   onViewMode: (mode: "form" | "json") => void;
   onText: (text: string) => void;
+  onOpenEditor?: () => void;
 }) {
   let parsed: unknown;
   let parseError = "";
@@ -148,6 +162,14 @@ function StructuredMock({ text, note, viewMode, onViewMode, onText }: {
         >
           <span className="codicon codicon-json" aria-hidden="true" /> JSON
         </button>
+        {!showForm && onOpenEditor && (
+          <button
+            title="Edit this JSON in VS Code's editor, preformatted"
+            onClick={onOpenEditor}
+          >
+            <span className="codicon codicon-edit" aria-hidden="true" /> Open in editor
+          </button>
+        )}
       </span>
       {showForm ? (
         <ValueEditor
@@ -167,15 +189,23 @@ function StructuredMock({ text, note, viewMode, onViewMode, onText }: {
       {parseError && viewMode === "form" && (
         <span className="probe-field-note">JSON is not valid: {parseError}</span>
       )}
+      {editorError && (
+        <span className="probe-field-note">
+          Editor JSON is not valid yet: {editorError}
+        </span>
+      )}
       {note && <span className="probe-field-note">{note}</span>}
     </>
   );
 }
 
-export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }: Props) {
+export function ProbePanel({
+  node, result, nodeName, onRun, onSelect, onClose, onOpenMockEditor, mockSync,
+}: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState("");
   const [viewModes, setViewModes] = useState<Record<string, "form" | "json">>({});
+  const [editorErrors, setEditorErrors] = useState<Record<string, string>>({});
 
   // Reset the form when another node is selected. Structured types
   // start from the resolved JSON template for that type.
@@ -187,7 +217,22 @@ export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }:
     setValues(next);
     setFormError("");
     setViewModes({});
+    setEditorErrors({});
   }, [node]);
+
+  // Apply edits synced back from the VS Code editor for this node.
+  // Invalid JSON lands as-is with a note; Run probe blocks on it,
+  // same as invalid JSON typed in the panel.
+  useEffect(() => {
+    if (!mockSync || mockSync.nodeId !== node.id) return;
+    setValues((old) => ({ ...old, [mockSync.inputName]: mockSync.jsonText }));
+    setEditorErrors((old) => {
+      const next = { ...old };
+      if (mockSync.error) next[mockSync.inputName] = mockSync.error;
+      else delete next[mockSync.inputName];
+      return next;
+    });
+  }, [mockSync, node.id]);
 
   // Structured fields must hold valid JSON before the probe runs.
   const run = () => {
@@ -237,6 +282,10 @@ export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }:
             <StructuredMock
               text={values[input.name] ?? ""}
               note={input.mockNote}
+              editorError={editorErrors[input.name]}
+              onOpenEditor={onOpenMockEditor
+                ? () => onOpenMockEditor(node.id, input.name, values[input.name] ?? "")
+                : undefined}
               viewMode={viewModes[input.name] ?? "form"}
               onViewMode={(mode) =>
                 setViewModes((old) => ({ ...old, [input.name]: mode }))}

@@ -11,7 +11,7 @@ import type {
 } from "../../../shared/src/types";
 import { NodeCard } from "./components/NodeCard";
 import { DiffPanel } from "./components/DiffPanel";
-import { ProbePanel } from "./components/ProbePanel";
+import { ProbePanel, type MockEditorSync } from "./components/ProbePanel";
 import { demoBudgets, demoDiff, demoIndex, demoProbeResult } from "./demo";
 import { NODE_HEIGHT, NODE_WIDTH, callOrder, chainOf, layoutGraph } from "./layout";
 import { getVsCodeApi, postToHost } from "./vscode";
@@ -45,6 +45,8 @@ export default function App() {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
   const [litId, setLitId] = useState<string | null>(null);
+  const [mockSync, setMockSync] = useState<MockEditorSync | null>(null);
+  const mockSyncSeq = useRef(0);
 
   // Nodes light up one at a time, in the order events arrive.
   const litQueue = useRef<{ nodeId: string; millis: number }[]>([]);
@@ -110,6 +112,16 @@ export default function App() {
           break;
         case "diff":
           setDiffState(message.diff);
+          break;
+        case "mockEditorSync":
+          mockSyncSeq.current += 1;
+          setMockSync({
+            nodeId: message.nodeId,
+            inputName: message.inputName,
+            jsonText: message.jsonText,
+            error: message.error,
+            seq: mockSyncSeq.current,
+          });
           break;
       }
     };
@@ -498,6 +510,9 @@ export default function App() {
             onRun={runProbe}
             onSelect={selectNode}
             onClose={() => setSelectedId(null)}
+            onOpenMockEditor={isDemo ? undefined : (nodeId, inputName, jsonText) =>
+              postToHost({ type: "openMockEditor", nodeId, inputName, jsonText })}
+            mockSync={mockSync}
           />
         )}
       </div>
