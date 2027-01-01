@@ -5,14 +5,27 @@
   "version": "0.1.0",
   "publisher": "developurror",
   "license": "AGPL-3.0-or-later",
-  "engines": { "vscode": "^1.85.0" },
-  "categories": ["Debuggers", "Visualization"],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Debuggers",
+    "Visualization"
+  ],
   "activationEvents": [],
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
-      { "command": "codecelotGraph.open", "title": "Codecelot Graph: Open Graph", "icon": "$(type-hierarchy)" },
-      { "command": "codecelotGraph.refresh", "title": "Codecelot Graph: Refresh Index", "icon": "$(refresh)" }
+      {
+        "command": "codecelotGraph.open",
+        "title": "Codecelot Graph: Open Graph",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "codecelotGraph.refresh",
+        "title": "Codecelot Graph: Refresh Index",
+        "icon": "$(refresh)"
+      }
     ],
     "configuration": {
       "title": "Codecelot Graph",
@@ -40,5 +53,13 @@
     "@vscode/vsce": "^3.0.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/developurror/Codecelot-Graph.git"
+  },
+  "homepage": "https://github.com/developurror/Codecelot-Graph",
+  "bugs": {
+    "url": "https://github.com/developurror/Codecelot-Graph/issues"
   }
 }
