@@ -20,7 +20,8 @@ import { DiffPanel } from "./components/DiffPanel";
 import { ProbePanel, type MockEditorSync } from "./components/ProbePanel";
 import { demoBudgets, demoDiff, demoIndex, demoProbeResult } from "./demo";
 import {
-  NODE_HEIGHT, NODE_WIDTH, callOrder, chainOf, layoutHierarchy,
+  GRID_SIZE, NODE_HEIGHT, NODE_WIDTH, callOrder, chainOf,
+  layoutHierarchy, snapToGrid,
 } from "./layout";
 import { getVsCodeApi, postToHost } from "./vscode";
 
@@ -46,6 +47,7 @@ export default function App() {
   const [mode, setMode] = useState<GraphMode>("edition");
   const [search, setSearch] = useState("");
   const [hideFiltered, setHideFiltered] = useState(true);
+  const [gridOn, setGridOn] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
@@ -106,6 +108,10 @@ export default function App() {
           setIndex(message.index);
           setBudgets(message.budgets);
           setLayouts(message.layouts);
+          setGridOn(message.gridOn);
+          break;
+        case "gridChanged":
+          setGridOn(message.gridOn);
           break;
         case "layoutSaved":
           setLayouts((old) => ({ ...old, [message.scopeKey]: message.positions }));
@@ -324,6 +330,31 @@ export default function App() {
   const changeZoom = (factor: number) =>
     setZoom((current) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current * factor)));
 
+  // Fit the whole scope in the viewport, centred.
+  const fitView = () => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const pad = 24;
+    const nextZoom = Math.min(
+      MAX_ZOOM,
+      Math.max(MIN_ZOOM, Math.min(
+        (viewport.clientWidth - pad * 2) / canvasSize.width,
+        (viewport.clientHeight - pad * 2) / canvasSize.height,
+      )),
+    );
+    setZoom(nextZoom);
+    setPan({
+      x: (viewport.clientWidth - canvasSize.width * nextZoom) / 2,
+      y: (viewport.clientHeight - canvasSize.height * nextZoom) / 2,
+    });
+  };
+
+  const toggleGrid = () => {
+    const next = !gridOn;
+    setGridOn(next);
+    if (!isDemo) postToHost({ type: "setGrid", gridOn: next });
+  };
+
   const savePositions = (positions: Positions) => {
     setLayouts((old) => ({ ...old, [currentScopeKey]: positions }));
     if (!isDemo) {
@@ -378,8 +409,12 @@ export default function App() {
         const positions = {
           ...manualPositions,
           [nodeDrag.current.displayId]: {
-            x: Math.round(nodeDrag.current.nodeX + deltaX),
-            y: Math.round(nodeDrag.current.nodeY + deltaY),
+            x: gridOn
+              ? snapToGrid(nodeDrag.current.nodeX + deltaX)
+              : Math.round(nodeDrag.current.nodeX + deltaX),
+            y: gridOn
+              ? snapToGrid(nodeDrag.current.nodeY + deltaY)
+              : Math.round(nodeDrag.current.nodeY + deltaY),
           },
         };
         dragPositions.current = positions;
@@ -576,6 +611,16 @@ export default function App() {
         >
           <span className="codicon codicon-type-hierarchy" aria-hidden="true" /> Auto-layout
         </button>
+        <button
+          className={gridOn ? "toolbar-button toolbar-button-active" : "toolbar-button"}
+          title={gridOn
+            ? "Dotted grid on; dragged nodes snap to it. Click to hide the grid."
+            : "Show the dotted grid; dragged nodes snap to it."}
+          aria-pressed={gridOn}
+          onClick={toggleGrid}
+        >
+          <span className="codicon codicon-layout" aria-hidden="true" /> Grid
+        </button>
         {Object.keys(manualPositions).length > 0 && (
           <button
             className="toolbar-button"
@@ -597,6 +642,14 @@ export default function App() {
           </button>
           <button
             className="icon-button"
+            title="Fit view"
+            aria-label="Fit view"
+            onClick={fitView}
+          >
+            <span className="codicon codicon-screen-full" aria-hidden="true" />
+          </button>
+          <button
+            className="icon-button"
             title="Reset pan and zoom"
             aria-label="Reset pan and zoom"
             onClick={() => {
@@ -604,7 +657,7 @@ export default function App() {
               setZoom(1);
             }}
           >
-            <span className="codicon codicon-screen-full" aria-hidden="true" />
+            <span className="codicon codicon-screen-normal" aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -625,7 +678,11 @@ export default function App() {
 
       <div className="main">
         <div
-          className="viewport"
+          className={gridOn ? "viewport viewport-grid" : "viewport"}
+          style={gridOn ? {
+            backgroundSize: `${GRID_SIZE * zoom}px ${GRID_SIZE * zoom}px`,
+            backgroundPosition: `${pan.x}px ${pan.y}px`,
+          } : undefined}
           ref={viewportRef}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
@@ -669,9 +726,9 @@ export default function App() {
                   const fromExternal = from.display.kind === "external";
                   const toExternal = to.display.kind === "external";
                   const x1 = from.x + NODE_WIDTH / 2;
-                  const y1 = fromExternal ? from.y + NODE_HEIGHT / 2 : from.y + NODE_HEIGHT;
+                  const y1 = fromExternal ? from.y + 58 : from.y + NODE_HEIGHT;
                   const x2 = to.x + NODE_WIDTH / 2;
-                  const y2 = toExternal ? to.y + NODE_HEIGHT / 2 : to.y;
+                  const y2 = toExternal ? to.y + 2 : to.y;
                   const bend = Math.max(36, Math.abs(y2 - y1) / 2);
                   const dimmed =
                     (!hideFiltered && (isExcluded(from.display) || isExcluded(to.display))) ||

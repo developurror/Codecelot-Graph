@@ -706,7 +706,7 @@ test("attach to a dead inspector reports plain instructions", async () => {
 // --- Scopes and hierarchy layout ---
 
 import { breadcrumbs, buildScopeView, scopeKey } from "../../shared/src/scope.ts";
-import { depthsById, layoutHierarchy } from "../../shared/src/layout.ts";
+import { GRID_SIZE, depthsById, layoutHierarchy, snapToGrid } from "../../shared/src/layout.ts";
 import type { GraphIndex } from "../../shared/src/types.ts";
 
 const scopeIndex: GraphIndex = {
@@ -801,4 +801,13 @@ test("hierarchy layout orders children under parents", () => {
   // A sorts before B, and aChild stays on A's side (no crossing).
   assert.ok((at("a")?.x ?? 0) < (at("b")?.x ?? 0));
   assert.ok((at("aChild")?.x ?? 0) < (at("bChild")?.x ?? 0));
+});
+
+test("snapToGrid rounds to the dotted grid spacing", () => {
+  assert.equal(GRID_SIZE, 22);
+  assert.equal(snapToGrid(0), 0);
+  assert.equal(snapToGrid(10), 0);
+  assert.equal(snapToGrid(12), 22);
+  assert.equal(snapToGrid(100), 110);
+  assert.equal(snapToGrid(-30), -22);
 });

@@ -73,17 +73,7 @@ export function NodeCard(props: Props) {
   return (
     <div
       className={classes}
-      style={
-        isExternal
-          ? // A true circle, centred in the node's layout box.
-            {
-              left: props.x + (NODE_WIDTH - NODE_HEIGHT) / 2,
-              top: props.y,
-              width: NODE_HEIGHT,
-              height: NODE_HEIGHT,
-            }
-          : { left: props.x, top: props.y, width: NODE_WIDTH, height: NODE_HEIGHT }
-      }
+      style={{ left: props.x, top: props.y, width: NODE_WIDTH, height: NODE_HEIGHT }}
       title={`${display.name} — ${display.subtitle}${
         display.drill ? " · click to open" : ""} · drag to move`}
       onPointerDown={(event) => props.onDragStart(display, event)}
@@ -98,42 +88,109 @@ export function NodeCard(props: Props) {
         props.onFocus(display);
       }}
     >
-      <div className="node-head">
-        <span className={`codicon ${KIND_ICONS[display.kind]}`} aria-hidden="true" />
-        <span className="node-name">{display.name}</span>
+      {isExternal ? (
+        <ExternalBody {...props} />
+      ) : (
+        <>
+          <div className="node-head">
+            <span className={`codicon ${KIND_ICONS[display.kind]}`} aria-hidden="true" />
+            <span className="node-name">{display.name}</span>
+            {display.entryPoint && (
+              <span className="badge badge-entry" title="Entry point">
+                entry
+              </span>
+            )}
+            {props.liveBadge && (
+              <span className="badge badge-live" title="A node inside is running live">
+                live
+              </span>
+            )}
+            <span className="node-kind-label">{display.kind}</span>
+          </div>
+
+          <div className="node-file">{display.subtitle}</div>
+
+          {node && (node.inputs.length > 0 || (node.emits?.length ?? 0) > 0) && (
+            <div className="node-io">
+              {node.inputs.length > 0 && (
+                <div
+                  className="node-io-row"
+                  title={node.inputs.map((input) => `${input.name}: ${input.typeText}`).join(", ")}
+                >
+                  <span className="node-io-dir">in</span>
+                  {node.inputs.map((input) => `${input.name}: ${input.typeText}`).join(", ")}
+                </div>
+              )}
+              {(node.emits?.length ?? 0) > 0 && (
+                <div className="node-io-row" title={`Emits: ${node.emits?.join(", ")}`}>
+                  <span className="node-io-dir">out</span>
+                  {node.emits?.join(", ")}
+                </div>
+              )}
+            </div>
+          )}
+
+          {display.confidence !== "resolved" && (
+            <div className="node-confidence" title="How sure the index is about this node">
+              <span className="codicon codicon-question" aria-hidden="true" />{" "}
+              {display.confidence}
+            </div>
+          )}
+
+          <div className="node-body">
+            {node ? (
+              <>
+                {mode === "edition" && <EditionBody {...props} node={node} />}
+                {mode === "debug" && <DebugBody run={run} lit={props.lit} />}
+                {mode === "performance" && (
+                  <PerformanceBody {...props} node={node} overBudget={overBudget} />
+                )}
+                {mode === "diff" && <DiffBody diff={props.diff} />}
+              </>
+            ) : (
+              <GroupBody {...props} />
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// External caller/callee, Luna style: purple-ringed circle with an
+// icon, the full name under it, and a small translucent detail card
+// (where it is, what it calls, how sure the index is).
+function ExternalBody({ display, calleeNames, liveBadge }: Props) {
+  return (
+    <div className="external-stack">
+      <div className="external-circle">
+        <span className={`codicon ${KIND_ICONS.external}`} aria-hidden="true" />
         {display.entryPoint && (
-          <span className="badge badge-entry" title="Entry point">
+          <span className="badge badge-entry external-entry" title="Entry point">
             entry
           </span>
         )}
-        {props.liveBadge && (
-          <span className="badge badge-live" title="A node inside is running live">
+        {liveBadge && (
+          <span className="badge badge-live external-entry" title="Running live">
             live
           </span>
         )}
       </div>
-
-      <div className="node-file">{display.subtitle}</div>
-
-      {display.confidence !== "resolved" && (
-        <div className="node-confidence" title="How sure the index is about this node">
-          <span className="codicon codicon-question" aria-hidden="true" />{" "}
-          {display.confidence}
+      <div className="external-name">{display.name}</div>
+      <div className="external-detail">
+        <div className="external-detail-line" title={display.subtitle}>
+          {display.subtitle}
         </div>
-      )}
-
-      <div className="node-body">
-        {node ? (
-          <>
-            {mode === "edition" && <EditionBody {...props} node={node} />}
-            {mode === "debug" && <DebugBody run={run} lit={props.lit} />}
-            {mode === "performance" && (
-              <PerformanceBody {...props} node={node} overBudget={overBudget} />
-            )}
-            {mode === "diff" && <DiffBody diff={props.diff} />}
-          </>
-        ) : (
-          <GroupBody {...props} />
+        {calleeNames.length > 0 && (
+          <div className="external-detail-line" title={calleeNames.join(", ")}>
+            calls {calleeNames.join(", ")}
+          </div>
+        )}
+        {display.confidence !== "resolved" && (
+          <div className="node-confidence" title="How sure the index is about this node">
+            <span className="codicon codicon-question" aria-hidden="true" />{" "}
+            {display.confidence}
+          </div>
         )}
       </div>
     </div>
