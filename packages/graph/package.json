@@ -53,6 +53,28 @@
           "type": "string",
           "default": "node src/server.ts",
           "description": "Command that starts your app for live lighting. Node commands get the inspector attached."
+        },
+        "codecelotGraph.liveMode": {
+          "type": "string",
+          "enum": [
+            "spawn",
+            "attach"
+          ],
+          "default": "spawn",
+          "description": "spawn runs liveCommand with the Node inspector. attach connects to an already-running Node process (for example in Docker) and detaches without killing it."
+        },
+        "codecelotGraph.liveAttachUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:9229",
+          "description": "Node inspector address for attach mode, for example the Docker-published http://127.0.0.1:9229."
+        },
+        "codecelotGraph.livePathMap": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Container path prefix to workspace path prefix for attach mode, for example {\"/app\": \"server\"}. Suffix matching covers most layouts without this."
         }
       }
     }

@@ -54,9 +54,45 @@ probe a function inside it instead.
 
 ## Live lighting
 
-**Start live** runs your app command (`codecelotGraph.liveCommand`
-setting) with the Node inspector attached.
-Nodes light in the order they run while you use the app.
+**Start live** lights nodes in the order they run while you use
+the app. Two modes, picked by the `codecelotGraph.liveMode` setting:
+
+- `spawn` (default) runs your app command
+  (`codecelotGraph.liveCommand`) with the Node inspector attached.
+- `attach` connects to an already-running Node process, for
+  example in Docker. **Stop live** detaches; the process keeps
+  running.
+
+### Attach to Docker
+
+Run Node in the container with the inspector on all interfaces and
+publish the port on localhost only:
+
+```yaml
+services:
+  server:
+    command: node --inspect=0.0.0.0:9229 server/src/index.ts
+    ports:
+      - "127.0.0.1:9229:9229"
+```
+
+Then set:
+
+```json
+{
+  "codecelotGraph.liveMode": "attach",
+  "codecelotGraph.liveAttachUrl": "http://127.0.0.1:9229"
+}
+```
+
+Container paths are matched to workspace files by suffix, so
+`/app/server/src/db.ts` finds `server/src/db.ts` with no config.
+When your layout needs it, `codecelotGraph.livePathMap` maps a
+container prefix to a workspace prefix, for example
+`{ "/app": "server" }`.
+
+The inspector port allows full control of the Node process.
+Keep it bound to `127.0.0.1` and never publish it publicly.
 
 ## Filter
 
