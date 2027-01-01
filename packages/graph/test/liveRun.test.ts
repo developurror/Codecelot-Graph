@@ -4,11 +4,14 @@
 // command. No docker daemon required.
 
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
-  appendNodeOptions, composeOverrideYaml, detectPackageScripts,
-  findComposeFile, isNodeService, liveRunSourceOrder,
-  parseComposeServices,
+  appendNodeOptions, classifyComposeService, composeOverrideYaml,
+  detectPackageScripts, findComposeFile, isNodeService,
+  liveRunSourceOrder, parseComposeServices,
 } from "../../shared/src/liveRun.ts";
 import { startLive } from "../src/live.ts";
 import { indexFiles } from "../../shared/src/indexer.ts";
@@ -55,6 +58,94 @@ test("compose services parse with image, command, NODE_OPTIONS", () => {
   assert.equal(isNodeService(services[2]), true);
   assert.equal(isNodeService({ name: "x", image: "redis" }), false);
   assert.equal(isNodeService({ name: "x" }), false);
+});
+
+test("build service is judged by its Dockerfile, not compose image/command", () => {
+  const [sample] = parseComposeServices(`
+services:
+  sample:
+    build: .
+    ports:
+      - "3000:3000"
+`);
+  assert.deepEqual(sample.build, { context: "." });
+  const dockerfile = `
+FROM node:22-bookworm-slim AS build
+WORKDIR /app
+RUN npm ci && npm run build
+FROM node:22-bookworm-slim
+WORKDIR /app
+COPY --from=build /app/server/dist ./server/dist
+CMD ["node", "server/dist/index.js"]
+`;
+  assert.equal(classifyComposeService(sample, dockerfile).status, "node");
+  assert.equal(isNodeService(sample, dockerfile), true);
+});
+
+test("compose build context, dockerfile, and target parse", () => {
+  const [api] = parseComposeServices(`
+services:
+  api:
+    build:
+      context: ./server
+      dockerfile: Dockerfile.dev
+      target: runtime
+`);
+  assert.deepEqual(api.build, {
+    context: "./server",
+    dockerfile: "Dockerfile.dev",
+    target: "runtime",
+  });
+  const dockerfile = `
+FROM node:22 AS build
+RUN npm run build
+FROM nginx:alpine AS web
+COPY --from=build /app/dist /usr/share/nginx/html
+FROM node:22-alpine AS runtime
+CMD node dist/index.js
+`;
+  assert.equal(classifyComposeService(api, dockerfile).status, "node");
+});
+
+test("Dockerfile CMD can confirm Node on a custom final stage", () => {
+  const service = { name: "sample", build: { context: "." } };
+  const dockerfile = `
+FROM custom/runtime:latest
+COPY . .
+ENTRYPOINT ["/usr/local/bin/node", "server/dist/index.js"]
+`;
+  assert.equal(classifyComposeService(service, dockerfile).status, "node");
+});
+
+test("missing or inconclusive Dockerfile allows build service with warning", () => {
+  const service = { name: "sample", build: { context: "." } };
+  const missing = classifyComposeService(service);
+  assert.equal(missing.status, "unknown");
+  assert.match(missing.warning ?? "", /Trying anyway/);
+  assert.match(missing.warning ?? "", /NODE_OPTIONS is harmless/);
+
+  const inconclusive = classifyComposeService(service, `
+FROM custom/runtime:latest
+CMD ["./start.sh"]
+`);
+  assert.equal(inconclusive.status, "unknown");
+  assert.match(inconclusive.warning ?? "", /no inspector will answer/);
+});
+
+test("positively non-Node services still hard reject", () => {
+  assert.equal(
+    classifyComposeService({ name: "db", image: "postgres:16" }).status,
+    "non-node");
+  assert.equal(
+    classifyComposeService({ name: "web", image: "nginx:alpine" }).status,
+    "non-node");
+  assert.equal(classifyComposeService(
+    { name: "web", build: { context: "." } },
+    "FROM nginx:alpine\nCMD [\"nginx\", \"-g\", \"daemon off;\"]\n",
+  ).status, "non-node");
+  assert.equal(
+    classifyComposeService({ name: "custom", image: "example/app" }).status,
+    "unknown");
 });
 
 test("compose override publishes localhost inspector via NODE_OPTIONS only", () => {
@@ -139,5 +230,48 @@ test("NODE_OPTIONS spawn attaches without rewriting the command", async () => {
       notes.join(" | "));
   } finally {
     session.stop();
+  }
+});
+
+test("stop kills a spawned process group that ignores SIGTERM", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "codecelot-live-stop-"));
+  const pidFile = path.join(dir, "pid");
+  const script =
+    "const fs=require('fs');" +
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));` +
+    "process.on('SIGTERM', () => {});" +
+    "setInterval(() => {}, 1000);";
+  const notes: string[] = [];
+  const session = startLive(
+    `node -e ${JSON.stringify(script)}`, dir, indexFiles([]),
+    () => {}, (_running, note) => notes.push(note),
+    { nodeOptionsInspect: true, inspectPort: 19230 });
+  try {
+    const deadline = Date.now() + 8000;
+    let pid = 0;
+    while (Date.now() < deadline && !pid) {
+      try {
+        pid = Number(readFileSync(pidFile, "utf8"));
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    assert.ok(pid > 0, notes.join(" | "));
+    session.stop();
+    session.stop(); // idempotent
+    const killDeadline = Date.now() + 5000;
+    let alive = true;
+    while (Date.now() < killDeadline && alive) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      } catch {
+        alive = false;
+      }
+    }
+    assert.equal(alive, false, "SIGTERM-ignoring child survived Stop");
+  } finally {
+    session.stop();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

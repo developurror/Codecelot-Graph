@@ -304,20 +304,40 @@ function connectInspector(
 
 // Kill a spawned process and, on POSIX, its whole process group,
 // so children the app started do not outlive the live session.
+// SIGTERM first, then SIGKILL after a grace period for processes
+// that ignore termination; Stop/reset must not leave a stuck app
+// holding the inspector port.
 function killTree(child: ChildProcess): void {
-  if (child.pid && process.platform !== "win32") {
+  const signalGroup = (signal: NodeJS.Signals): boolean => {
+    if (!child.pid || process.platform === "win32") return false;
     try {
-      process.kill(-child.pid, "SIGTERM");
-      return;
+      process.kill(-child.pid, signal);
+      return true;
     } catch {
-      // Group already gone; fall through to the child itself.
+      return false;
+    }
+  };
+  if (!signalGroup("SIGTERM")) {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Already exited.
     }
   }
-  try {
-    child.kill();
-  } catch {
-    // Already exited.
-  }
+  // Escalate against the group even if the shell leader exited:
+  // its children keep the process-group id and may be the ones
+  // ignoring SIGTERM.
+  const timer = setTimeout(() => {
+    if (!signalGroup("SIGKILL")
+      && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+  }, 2000);
+  timer.unref?.();
 }
 
 export interface StartLiveOptions {
