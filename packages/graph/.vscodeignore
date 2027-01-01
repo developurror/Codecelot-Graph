@@ -1,0 +1,8 @@
+src/**
+webview/src/**
+webview/node_modules/**
+test/**
+scripts/**
+node_modules/**
+tsconfig.json
+.vscode/**

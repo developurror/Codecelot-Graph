@@ -21,3 +21,27 @@ Codecelot Graph is a VS Code extension (also works in VS Code forks). It shows y
 ## Licence
 
 AGPL-3.0-or-later. Copyright (C) 2027 the developurror.
+
+## Try it
+
+```bash
+git clone https://github.com/developurror/Codecelot-Graph.git
+cd Codecelot-Graph
+git checkout develop
+npm --prefix packages/graph install
+npm --prefix packages/graph/webview install
+npm run build
+npm run package
+code --install-extension packages/graph/codecelot-graph-0.1.0.vsix
+```
+
+Then open a JS/TS project in VS Code and run **Codecelot Graph: Open Graph**
+from the command palette. The bundled fixture works well:
+open `fixtures/palette-app`, open the graph, probe `exportPalette`, and
+start live mode (default command runs the fixture demo through
+`codecelotGraph.liveCommand` if you set it to `node scripts/demo.ts`).
+
+Limits in this version: JS/TS indexing is heuristic with honest
+resolved/guessed/unresolved labels; probe runs in a sandbox where
+non-relative imports are stubbed and named; live lighting attaches to
+Node apps through the inspector only.

@@ -1,0 +1,1 @@
+{"description":"Small TypeScript fixture project for Codecelot Graph indexing, probe, and live-lighting checks.","name":"palette-app-fixture","private":true,"scripts":{"demo":"node scripts/demo.ts","test":"node --test src/palette.test.ts"},"type":"module","version":"0.1.0"}
