@@ -226,3 +226,115 @@ export function spawnExitMessage(options: {
     "--inspect=0.0.0.0:9229 in the container. Otherwise check " +
     "codecelotGraph.liveCommand starts the app from this workspace.";
 }
+
+// --- Compiled output matching (dist JS against src TS) ---
+
+const BUILD_DIRS = new Set(["dist", "build", "out", "lib", ".next", "esm", "cjs"]);
+const SOURCE_DIRS = new Set(["src", "source", "sources"]);
+
+// Does a compiled script correspond to an indexed source file?
+// server/dist/routes/feed.js ~ server/src/routes/feed.ts: segments
+// align from the end, build folder may stand in for source folder,
+// extra container prefix segments are fine. A different folder
+// tail (dist/other/feed.js) does not match.
+export function compiledScriptMatchesFile(
+  scriptUrl: string,
+  workspaceFile: string,
+  pathMap: Array<[string, string]>,
+): boolean {
+  if (scriptMatchesFile(scriptUrl, workspaceFile, pathMap)) return true;
+  const mapped = mapContainerPath(scriptPathOf(scriptUrl), pathMap)
+    .replace(/^\//, "");
+  const stem = (path: string) =>
+    path.replace(/\.(mjs|cjs|js|jsx|ts|tsx|vue)$/, "");
+  const scriptParts = stem(mapped).split("/").filter(Boolean);
+  const targetParts = stem(workspaceFile.replace(/^\//, ""))
+    .split("/").filter(Boolean);
+  if (!scriptParts.length || !targetParts.length) return false;
+  if (scriptParts[scriptParts.length - 1]
+    !== targetParts[targetParts.length - 1]) return false;
+  let i = scriptParts.length - 2;
+  let j = targetParts.length - 2;
+  let sawBuildDir = false;
+  while (i >= 0 && j >= 0) {
+    const scriptPart = scriptParts[i];
+    const targetPart = targetParts[j];
+    if (scriptPart === targetPart) {
+      i--; j--; continue;
+    }
+    if (BUILD_DIRS.has(scriptPart) && SOURCE_DIRS.has(targetPart)) {
+      sawBuildDir = true;
+      i--; j--; continue;
+    }
+    return false;
+  }
+  // One side may run out: container prefix on the script side, or
+  // package prefix (server/) on the workspace side when the build
+  // root was the package folder.
+  return sawBuildDir;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function lineColumnAt(
+  source: string, offset: number,
+): { line: number; column: number } {
+  const before = source.slice(0, offset);
+  const line = before.split("\n").length - 1;
+  return { line, column: offset - (before.lastIndexOf("\n") + 1) };
+}
+
+// Body opening brace at or after offset, within a sane window.
+function bodyPositionAfter(
+  source: string, offset: number,
+): { line: number; column: number } {
+  const window = source.slice(offset, offset + 600);
+  const brace = window.indexOf("{");
+  return lineColumnAt(source, brace === -1 ? offset : offset + brace + 1);
+}
+
+// Name-based fallback: find a function/method/route-handler
+// definition in compiled JS text. Returns 0-based line/column at
+// the body start, or undefined when the name is not defined there
+// (minified/renamed code honestly stays unarmed).
+export function findCompiledDefinition(
+  source: string,
+  nodeName: string,
+): { line: number; column: number } | undefined {
+  const route = nodeName.match(
+    /^(GET|POST|PUT|PATCH|DELETE|ALL)\s+(\/\S*)$/i);
+  if (route) {
+    const path = route[2];
+    const quoted = new RegExp(
+      `(['"\`])${escapeRegExp(path)}\\1`, "g");
+    let match: RegExpExecArray | null;
+    while ((match = quoted.exec(source)) !== null) {
+      const after = source.slice(match.index, match.index + 800);
+      const handler = after.search(/=>|function\s*\(/);
+      if (handler !== -1) {
+        return bodyPositionAfter(source, match.index + handler);
+      }
+    }
+    return undefined;
+  }
+  const name = escapeRegExp(nodeName);
+  const patterns = [
+    // function name(...) { / async function name
+    new RegExp(`\\b(?:async\\s+)?function\\s*\\*?\\s*${name}\\s*\\(`),
+    // const name = (...) => / name = async (...) =>
+    new RegExp(`\\b${name}\\s*=\\s*(?:async\\s*)?(?:function\\s*)?\\(`),
+    // name: (...) => / name: function
+    new RegExp(`\\b${name}\\s*:\\s*(?:async\\s*)?(?:function\\s*)?\\(`),
+    // method shorthand at line start: name(args) {
+    new RegExp(`^\\s*(?:async\\s+)?${name}\\s*\\([^)]*\\)\\s*\\{`, "m"),
+    // exports.name = name / exports.name = (...) =>
+    new RegExp(`\\bexports\\.${name}\\s*=`),
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(source);
+    if (match) return bodyPositionAfter(source, match.index);
+  }
+  return undefined;
+}
