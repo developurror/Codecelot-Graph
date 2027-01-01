@@ -3,7 +3,7 @@
 import type { GraphIndex } from "../../../shared/src/types";
 
 export {
-  NODE_HEIGHT, NODE_WIDTH, layoutHierarchy,
+  GRID_SIZE, NODE_HEIGHT, NODE_WIDTH, layoutHierarchy, snapToGrid,
 } from "../../../shared/src/layout";
 export type { Layout, Placed } from "../../../shared/src/layout";
 

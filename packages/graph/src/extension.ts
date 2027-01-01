@@ -76,7 +76,8 @@ async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
   currentIndex = indexFiles(currentFiles);
   const budgets = context.workspaceState.get<Record<string, number>>("budgets", {});
   const layouts = context.workspaceState.get<SavedLayouts>("layouts", {});
-  post({ type: "index", index: currentIndex, budgets, layouts });
+  const gridOn = context.workspaceState.get<boolean>("gridOn", true);
+  post({ type: "index", index: currentIndex, budgets, layouts, gridOn });
   await refreshDiff();
 }
 
@@ -375,6 +376,12 @@ async function handleMessage(
         scopeKey: message.scopeKey,
         positions: message.positions,
       });
+      break;
+    }
+    case "setGrid": {
+      // Dotted grid + snap preference, shared by panel and sidebar.
+      await context.workspaceState.update("gridOn", message.gridOn);
+      post({ type: "gridChanged", gridOn: message.gridOn });
       break;
     }
     case "setBudget": {

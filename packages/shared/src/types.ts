@@ -77,6 +77,7 @@ export type WebviewMessage =
   | { type: "startLive" }
   | { type: "stopLive" }
   | { type: "setBudget"; nodeId: string; budgetMillis: number }
+  | { type: "setGrid"; gridOn: boolean }
   | { type: "requestDiff" }
   | { type: "openDiff"; nodeId: string }
   | { type: "openMockEditor"; nodeId: string; inputName: string; jsonText: string }
@@ -93,12 +94,14 @@ export type HostMessage =
       index: GraphIndex;
       budgets: Record<string, number>;
       layouts: SavedLayouts;
+      gridOn: boolean;
     }
   | {
       type: "layoutSaved";
       scopeKey: string;
       positions: Record<string, { x: number; y: number }>;
     }
+  | { type: "gridChanged"; gridOn: boolean }
   | { type: "highlightNode"; nodeId: string | null }
   | { type: "probeResult"; result: ProbeResult }
   | { type: "liveEvent"; nodeId: string; atMillis: number }

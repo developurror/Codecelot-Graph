@@ -3,8 +3,15 @@
 // walk along the wires; siblings are ordered by their parents'
 // positions (barycenter) to keep wire crossings down.
 
-export const NODE_WIDTH = 224;
-export const NODE_HEIGHT = 124;
+export const NODE_WIDTH = 236;
+export const NODE_HEIGHT = 148;
+// Dotted canvas grid spacing; dragged nodes snap to it when shown.
+export const GRID_SIZE = 22;
+
+// Nearest grid coordinate, for snap-while-dragging.
+export function snapToGrid(value: number, grid: number = GRID_SIZE): number {
+  return Math.round(value / grid) * grid;
+}
 const GAP_X = 44;
 const GAP_Y = 64;
 const PADDING = 24;
