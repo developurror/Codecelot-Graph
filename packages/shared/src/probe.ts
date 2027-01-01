@@ -30,7 +30,13 @@ export function parseMockValue(raw: string, typeText: string): unknown {
       return text;
     }
   }
-  return text.replace(/^['"]|['"]$/g, "");
+  const single = text.replace(/^['"]|['"]$/g, "");
+  // A bare value for an array type means a one-element array,
+  // so typing cat! into a string[] field probes with ["cat!"].
+  if (typeText.trim().endsWith("[]")) {
+    return [parseMockValue(single, typeText.trim().slice(0, -2))];
+  }
+  return single;
 }
 
 // Short readable text for a value, capped so cards stay readable.
@@ -50,12 +56,149 @@ export function valueText(value: unknown): string {
 export function stripTypes(source: string): string {
   return source
     .replace(/^\s*import\s+type\s+[^;]+;/gm, "")
-    .replace(/^\s*export\s+type\s+\{[^}]+\};?/gm, "")
+    .replace(/^\s*export\s+type\s+\{[^}]+\}\s*(?:from\s+['"][^'"]+['"])?;?/gm, "")
     .replace(/^\s*(export\s+)?(interface|type)\s+[A-Za-z_$][\w$]*[^{=]*(\{[^}]*\}|=[^;]+;)/gm, "")
-    .replace(/\)\s*:\s*[A-Za-z_$][\w$<>\[\]| ]*(?=\s*\{)/g, ")")
-    .replace(/([(,]\s*[A-Za-z_$][\w$]*)\s*:\s*[A-Za-z_$'\"][\w$<>\[\]|'\" ]*(?=[,)])/g, "$1")
-    .replace(/(\b(?:const|let|var)\s+[A-Za-z_$][\w$]*)\s*:\s*[A-Za-z_$][\w$<>\[\]| ]*(?=\s*=)/g, "$1")
-    .replace(/\s+as\s+[A-Za-z_$][\w$<>\[\]]*/g, "");
+    .replace(/\)\s*:\s*[A-Za-z_$][\w$<>\[\]|&'\",. ]*?(?=\s*(?:\{|=>))/g, ")")
+    .replace(/([(,]\s*[A-Za-z_$][\w$]*)\??\s*:\s*[A-Za-z_$'\"][\w$<>\[\]|&'\" ,.]*?(?=[,)])/g, "$1")
+    .replace(/(\b(?:const|let|var)\s+[A-Za-z_$][\w$]*)\s*:\s*[A-Za-z_$][\w$<>\[\]|& ,.]*?(?=\s*=)/g, "$1")
+    .replace(/\s+(?:as|satisfies)\s+[A-Za-z_$][\w$<>\[\]]*/g, "")
+    .replace(/\b(?:private|public|protected|readonly|abstract|declare)\s+(?=[A-Za-z_$#][\w$]*\s*[:=(])/g, "");
+}
+
+// One named binding from an import/export list: "a", "a as b", "type A".
+// Returns [sourceName, localName], or null for type-only entries.
+function parseBinding(part: string): [string, string] | null {
+  const text = part.trim();
+  if (!text || text.startsWith("type ")) return null;
+  const match = text.match(/^([A-Za-z_$][\w$]*|'[^']+'|"[^"]+")(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+  if (!match) return null;
+  const sourceName = match[1].replace(/^['"]|['"]$/g, "");
+  return [sourceName, match[2] ?? sourceName];
+}
+
+// Rewrite ESM import/export syntax to sandbox require/exports calls.
+// Every import form is handled: default, named, namespace, mixed,
+// side-effect, and re-exports. Export lists are collected and returned
+// separately so they run after the module body (const bindings exist
+// by then) and before function registration (instrumentation wins).
+export function transformModuleSyntax(
+  source: string,
+  path: string,
+): { code: string; exportLines: string[]; importSources: string[] } {
+  const exportLines: string[] = [];
+  const importSources: string[] = [];
+  let moduleCounter = 0;
+  const requireCall = (from: string) => {
+    importSources.push(from);
+    return `__require(${JSON.stringify(from)}, ${JSON.stringify(path)})`;
+  };
+
+  let code = source;
+  // Side-effect import: import "x";
+  code = code.replace(
+    /^\s*import\s+['"`]([^'"`]+)['"`]\s*;?/gm,
+    (_whole, from: string) => `${requireCall(from)};`,
+  );
+  // Imports with bindings, possibly multiline.
+  code = code.replace(
+    /^\s*import\s+([\s\S]*?)\s+from\s+['"`]([^'"`]+)['"`]\s*;?/gm,
+    (_whole, clause: string, from: string) => {
+      // Type-only imports load nothing. A lone "type" clause is a
+      // default binding named type, which is valid and kept.
+      if (/^type\s+(?:\{|\*|[A-Za-z_$])/.test(clause.trim())) return "";
+      const moduleName = `__mod${moduleCounter++}`;
+      const lines = [`const ${moduleName} = ${requireCall(from)};`];
+      let rest = clause.trim();
+      const namedMatch = rest.match(/\{([\s\S]*)\}/);
+      if (namedMatch) {
+        const names = namedMatch[1].split(",")
+          .map(parseBinding)
+          .filter((binding): binding is [string, string] => binding !== null)
+          .map(([sourceName, localName]) =>
+            sourceName === localName ? sourceName : `${sourceName}: ${localName}`)
+          .join(", ");
+        if (names) lines.push(`const { ${names} } = ${moduleName};`);
+        rest = rest.replace(/\{[\s\S]*\}/, "").replace(/,\s*$/, "").trim();
+      }
+      const namespaceMatch = rest.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/);
+      if (namespaceMatch) {
+        lines.push(`const ${namespaceMatch[1]} = ${moduleName};`);
+        rest = rest.replace(namespaceMatch[0], "").replace(/,\s*$/, "").trim();
+      }
+      const defaultMatch = rest.match(/^([A-Za-z_$][\w$]*)$/);
+      if (defaultMatch) {
+        // Default binding falls back to the module itself (CommonJS shape).
+        lines.push(
+          `const ${defaultMatch[1]} = ${moduleName}.default ?? ${moduleName};`);
+      }
+      return lines.join("\n");
+    },
+  );
+  // Type-only re-exports load nothing.
+  code = code.replace(
+    /^\s*export\s+type\s+\{[^}]+\}\s*(?:from\s+['"][^'"]+['"])?;?/gm, "");
+  // Re-export everything: export * from "x"; / export * as ns from "x";
+  code = code.replace(
+    /^\s*export\s+\*(?:\s+as\s+([A-Za-z_$][\w$]*))?\s+from\s+['"`]([^'"`]+)['"`]\s*;?/gm,
+    (_whole, namespace: string | undefined, from: string) => namespace
+      ? `__exports.${namespace} = ${requireCall(from)};`
+      : `Object.assign(__exports, ${requireCall(from)});`,
+  );
+  // Re-export named: export { a, b as c } from "x";
+  code = code.replace(
+    /^\s*export\s+\{([^}]+)\}\s+from\s+['"`]([^'"`]+)['"`]\s*;?/gm,
+    (_whole, list: string, from: string) => {
+      const moduleName = `__mod${moduleCounter++}`;
+      const lines = [`const ${moduleName} = ${requireCall(from)};`];
+      for (const part of list.split(",")) {
+        const binding = parseBinding(part);
+        if (binding) lines.push(`__exports.${binding[1]} = ${moduleName}.${binding[0]};`);
+      }
+      return lines.join("\n");
+    },
+  );
+  // Export list of local bindings: export { a, b as c };
+  code = code.replace(
+    /^\s*export\s+\{([^}]+)\}\s*;?/gm,
+    (_whole, list: string) => {
+      for (const part of list.split(",")) {
+        const binding = parseBinding(part);
+        if (binding) exportLines.push(`__exports.${binding[1]} = ${binding[0]};`);
+      }
+      return "";
+    },
+  );
+  code = code.replace(/export\s+default\s+/g, "__exports.default = ");
+  code = code.replace(
+    /export\s+(?=(?:async\s+)?function|const|let|var|class)/g, "");
+  // Dynamic import and import.meta, common in app entry files.
+  code = code.replace(/\bimport\s*\(/g, "__dynamicImport(");
+  code = code.replace(
+    /\bimport\.meta\b/g,
+    `({ url: ${JSON.stringify(`file:///probe-sandbox/${path}`)}, env: {} })`);
+  return { code, exportLines, importSources };
+}
+
+// Inert stub for bare imports (drizzle-orm, better-sqlite3, node:fs...).
+// Callable, constructible, and property access all return the stub, so
+// top-level setup like new Database(...) or drizzle(client) loads fine.
+// It is never thenable, so awaiting a stubbed call resolves immediately.
+export function makeStub(): unknown {
+  const target = function stub() {};
+  const stub: unknown = new Proxy(target, {
+    get: (_target, prop) => {
+      if (prop === "then") return undefined;
+      if (prop === Symbol.toPrimitive) return () => "";
+      if (prop === Symbol.iterator) return () => [][Symbol.iterator]();
+      if (prop === Symbol.asyncIterator) return () => ([] as unknown as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+      if (prop === Symbol.toStringTag) return "Stub";
+      return stub;
+    },
+    apply: () => stub,
+    construct: () => stub as object,
+    has: () => true,
+  });
+  return stub;
 }
 
 interface ModuleRecord {
@@ -76,6 +219,7 @@ export async function runProbe(
   const nodeByFileAndName = new Map(index.nodes.map((node) => [node.id, node]));
   const fileByPath = new Map(files.map((file) => [file.path, file]));
   const moduleCache = new Map<string, ModuleRecord>();
+  const loading = new Map<string, Promise<ModuleRecord>>();
   const stubbedImports: string[] = [];
 
   // Wrap a function so calls record count, time, value, and errors.
@@ -111,66 +255,8 @@ export async function runProbe(
     };
   }
 
-  // Load one module inside the sandbox, resolving relative imports.
-  function loadModule(path: string): ModuleRecord {
-    const cached = moduleCache.get(path);
-    if (cached) return cached;
-    const file = fileByPath.get(path);
-    const record: ModuleRecord = { exports: {} };
-    moduleCache.set(path, record);
-    if (!file) return record;
-
-    let code = stripTypes(file.text);
-    // Rewrite imports to sandbox require calls.
-    code = code.replace(
-      /import\s+(?:\{([^}]+)\}|([A-Za-z_$][\w$]*))\s+from\s+['"`]([^'"`]+)['"`];?/g,
-      (_whole, named: string, fallback: string, source: string) => {
-        if (named) {
-          const names = named.split(",").map((part) => part.trim()).filter(Boolean)
-            .map((part) => part.replace(/\s+as\s+/, ": ")).join(", ");
-          return `const { ${names} } = __require(${JSON.stringify(source)}, ${JSON.stringify(path)});`;
-        }
-        return `const ${fallback} = __require(${JSON.stringify(source)}, ${JSON.stringify(path)}).default;`;
-      },
-    );
-    code = code.replace(/export\s+default\s+/g, "__exports.default = ");
-    code = code.replace(/export\s+(?=(?:async\s+)?function|const|let|var|class)/g, "");
-
-    const names = [...code.matchAll(/(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/g)]
-      .map((match) => match[1] ?? match[2]);
-    const registerLines = names.map((name) =>
-      `try { __register(${JSON.stringify(name)}, ${name}); } catch {}`).join("\n");
-    const context = vm.createContext({
-      console: { log: () => {}, warn: () => {}, error: () => {} },
-      __exports: record.exports,
-      __require: (source: string, fromPath: string) => requireFrom(source, fromPath),
-      __register: (name: string, value: unknown) => {
-        if (typeof value !== "function") return;
-        const node = nodeByFileAndName.get(`${path}#${name}`);
-        record.exports[name] = node
-          ? instrument(node.id, value as (...args: unknown[]) => unknown)
-          : value;
-      },
-      setTimeout, clearTimeout, Promise, JSON, Math, Date,
-      process: { cwd: () => '/probe-sandbox', env: {} },
-    });
-    const script = new vm.Script(`(async () => {\n${code}\n${registerLines}\n})()`, { filename: path });
-    record.exports.__ready = script.runInContext(context, { timeout: 5000 }) as Promise<void>;
-    return record;
-  }
-
-  // Resolve an import: relative files load, everything else is a stub.
-  function requireFrom(source: string, fromPath: string): Record<string, unknown> {
-    if (!source.startsWith(".")) {
-      stubbedImports.push(source);
-      const stub = new Proxy({}, {
-        get: (_target, prop) => {
-          if (prop === "default") return stub;
-          return async () => undefined;
-        },
-      });
-      return stub as Record<string, unknown>;
-    }
+  // Resolve a relative import to an indexed file path, if one exists.
+  function resolveRelative(source: string, fromPath: string): string | undefined {
     const dir = fromPath.includes("/") ? fromPath.slice(0, fromPath.lastIndexOf("/")) : "";
     const parts: string[] = [];
     for (const part of `${dir}/${source}`.split("/")) {
@@ -178,23 +264,97 @@ export async function runProbe(
       if (part === "..") parts.pop();
       else parts.push(part);
     }
-    const base = parts.join("/");
-    const target = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`,
-      base.replace(/\.js$/, ".ts")].find((candidate) => fileByPath.has(candidate));
-    if (!target) {
-      stubbedImports.push(source);
-      return {};
+    const base = parts.join("/").replace(/\?.*$/, "");
+    return [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`,
+      base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx"),
+      `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.js`]
+      .find((candidate) => fileByPath.has(candidate));
+  }
+
+  // Resolve an import: relative files load, everything else is a stub.
+  function requireFrom(source: string, fromPath: string): Record<string, unknown> {
+    if (source.startsWith(".")) {
+      const target = resolveRelative(source, fromPath);
+      if (target) {
+        // Dependencies are preloaded before this module runs, so the
+        // record normally exists; a cycle or dynamic import may race,
+        // in which case the shared exports object fills in as it loads.
+        if (!moduleCache.has(target)) void loadModule(target, new Set([fromPath]));
+        return moduleCache.get(target)?.exports ?? {};
+      }
     }
-    return loadModule(target).exports;
+    stubbedImports.push(source);
+    return makeStub() as Record<string, unknown>;
+  }
+
+  // Load one module inside the sandbox. Relative dependencies load and
+  // finish first, so destructured imports see real bindings. The stack
+  // set breaks import cycles instead of deadlocking on them.
+  function loadModule(path: string, stack: Set<string>): Promise<ModuleRecord> {
+    const inFlight = loading.get(path);
+    if (inFlight) return inFlight;
+    const record: ModuleRecord = { exports: {} };
+    moduleCache.set(path, record);
+    const promise = (async (): Promise<ModuleRecord> => {
+      const file = fileByPath.get(path);
+      if (!file) return record;
+      const transformed = transformModuleSyntax(file.text, path);
+      const code = stripTypes(transformed.code);
+      const { exportLines, importSources } = transformed;
+      const nextStack = new Set([...stack, path]);
+      await Promise.all(importSources
+        .filter((source) => source.startsWith("."))
+        .map((source) => resolveRelative(source, path))
+        .filter((target): target is string =>
+          target !== undefined && !nextStack.has(target))
+        .map((target) => loadModule(target, nextStack)));
+
+      const names = [...code.matchAll(/(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/g)]
+        .map((match) => match[1] ?? match[2]);
+      const registerLines = names.map((name) =>
+        `try { __register(${JSON.stringify(name)}, ${name}); } catch {}`).join("\n");
+      const moduleObject: { exports: Record<string, unknown> } = { exports: record.exports };
+      const context = vm.createContext({
+        console: { log: () => {}, warn: () => {}, error: () => {} },
+        __exports: record.exports,
+        exports: record.exports,
+        module: moduleObject,
+        __require: (source: string, fromPath: string) => requireFrom(source, fromPath),
+        require: (source: string) => requireFrom(source, path),
+        __dynamicImport: async (source: string) => {
+          if (typeof source === "string" && source.startsWith(".")) {
+            const target = resolveRelative(source, path);
+            if (target) return (await loadModule(target, nextStack)).exports;
+          }
+          stubbedImports.push(String(source));
+          return makeStub();
+        },
+        __register: (name: string, value: unknown) => {
+          if (typeof value !== "function") return;
+          const node = nodeByFileAndName.get(`${path}#${name}`);
+          record.exports[name] = node
+            ? instrument(node.id, value as (...args: unknown[]) => unknown)
+            : value;
+        },
+        setTimeout, clearTimeout, Promise, JSON, Math, Date,
+        process: { cwd: () => "/probe-sandbox", env: {} },
+      });
+      const script = new vm.Script(
+        `(async () => {\n${code}\n${exportLines.join("\n")}\n${registerLines}\n})()`,
+        { filename: path });
+      await (script.runInContext(context, { timeout: 5000 }) as Promise<void>);
+      // CommonJS files assign module.exports instead of using exports.
+      if (moduleObject.exports !== record.exports) {
+        Object.assign(record.exports, moduleObject.exports);
+      }
+      return record;
+    })();
+    loading.set(path, promise);
+    return promise;
   }
 
   try {
-    const entryModule = loadModule(entry.range.file);
-    await (entryModule.exports.__ready as Promise<void>);
-    // Wait for imported modules to finish collecting exports too.
-    for (const record of moduleCache.values()) {
-      if (record.exports.__ready) await (record.exports.__ready as Promise<void>);
-    }
+    const entryModule = await loadModule(entry.range.file, new Set());
     const entryFn = entryModule.exports[entry.name] as
       ((...args: unknown[]) => Promise<unknown>) | undefined;
     if (!entryFn) {
@@ -213,10 +373,13 @@ export async function runProbe(
       returnText: valueText(returned) + note,
     };
   } catch (error) {
+    const note = stubbedImports.length
+      ? ` Stubbed imports: ${[...new Set(stubbedImports)].join(", ")}.`
+      : "";
     return {
       entryNodeId,
       results: [...results.values()],
-      errorText: error instanceof Error ? error.message : String(error),
+      errorText: (error instanceof Error ? error.message : String(error)) + note,
     };
   }
 }
