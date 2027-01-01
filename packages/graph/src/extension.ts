@@ -17,6 +17,7 @@ const CONFIG = {
 };
 
 let panel: vscode.WebviewPanel | undefined;
+let sidebarView: vscode.WebviewView | undefined;
 let currentIndex: GraphIndex | undefined;
 let currentFiles: SourceFile[] = [];
 let liveSession: LiveSession | undefined;
@@ -37,9 +38,15 @@ async function readWorkspaceFiles(): Promise<SourceFile[]> {
   return files;
 }
 
-// Send one message to the webview when the panel exists.
+// Send one message to every open graph surface (panel and sidebar).
 function post(message: HostMessage): void {
   void panel?.webview.postMessage(message);
+  void sidebarView?.webview.postMessage(message);
+}
+
+// True when the graph is visible somewhere (panel or sidebar).
+function graphOpen(): boolean {
+  return panel !== undefined || sidebarView !== undefined;
 }
 
 // Re-index and push the fresh graph plus saved budgets to the webview.
@@ -177,9 +184,32 @@ function openPanel(context: vscode.ExtensionContext): void {
   });
   panel.onDidDispose(() => {
     panel = undefined;
-    liveSession?.stop();
-    liveSession = undefined;
+    if (!graphOpen()) {
+      liveSession?.stop();
+      liveSession = undefined;
+    }
   });
+}
+
+// Sidebar graph in the activity bar. Same webview, same messages.
+class GraphViewProvider implements vscode.WebviewViewProvider {
+  constructor(private readonly context: vscode.ExtensionContext) {}
+
+  resolveWebviewView(view: vscode.WebviewView): void {
+    sidebarView = view;
+    view.webview.options = { enableScripts: true };
+    view.webview.html = panelHtml(view.webview, this.context.extensionUri);
+    view.webview.onDidReceiveMessage((message: WebviewMessage) => {
+      void handleMessage(this.context, message);
+    });
+    view.onDidDispose(() => {
+      if (sidebarView === view) sidebarView = undefined;
+      if (!graphOpen()) {
+        liveSession?.stop();
+        liveSession = undefined;
+      }
+    });
+  }
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -188,13 +218,16 @@ export function activate(context: vscode.ExtensionContext): void {
     isWholeLine: true,
   });
   context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(
+      "codecelotGraph.graph", new GraphViewProvider(context),
+      { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.commands.registerCommand("codecelotGraph.open", () => openPanel(context)),
     vscode.commands.registerCommand("codecelotGraph.refresh", () => refreshIndex(context)),
     vscode.workspace.onDidSaveTextDocument(() => {
-      if (panel) void refreshIndex(context);
+      if (graphOpen()) void refreshIndex(context);
     }),
     vscode.window.onDidChangeTextEditorSelection((event) => {
-      if (!panel || !currentIndex) return;
+      if (!graphOpen() || !currentIndex) return;
       const file = vscode.workspace.asRelativePath(event.textEditor.document.uri);
       const line = event.selections[0].active.line + 1;
       const node = currentIndex.nodes.find((candidate) =>
