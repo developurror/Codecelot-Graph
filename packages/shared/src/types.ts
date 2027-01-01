@@ -2,6 +2,9 @@
 // Plain data only, so every part can read and write the same records.
 
 import type { DiffState } from "./diff.js";
+import type { GraphSettings } from "./settings.js";
+
+export type { GraphSettings } from "./settings.js";
 
 export type { DiffState, FileDiff, NodeDiff, ChangedRange } from "./diff.js";
 
@@ -92,6 +95,7 @@ export type WebviewMessage =
   | { type: "stopLive" }
   | { type: "setBudget"; nodeId: string; budgetMillis: number }
   | { type: "setGrid"; gridOn: boolean }
+  | { type: "updateSetting"; key: string; value: unknown }
   | { type: "requestDiff" }
   | { type: "openDiff"; nodeId: string }
   | { type: "openMockEditor"; nodeId: string; inputName: string; jsonText: string }
@@ -109,6 +113,7 @@ export type HostMessage =
       budgets: Record<string, number>;
       layouts: SavedLayouts;
       gridOn: boolean;
+      settings: GraphSettings;
     }
   | {
       type: "layoutSaved";
@@ -116,6 +121,7 @@ export type HostMessage =
       positions: Record<string, { x: number; y: number }>;
     }
   | { type: "gridChanged"; gridOn: boolean }
+  | { type: "settingsChanged"; settings: GraphSettings }
   | { type: "highlightNode"; nodeId: string | null }
   | { type: "probeResult"; result: ProbeResult }
   | { type: "liveEvent"; nodeId: string; atMillis: number }
