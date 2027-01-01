@@ -211,11 +211,12 @@ function folderView(index: GraphIndex, path: string): ScopeView {
   }
   // Outside stubs only for nodes a wire actually connects to inside.
   const inside = new Set(owner.keys());
+  const nodeById = new Map(index.nodes.map((node) => [node.id, node]));
   for (const wire of index.wires) {
     for (const [insideId, outsideId] of
       [[wire.fromId, wire.toId], [wire.toId, wire.fromId]] as const) {
       if (!inside.has(insideId) || inside.has(outsideId) || owner.has(outsideId)) continue;
-      const outside = index.nodes.find((node) => node.id === outsideId);
+      const outside = nodeById.get(outsideId);
       if (!outside) continue;
       const folder = folderOf(outside.range.file);
       const entry = ensure(`edge:${folder || "(root)"}`,

@@ -1,36 +1,50 @@
 // Index JS/TS source files into graph nodes and wires.
 // Heuristic parser: honest confidence labels say what was resolved or guessed.
+// All scanning runs on masked text (strings, comments, regexes, and
+// template literal parts blanked, offsets preserved), so code inside
+// a string or comment never becomes a node or a wire. Patterns that
+// need a literal path (routes, imports, HTTP calls) scan the original
+// text but reject matches that start inside a non-code span.
 
 import type { BlockInput, GraphIndex, GraphNode, GraphWire } from "./types.js";
 import {
-  collectDrizzleTables, collectTypeDeclarations, matchingBracket,
-  mockTemplateForType, splitTopLevel,
+  collectDrizzleTables, collectTypeDeclarations, mockTemplateForType,
 } from "./mock.ts";
+import {
+  columnAtOffset, consumeType, insideSpans, lineAtOffset, lineOffsetsOf,
+  maskAndSpans, maskNonCode, matchingBracket, matchingBracketMasked,
+  primeMaskCache, skipSpace, splitTopLevel,
+  type NonCodeSpan,
+} from "./lex.ts";
 
 export interface SourceFile {
   path: string; // workspace-relative
   text: string;
 }
 
-// Prefix patterns only; the parameter list is read with bracket
-// matching so object types and function types inside it survive.
-const FUNCTION_PATTERNS = [
-  // export async function name( / function name(
-  /(?:^|\n)\s*(export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/g,
-  // export const name = async ( / const name = (
-  /(?:^|\n)\s*(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?\(/g,
-];
+const CONFIG = {
+  // Files larger than this are skipped with a note; they are almost
+  // always bundles or generated code, and they stall indexing.
+  maxFileChars: 1_000_000,
+  skippedSegments: new Set([
+    "node_modules", ".git", ".next", ".nuxt", ".output", "coverage",
+  ]),
+};
 
-const ROUTE_PATTERN = /\b(?:app|router|server)\.(get|post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]/g;
-const CALL_PATTERN = /\b([A-Za-z_$][\w$]*)\s*\(/g;
-const IMPORT_PATTERN = /import\s+(?:type\s+)?(?:\{([^}]+)\}|([A-Za-z_$][\w$]*)(?:\s*,\s*\{([^}]+)\})?)\s+from\s+['"`]([^'"`]+)['"`]/g;
+const ROUTE_PATTERN = /\b(?:app|router|server|fastify|hono|instance)\.(get|post|put|patch|delete|all)\s*\(\s*['"`]([^'"`]+)['"`]/g;
+const ROUTE_CHAIN_PATTERN = /\b(?:app|router|server|fastify)\.route\s*\(\s*['"`]([^'"`]+)['"`]\s*\)\s*\.(get|post|put|patch|delete|all)\s*\(/g;
+const IMPORT_PATTERN = /import\s+(?:type\s+)?(?:\{([^}]+)\}|\*\s+as\s+([A-Za-z_$][\w$]*)|([A-Za-z_$][\w$]*)(?:\s*,\s*(?:\{([^}]+)\}|\*\s+as\s+([A-Za-z_$][\w$]*)))?)\s+from\s+['"`]([^'"`]+)['"`]/g;
+const REEXPORT_PATTERN = /export\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"`]([^'"`]+)['"`]/g;
+const REQUIRE_PATTERN = /(?:const|let|var)\s+(\{[^{}]*\}|[A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/g;
 const JSX_HANDLER_PATTERN = /on[A-Z][A-Za-z]*=\{\s*(?:\([^)]*\)\s*=>\s*)?([A-Za-z_$][\w$]*)\s*(?:\(|\})/g;
-// Pinia store: export const useAuthStore = defineStore('auth', ...)
-const STORE_PATTERN = /(?:^|\n)\s*(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*defineStore\s*\(/g;
-// Vue template event: @click="save", @submit.prevent="savePost(item)"
+const STORE_PATTERN = /(?:^|\n|;)\s*(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*defineStore\s*\(/g;
 const VUE_HANDLER_PATTERN = /(?:@|v-on:)[A-Za-z][\w-]*(?:\.[A-Za-z]+)*\s*=\s*"\s*(?:\([^)]*\)\s*=>\s*)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*(?:\(|"|$)/g;
 // Client HTTP call with a literal path: api.get('/posts'), axios.post(`...`)
 const HTTP_CALL_PATTERN = /\b(?:axios|api|client|http|request)\.(get|post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]/g;
+// Wrapper helpers common in hand-rolled clients: requestJson('/posts'),
+// apiJson('/login', { method: 'POST' }), fetchJson(...), httpGet(...).
+const HTTP_WRAPPER_PATTERN = /\b(requestJson|apiJson|fetchJson|apiFetch|httpRequest|apiCall|request|api|client)\s*\(\s*['"`](\/[^'"`]*)['"`]/g;
+const HTTP_VERB_WRAPPER_PATTERN = /\b(?:http|api|request)(Get|Post|Put|Patch|Delete)\s*\(\s*['"`]([^'"`]+)['"`]/g;
 const FETCH_PATTERN = /\bfetch\s*\(\s*['"`]([^'"`]+)['"`]/g;
 
 export interface VueBlock {
@@ -105,7 +119,39 @@ function componentNameOf(path: string): string {
 
 const NOT_CALLS = new Set([
   "if", "for", "while", "switch", "catch", "return", "typeof", "new",
-  "function", "await", "yield", "delete", "void", "in", "of",
+  "function", "await", "yield", "delete", "void", "in", "of", "else",
+  "do", "case", "throw", "instanceof", "class", "extends", "super",
+  "import", "export", "const", "let", "var", "this",
+]);
+
+// Receivers whose methods are builtins, never project nodes:
+// Object.entries, Array.from, JSON.parse, console.log, ...
+const BUILTIN_RECEIVERS = new Set([
+  "Object", "Array", "JSON", "Math", "Promise", "String", "Number",
+  "Boolean", "Date", "Reflect", "Proxy", "Symbol", "BigInt", "RegExp",
+  "Error", "Map", "Set", "WeakMap", "WeakSet", "console", "globalThis",
+  "process", "Buffer", "window", "document", "localStorage",
+  "sessionStorage", "navigator", "location", "history", "Intl",
+  "Atomics", "WebAssembly", "performance", "crypto", "URL",
+]);
+
+// Method names so common that a unique match is still a guess we
+// refuse to make: items.map, text.split, db.get, ...
+const COMMON_METHODS = new Set([
+  "get", "post", "put", "patch", "delete", "map", "filter", "forEach",
+  "find", "findIndex", "some", "every", "reduce", "push", "pop", "shift",
+  "unshift", "slice", "splice", "join", "split", "replace", "trim",
+  "toString", "valueOf", "has", "add", "set", "clear", "then", "catch",
+  "finally", "keys", "values", "entries", "includes", "indexOf",
+  "startsWith", "endsWith", "toLowerCase", "toUpperCase", "concat",
+  "flat", "flatMap", "sort", "reverse", "fill", "from", "of", "isArray",
+  "parse", "stringify", "log", "warn", "error", "info", "debug",
+  "query", "exec", "run", "all", "prepare", "where", "select", "insert",
+  "update", "from", "limit", "offset", "orderBy", "groupBy", "values",
+  "returning", "onConflictDoNothing", "onConflictDoUpdate", "emit",
+  "on", "once", "off", "send", "json", "status", "listen", "use",
+  "test", "match", "search", "charAt", "substring", "repeat", "padStart",
+  "now", "random", "floor", "ceil", "round", "max", "min", "abs",
 ]);
 
 const SIDE_EFFECT_HINTS: Array<[RegExp, string]> = [
@@ -115,30 +161,9 @@ const SIDE_EFFECT_HINTS: Array<[RegExp, string]> = [
   [/\b(document\.|window\.)/, "dom"],
 ];
 
-// Count lines up to a character offset. Lines are 1-based.
-function lineAt(text: string, offset: number): number {
-  let line = 1;
-  for (let i = 0; i < offset && i < text.length; i++) {
-    if (text[i] === "\n") line++;
-  }
-  return line;
-}
-
-// Find the closing brace matching the opening brace at openIndex.
-function closingBrace(text: string, openIndex: number): number {
-  let depth = 0;
-  for (let i = openIndex; i < text.length; i++) {
-    if (text[i] === "{") depth++;
-    if (text[i] === "}") {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return text.length - 1;
-}
-
 // Parse a parameter list into name and type text pairs.
 // Splits respect brackets, so Record<string, number> stays one type.
+// The TypeScript `this` parameter is not a real input.
 export function parseInputs(paramText: string): BlockInput[] {
   if (!paramText.trim()) return [];
   return splitTopLevel(paramText, ",")
@@ -147,42 +172,61 @@ export function parseInputs(paramText: string): BlockInput[] {
       const colonParts = splitTopLevel(part, ":");
       const rawName = (colonParts[0] ?? "").trim()
         .replace(/^\.\.\./, "")
-        .replace(/^(?:private|public|protected|readonly)\s+/, "");
+        .replace(/^(?:private|public|protected|readonly|override)\s+/, "");
+      const optional = rawName.endsWith("?");
       const name = rawName.startsWith("{") || rawName.startsWith("[")
         ? "input"
         : rawName.split("=")[0].trim().replace(/\?$/, "");
       let typeText = colonParts.slice(1).join(":").trim();
       // Drop a default value: post: DbPost = fallback. A lone "=" at
       // depth zero, not the "=>" of a function type.
+      let hasDefault = /=[^=>]/.test(rawName) || rawName.includes("=");
       let depth = 0;
-      for (let i = 0; i < typeText.length; i++) {
-        const ch = typeText[i];
+      const maskedType = maskNonCode(typeText);
+      for (let i = 0; i < maskedType.length; i++) {
+        const ch = maskedType[i];
         if ("([{<".includes(ch)) depth++;
         else if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
-        else if (ch === "=" && depth === 0 && typeText[i + 1] !== ">") {
+        else if (ch === "=" && depth === 0 && maskedType[i + 1] !== ">") {
           typeText = typeText.slice(0, i).trim();
+          hasDefault = true;
           break;
         }
       }
-      return { name: name || "input", typeText: typeText || "unknown" };
+      return {
+        name: name || "input",
+        typeText: typeText || "unknown",
+        optional: optional || undefined,
+        hasDefault: hasDefault || undefined,
+      };
     })
-    .filter((input) => input.name.length > 0);
+    .filter((input) => input.name.length > 0 && input.name !== "this");
 }
 
-interface FoundBlock {
-  node: GraphNode;
-  bodyText: string;
-  exported: boolean;
+// Names a parameter list binds, for shadow checks: plain names and
+// destructured names, without their types or defaults.
+function paramNamesOf(paramText: string): Set<string> {
+  const names = new Set<string>();
+  for (const part of splitTopLevel(paramText, ",")) {
+    const head = splitTopLevel(part, ":")[0] ?? "";
+    const binding = head.split("=")[0];
+    for (const match of binding.matchAll(/[A-Za-z_$][\w$]*/g)) {
+      if (!["private", "public", "protected", "readonly", "override"]
+        .includes(match[0])) {
+        names.add(match[0]);
+      }
+    }
+  }
+  return names;
 }
 
 // Props of a Vue component from defineProps, typed or runtime form.
-// Typed: defineProps<{ title: string; count?: number }>()
-// Runtime: defineProps({ title: String, count: { type: Number } })
 function vueProps(scriptText: string): BlockInput[] {
-  const typed = scriptText.match(/defineProps\s*</);
+  const masked = maskNonCode(scriptText);
+  const typed = masked.match(/defineProps\s*</);
   if (typed && typed.index !== undefined) {
     const open = scriptText.indexOf("<", typed.index);
-    const close = matchingBracket(scriptText, open);
+    const close = matchingBracketMasked(masked, open);
     const inner = scriptText.slice(open + 1, close).trim();
     if (inner.startsWith("{")) {
       return splitTopLevel(inner.slice(1, -1), ";")
@@ -198,13 +242,12 @@ function vueProps(scriptText: string): BlockInput[] {
         })
         .filter((input) => /^[A-Za-z_$][\w$]*$/.test(input.name));
     }
-    // defineProps<SomeProps>() — one structured input named props.
     return [{ name: "props", typeText: inner }];
   }
-  const runtime = scriptText.match(/defineProps\s*\(\s*\{/);
+  const runtime = masked.match(/defineProps\s*\(\s*\{/);
   if (runtime && runtime.index !== undefined) {
     const open = scriptText.indexOf("{", runtime.index);
-    const close = matchingBracket(scriptText, open);
+    const close = matchingBracketMasked(masked, open);
     const inner = scriptText.slice(open + 1, close);
     return splitTopLevel(inner, ",")
       .map((part) => part.trim())
@@ -224,10 +267,11 @@ function vueProps(scriptText: string): BlockInput[] {
 
 // Event names from defineEmits, typed or runtime form.
 function vueEmits(scriptText: string): string[] {
-  const typed = scriptText.match(/defineEmits\s*</);
+  const masked = maskNonCode(scriptText);
+  const typed = masked.match(/defineEmits\s*</);
   if (typed && typed.index !== undefined) {
     const open = scriptText.indexOf("<", typed.index);
-    const close = matchingBracket(scriptText, open);
+    const close = matchingBracketMasked(masked, open);
     const inner = scriptText.slice(open + 1, close);
     const names = [...inner.matchAll(/['"]([\w:-]+)['"]/g)].map((m) => m[1]);
     return [...new Set(names)];
@@ -239,137 +283,623 @@ function vueEmits(scriptText: string): string[] {
   return [];
 }
 
-// Find function blocks in one file. scriptText is the file text with
-// Vue template/style blanked out, line numbers preserved.
-function findBlocks(file: SourceFile, scriptText: string): FoundBlock[] {
+interface FoundBlock {
+  node: GraphNode;
+  bodyText: string; // masked body, for call scanning
+  bodyOffset: number; // offset of bodyText in the file
+  exported: boolean;
+  paramNames: Set<string>;
+  nameOffset: number;
+}
+
+interface FileContext {
+  file: SourceFile;
+  script: string;
+  masked: string;
+  spans: NonCodeSpan[];
+  offsets: number[];
+  blocks: FoundBlock[];
+}
+
+// End offset (exclusive) of an expression-bodied arrow function.
+// Stops at a top-level ; or , an unmatched closer, or a newline
+// that starts a new declaration (semicolon-free style), so the
+// body never swallows the next function in the file.
+function expressionEnd(masked: string, start: number): number {
+  let depth = 0;
+  let i = start;
+  while (i < masked.length) {
+    const ch = masked[i];
+    if ("([{".includes(ch)) depth++;
+    else if (")]}".includes(ch)) {
+      if (depth === 0) return i;
+      depth--;
+    } else if (depth === 0 && (ch === ";" || ch === ",")) {
+      return i;
+    } else if (depth === 0 && ch === "\n") {
+      const before = masked.slice(start, i).trimEnd();
+      const after = masked.slice(i + 1);
+      const nextLine = after.match(/^[ \t]*(\S[^\n]*)/)?.[1] ?? "";
+      // Continue when the expression clearly continues: trailing
+      // operator, or the next line chains (.then, [index], ? :, ...).
+      const continues = /[+\-*/%=<>!&|?:.,]$/.test(before)
+        || before.endsWith("=>")
+        || /^[.[\])?:+\-*/%<>=!&|]/.test(nextLine);
+      const startsStatement = /^(export|const|let|var|function|class|import|return|if|for|while|switch|throw)\b/
+        .test(nextLine)
+        || /^[A-Za-z_$][\w$]*\s*=[^=>]/.test(nextLine);
+      if (!continues && startsStatement && before.length > 0) return i;
+    }
+    i++;
+  }
+  return i;
+}
+
+interface BodySpan {
+  start: number; // first body offset (after {, or expression start)
+  end: number; // offset just past the body
+  textStart: number; // where masked body text begins
+}
+
+// Read a function body after its parameter list: optional return
+// annotation, then a { block }, an => body, or a ; (overload or
+// ambient signature, which is not a runnable node).
+function readBody(
+  masked: string, script: string, afterParams: number, arrowExpected: boolean,
+): BodySpan | undefined {
+  let at = skipSpace(masked, afterParams);
+  if (masked[at] === ":") {
+    // Consume the annotation on the original text so literal types
+    // ('a' | 'b') read correctly; offsets are the same either way.
+    at = skipSpace(masked, consumeType(script, at + 1));
+  }
+  if (masked.startsWith("=>", at)) {
+    const exprAt = skipSpace(masked, at + 2);
+    if (masked[exprAt] === "{") {
+      const close = matchingBracketMasked(masked, exprAt);
+      return { start: skipSpace(masked, exprAt + 1), end: close + 1, textStart: exprAt };
+    }
+    const end = expressionEnd(masked, exprAt);
+    return { start: exprAt, end, textStart: exprAt };
+  }
+  if (arrowExpected) return undefined;
+  if (masked[at] === "{") {
+    const close = matchingBracketMasked(masked, at);
+    return { start: skipSpace(masked, at + 1), end: close + 1, textStart: at };
+  }
+  return undefined; // ; overload, or something we do not model
+}
+
+// Find function, method, store, and component blocks in one file.
+// script is the file text with Vue template/style blanked out.
+function findBlocks(file: SourceFile, script: string, masked: string): FoundBlock[] {
+  const offsets = lineOffsetsOf(script);
   const blocks: FoundBlock[] = [];
-  for (const pattern of FUNCTION_PATTERNS) {
-    pattern.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = pattern.exec(scriptText)) !== null) {
-      const exported = Boolean(match[1]);
-      const name = match[2];
-      const openParen = match.index + match[0].length - 1;
-      const closeParen = matchingBracket(scriptText, openParen);
-      const paramText = scriptText.slice(openParen + 1, closeParen);
-      const openBrace = scriptText.indexOf("{", closeParen);
-      const closeBrace = closingBrace(scriptText, openBrace);
-      const bodyText = scriptText.slice(openBrace, closeBrace + 1);
-      const sideEffects = SIDE_EFFECT_HINTS
-        .filter(([hint]) => hint.test(bodyText))
-        .map(([, label]) => label);
-      blocks.push({
-        exported,
-        bodyText,
-        node: {
-          id: `${file.path}#${name}`,
-          name,
-          kind: "function",
-          range: {
-            file: file.path,
-            startLine: lineAt(scriptText,
-              match.index + match[0].search(/\S/)),
-            endLine: lineAt(scriptText, closeBrace),
-          },
-          entryPoint: false,
-          inputs: parseInputs(paramText),
-          sideEffects,
-          confidence: "resolved",
-        },
-      });
+  const seenNameOffsets = new Set<number>();
+
+  // Bracket stack top and enclosing { offset for every position,
+  // computed once so candidate checks stay linear.
+  const stackTopAt = new Array<string>(masked.length).fill("");
+  const enclosingBraceAt = new Int32Array(masked.length).fill(-1);
+  {
+    const stack: Array<{ ch: string; at: number }> = [];
+    const braceStack: number[] = [];
+    for (let i = 0; i < masked.length; i++) {
+      stackTopAt[i] = stack[stack.length - 1]?.ch ?? "";
+      enclosingBraceAt[i] = braceStack[braceStack.length - 1] ?? -1;
+      const ch = masked[i];
+      if ("([{".includes(ch)) {
+        stack.push({ ch, at: i });
+        if (ch === "{") braceStack.push(i);
+      } else if (")]}".includes(ch)) {
+        const popped = stack.pop();
+        if (popped?.ch === "{") braceStack.pop();
+      }
     }
   }
-  // Pinia stores: the node name is the useXStore binding, so plain
-  // call resolution wires useAuthStore() callers to it.
-  STORE_PATTERN.lastIndex = 0;
-  let storeMatch: RegExpExecArray | null;
-  while ((storeMatch = STORE_PATTERN.exec(scriptText)) !== null) {
-    const openParen = storeMatch.index + storeMatch[0].length - 1;
-    const closeParen = matchingBracket(scriptText, openParen);
+
+  const addBlock = (options: {
+    name: string;
+    nameOffset: number;
+    declOffset: number;
+    kind: GraphNode["kind"];
+    paramText: string;
+    body: BodySpan;
+    exported: boolean;
+    defaultExport?: boolean;
+    ownerName?: string;
+  }) => {
+    if (seenNameOffsets.has(options.nameOffset)) return;
+    seenNameOffsets.add(options.nameOffset);
+    const bodyText = masked.slice(options.body.textStart, options.body.end);
+    const sideEffects = SIDE_EFFECT_HINTS
+      .filter(([hint]) => hint.test(bodyText))
+      .map(([, label]) => label);
     blocks.push({
-      exported: Boolean(storeMatch[1]),
-      bodyText: scriptText.slice(openParen, closeParen + 1),
+      exported: options.exported,
+      bodyText,
+      bodyOffset: options.body.textStart,
+      paramNames: paramNamesOf(options.paramText),
+      nameOffset: options.nameOffset,
       node: {
-        id: `${file.path}#${storeMatch[2]}`,
-        name: storeMatch[2],
-        kind: "store",
+        id: `${file.path}#${options.name}`,
+        name: options.name,
+        kind: options.kind,
         range: {
           file: file.path,
-          startLine: lineAt(scriptText, storeMatch.index),
-          endLine: lineAt(scriptText, closeParen),
+          startLine: lineAtOffset(offsets, options.declOffset),
+          endLine: lineAtOffset(offsets, Math.max(options.declOffset, options.body.end - 1)),
+          startColumn: columnAtOffset(offsets, options.nameOffset),
+          bodyStartLine: lineAtOffset(offsets, options.body.start),
+          bodyStartColumn: columnAtOffset(offsets, options.body.start),
         },
         entryPoint: false,
-        inputs: [],
-        sideEffects: [],
+        inputs: parseInputs(options.paramText),
+        sideEffects,
         confidence: "resolved",
+        exported: options.exported || undefined,
+        defaultExport: options.defaultExport || undefined,
+        ownerName: options.ownerName,
       },
+    });
+  };
+
+  // Parameter list at an opening paren: text and offset past ).
+  const readParams = (openParen: number) => {
+    const closeParen = matchingBracketMasked(masked, openParen);
+    return {
+      paramText: script.slice(openParen + 1, closeParen),
+      after: closeParen + 1,
+    };
+  };
+
+  // 1. Function declarations, including nested ones and generators.
+  const functionPattern =
+    /(?:^|\n|;|\})([ \t]*)(export\s+)?(default\s+)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/g;
+  let match: RegExpExecArray | null;
+  while ((match = functionPattern.exec(masked)) !== null) {
+    const name = match[4];
+    const nameOffset = match.index + match[0].length - name.length;
+    let at = skipSpace(masked, match.index + match[0].length);
+    if (masked[at] === "<") at = skipSpace(masked, matchingBracketMasked(masked, at) + 1);
+    if (masked[at] !== "(") continue;
+    const { paramText, after } = readParams(at);
+    const body = readBody(masked, script, after, false);
+    if (!body) continue; // overload / ambient signature
+    addBlock({
+      name, nameOffset,
+      declOffset: match.index + match[0].search(/\S/),
+      kind: "function", paramText, body,
+      exported: Boolean(match[2]),
+      defaultExport: Boolean(match[3]),
     });
   }
 
-  // Vue component node: named from the filename, props as inputs.
-  // Views and App are entry points (the router / mount reaches them).
+  // 2. const/let/var bound to an arrow or function expression.
+  // The => check is what keeps const x = (a + b) from indexing.
+  const constPattern =
+    /(?:^|\n|;|\})([ \t]*)(export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
+  while ((match = constPattern.exec(masked)) !== null) {
+    const name = match[3];
+    const nameOffset = match.index + match[0].length - name.length;
+    let at = skipSpace(masked, match.index + match[0].length);
+    if (masked[at] === ":") {
+      // Type annotation between the name and the =.
+      at = skipSpace(masked, consumeType(masked, at + 1));
+    }
+    if (masked[at] !== "=" || masked[at + 1] === "=" || masked[at + 1] === ">") continue;
+    at = skipSpace(masked, at + 1);
+    const asyncMatch = masked.slice(at).match(/^async\b\s*/);
+    if (asyncMatch && !masked.startsWith("async(", at)) {
+      // async arrow / async function; a call to async() is not.
+      const afterAsync = at + asyncMatch[0].length;
+      if (/^function\b/.test(masked.slice(afterAsync))
+        || masked[afterAsync] === "(" || masked[afterAsync] === "<"
+        || /^[A-Za-z_$]/.test(masked[afterAsync] ?? "")) {
+        at = afterAsync;
+      }
+    }
+    if (/^function\b/.test(masked.slice(at))) {
+      let fnAt = skipSpace(masked, at + "function".length);
+      if (masked[fnAt] === "*") fnAt = skipSpace(masked, fnAt + 1);
+      const innerName = masked.slice(fnAt).match(/^[A-Za-z_$][\w$]*/);
+      if (innerName) fnAt = skipSpace(masked, fnAt + innerName[0].length);
+      if (masked[fnAt] !== "(") continue;
+      const { paramText, after } = readParams(fnAt);
+      const body = readBody(masked, script, after, false);
+      if (!body) continue;
+      addBlock({
+        name, nameOffset,
+        declOffset: match.index + match[0].search(/\S/),
+        kind: "function", paramText, body,
+        exported: Boolean(match[2]),
+      });
+      continue;
+    }
+    if (masked[at] === "<") {
+      // Generic arrow: const f = <T,>(x: T) => x
+      const genericClose = matchingBracketMasked(masked, at);
+      const afterGeneric = skipSpace(masked, genericClose + 1);
+      if (masked[afterGeneric] !== "(") continue;
+      at = afterGeneric;
+    }
+    if (masked[at] === "(") {
+      const { paramText, after } = readParams(at);
+      const body = readBody(masked, script, after, true);
+      if (!body) continue;
+      addBlock({
+        name, nameOffset,
+        declOffset: match.index + match[0].search(/\S/),
+        kind: "function", paramText, body,
+        exported: Boolean(match[2]),
+      });
+      continue;
+    }
+    // Single-parameter arrow: const f = x => x * 2
+    const single = masked.slice(at).match(/^([A-Za-z_$][\w$]*)\s*=>/);
+    if (single) {
+      const body = readBody(masked, script, at + single[1].length, true);
+      if (!body) continue;
+      addBlock({
+        name, nameOffset,
+        declOffset: match.index + match[0].search(/\S/),
+        kind: "function", paramText: single[1], body,
+        exported: Boolean(match[2]),
+      });
+    }
+  }
+
+  // 3. Pinia stores: the node name is the useXStore binding.
+  STORE_PATTERN.lastIndex = 0;
+  while ((match = STORE_PATTERN.exec(masked)) !== null) {
+    const openParen = match.index + match[0].length - 1;
+    const closeParen = matchingBracketMasked(masked, openParen);
+    addBlock({
+      name: match[2],
+      nameOffset: match.index + match[0].indexOf(match[2]),
+      declOffset: match.index + match[0].search(/\S/),
+      kind: "store", paramText: "",
+      body: { start: openParen, end: closeParen + 1, textStart: openParen },
+      exported: Boolean(match[1]),
+    });
+  }
+
+  // Owner name for an object literal brace: const api = {, or a
+  // property actions: { inside a store definition.
+  const objectOwnerOf = (braceAt: number): string | undefined => {
+    const before = masked.slice(Math.max(0, braceAt - 80), braceAt);
+    const assigned = before.match(/([A-Za-z_$][\w$]*)\s*(?::[^=]*)?=\s*(?:async\s*)?$/)
+      ?? before.match(/([A-Za-z_$][\w$]*)\s*:\s*$/);
+    return assigned?.[1];
+  };
+
+  // 4. Class methods and arrow-function fields.
+  const classPattern = /\bclass\s+([A-Za-z_$][\w$]*)?/g;
+  while ((match = classPattern.exec(masked)) !== null) {
+    const className = match[1] ?? "anonymous";
+    // Find the class body brace: the first { outside parentheses
+    // (an extends expression may call a mixin with an object).
+    let at = match.index + match[0].length;
+    let parenDepth = 0;
+    let bodyBrace = -1;
+    while (at < masked.length) {
+      const ch = masked[at];
+      if (ch === "(" || ch === "[") parenDepth++;
+      else if (ch === ")" || ch === "]") parenDepth--;
+      else if (ch === "{" && parenDepth === 0) { bodyBrace = at; break; }
+      else if (ch === ";" && parenDepth === 0) break;
+      at++;
+    }
+    if (bodyBrace === -1) continue;
+    const bodyClose = matchingBracketMasked(masked, bodyBrace);
+    let i = bodyBrace + 1;
+    while (i < bodyClose) {
+      i = skipSpace(masked, i);
+      if (masked[i] === ";") { i++; continue; }
+      if (i >= bodyClose) break;
+      const memberStart = i;
+      let isAbstract = false;
+      for (;;) {
+        const modifier = masked.slice(i).match(
+          /^(private|public|protected|readonly|abstract|override|static|accessor|async|declare|get|set)\s+/);
+        if (!modifier) break;
+        if (modifier[1] === "abstract" || modifier[1] === "declare") isAbstract = true;
+        i += modifier[0].length;
+      }
+      if (masked[i] === "*") i = skipSpace(masked, i + 1);
+      const nameMatch = masked.slice(i).match(/^(#[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)/);
+      if (!nameMatch) { i++; continue; }
+      const memberName = nameMatch[1];
+      const nameOffset = i;
+      i += memberName.length;
+      let genericAt = skipSpace(masked, i);
+      if (masked[genericAt] === "<") {
+        const genericClose = matchingBracketMasked(masked, genericAt);
+        if (masked[skipSpace(masked, genericClose + 1)] === "(") {
+          i = genericClose + 1;
+        }
+      }
+      i = skipSpace(masked, i);
+      if (masked[i] === "?" || masked[i] === "!") i = skipSpace(masked, i + 1);
+      if (masked[i] === "(" && !isAbstract) {
+        const { paramText, after } = readParams(i);
+        const body = readBody(masked, script, after, false);
+        if (body) {
+          addBlock({
+            name: memberName.replace(/^#/, ""), nameOffset,
+            declOffset: memberStart, kind: "method", paramText, body,
+            exported: false, ownerName: className,
+          });
+          i = body.end;
+          continue;
+        }
+      }
+      // Arrow-function field: handler = async (event) => { ... }
+      let fieldAt = i;
+      if (masked[fieldAt] === ":") {
+        fieldAt = skipSpace(masked, consumeType(masked, fieldAt + 1));
+      }
+      if (masked[fieldAt] === "=" && masked[fieldAt + 1] !== ">"
+        && !isAbstract) {
+        let valueAt = skipSpace(masked, fieldAt + 1);
+        const asyncField = masked.slice(valueAt).match(/^async\s+/);
+        if (asyncField) valueAt += asyncField[0].length;
+        if (masked[valueAt] === "(") {
+          const { paramText, after } = readParams(valueAt);
+          const body = readBody(masked, script, after, true);
+          if (body) {
+            addBlock({
+              name: memberName.replace(/^#/, ""), nameOffset,
+              declOffset: memberStart, kind: "method", paramText, body,
+              exported: false, ownerName: className,
+            });
+            i = body.end;
+            continue;
+          }
+        }
+      }
+      // Skip the rest of this member.
+      i = skipMember(masked, i, bodyClose);
+      if (i <= memberStart) i = memberStart + 1;
+    }
+  }
+
+  // 5. Object methods and property functions:
+  // const api = { list() {}, get: async () => {}, fetch: function() {} }
+  const memberPattern = /([A-Za-z_$][\w$]*)(?=\s*(?:\(|<|:))/g;
+  while ((match = memberPattern.exec(masked)) !== null) {
+    const name = match[1];
+    const nameOffset = match.index;
+    if (NOT_CALLS.has(name) || seenNameOffsets.has(nameOffset)) continue;
+    if (stackTopAt[nameOffset] !== "{") continue;
+    // Previous significant character must open a member position.
+    let prev = nameOffset - 1;
+    while (prev >= 0 && /\s/.test(masked[prev])) prev--;
+    const prevChar = masked[prev] ?? "";
+    if (!"{,;}".includes(prevChar)) {
+      const prevWord = masked.slice(Math.max(0, prev - 12), prev + 1)
+        .match(/(async|get|set|static|\*)$/)?.[1];
+      if (!prevWord) continue;
+    }
+    const braceAt = enclosingBraceAt[nameOffset];
+    const ownerName = () => braceAt >= 0 ? objectOwnerOf(braceAt) : undefined;
+    let at = skipSpace(masked, nameOffset + name.length);
+    if (masked[at] === "?") at = skipSpace(masked, at + 1);
+    if (masked[at] === "<") {
+      const genericClose = matchingBracketMasked(masked, at);
+      if (masked[skipSpace(masked, genericClose + 1)] === "(") at = genericClose + 1;
+      at = skipSpace(masked, at);
+    }
+    if (masked[at] === "(") {
+      // Method shorthand. A body must follow; interface and type
+      // literal signatures end with ; or } instead.
+      const { paramText, after } = readParams(at);
+      const body = readBody(masked, script, after, false);
+      if (!body) continue;
+      addBlock({
+        name, nameOffset, declOffset: nameOffset, kind: "method",
+        paramText, body, exported: false, ownerName: ownerName(),
+      });
+      continue;
+    }
+    if (masked[at] === ":") {
+      let valueAt = skipSpace(masked, at + 1);
+      const asyncValue = masked.slice(valueAt).match(/^async\s+/);
+      if (asyncValue) valueAt += asyncValue[0].length;
+      if (/^function\b/.test(masked.slice(valueAt))) {
+        let fnAt = skipSpace(masked, valueAt + "function".length);
+        if (masked[fnAt] === "*") fnAt = skipSpace(masked, fnAt + 1);
+        const inner = masked.slice(fnAt).match(/^[A-Za-z_$][\w$]*/);
+        if (inner) fnAt = skipSpace(masked, fnAt + inner[0].length);
+        if (masked[fnAt] !== "(") continue;
+        const { paramText, after } = readParams(fnAt);
+        const body = readBody(masked, script, after, false);
+        if (!body) continue;
+        addBlock({
+          name, nameOffset, declOffset: nameOffset, kind: "method",
+          paramText, body, exported: false, ownerName: ownerName(),
+        });
+        continue;
+      }
+      if (masked[valueAt] === "(") {
+        const { paramText, after } = readParams(valueAt);
+        const body = readBody(masked, script, after, true);
+        if (!body) continue;
+        // A function type in an interface reads the same way:
+        // onClick: (event) => void; The body being a bare type
+        // keyword gives it away.
+        const bodyText = masked.slice(body.textStart, body.end).trim();
+        if (/^(void|string|number|boolean|unknown|never|any|object|undefined|null)$/
+          .test(bodyText)) {
+          continue;
+        }
+        addBlock({
+          name, nameOffset, declOffset: nameOffset, kind: "method",
+          paramText, body, exported: false, ownerName: ownerName(),
+        });
+      }
+    }
+  }
+
+  // 6. Vue component node: named from the filename, props as inputs.
   if (file.path.endsWith(".vue")) {
     const name = componentNameOf(file.path);
     const scriptBlock = vueScriptBlocks(file.text)[0];
     const isView = /(^|\/)views\//.test(file.path) || name === "App";
+    const startOffset = scriptBlock?.startOffset ?? 0;
     blocks.push({
       exported: true,
-      bodyText: "",
+      bodyText: masked,
+      bodyOffset: 0,
+      paramNames: new Set(),
+      nameOffset: startOffset,
       node: {
         id: `${file.path}#${name}`,
         name,
         kind: "component",
         range: {
           file: file.path,
-          startLine: scriptBlock ? lineAt(file.text, scriptBlock.startOffset) : 1,
-          endLine: file.text.split("\n").length,
+          startLine: lineAtOffset(offsets, startOffset),
+          endLine: offsets.length,
         },
         entryPoint: isView,
-        inputs: vueProps(scriptText),
+        inputs: vueProps(script),
         sideEffects: [],
-        emits: vueEmits(scriptText),
+        emits: vueEmits(script),
         confidence: "resolved",
+        exported: true,
       },
     });
   }
   return blocks;
 }
 
-// Map imported names to the file they come from, when the path is relative.
+// Skip one class member from just after its name: past its ; or body.
+function skipMember(masked: string, i: number, limit: number): number {
+  let depth = 0;
+  while (i < limit) {
+    const ch = masked[i];
+    if ("([{".includes(ch)) {
+      if (ch === "{" && depth === 0) {
+        const close = matchingBracketMasked(masked, i);
+        const after = skipSpace(masked, close + 1);
+        if (masked[after] === ";") return after + 1;
+        if (masked[after] === "." || masked[after] === "("
+          || masked[after] === "[") {
+          i = close + 1;
+          continue;
+        }
+        return close + 1;
+      }
+      depth++;
+    } else if (")]}".includes(ch)) {
+      if (depth === 0) return i;
+      depth--;
+    } else if (ch === ";" && depth === 0) {
+      return i + 1;
+    }
+    i++;
+  }
+  return i;
+}
+
+interface ImportInfo {
+  file: string;
+  original: string; // exported name, "default", or "*" for namespace
+}
+
+// Resolve a relative or @/ import source to a known file path.
+function resolveImportSource(
+  source: string, fromPath: string, knownPaths: Set<string>,
+): string | undefined {
+  if (source.startsWith("@/")) {
+    const rest = source.slice(2);
+    return [...knownPaths].find((candidate) =>
+      [rest, `${rest}.ts`, `${rest}.tsx`, `${rest}.js`, `${rest}.jsx`,
+        `${rest}.vue`, `${rest}/index.ts`, `${rest}/index.vue`]
+        .some((suffix) => candidate === suffix || candidate.endsWith(`/${suffix}`)));
+  }
+  if (!source.startsWith(".")) return undefined;
+  const dir = fromPath.includes("/") ? fromPath.slice(0, fromPath.lastIndexOf("/")) : "";
+  const base = normalizePath(`${dir}/${source}`);
+  return [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.jsx`,
+    `${base}.mjs`, `${base}.vue`, base.replace(/\.js$/, ".ts"),
+    base.replace(/\.js$/, ".tsx"), `${base}/index.ts`,
+    `${base}/index.tsx`, `${base}/index.js`, `${base}/index.vue`]
+    .find((candidate) => knownPaths.has(candidate));
+}
+
+// Map imported local names to their file and original exported name,
+// so aliased imports (helper as assist) and namespace imports
+// (ns.helper()) resolve to the real node.
 function importMap(
-  file: SourceFile, scriptText: string, knownPaths: Set<string>,
-): Map<string, string> {
-  const map = new Map<string, string>();
+  context: FileContext, knownPaths: Set<string>,
+): Map<string, ImportInfo> {
+  const map = new Map<string, ImportInfo>();
+  const { script, spans } = context;
   IMPORT_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = IMPORT_PATTERN.exec(scriptText)) !== null) {
-    const source = match[4];
-    let target: string | undefined;
-    if (source.startsWith("@/")) {
-      // Vite alias for the client src folder; match by path suffix.
-      const rest = source.slice(2);
-      target = [...knownPaths].find((candidate) =>
-        [rest, `${rest}.ts`, `${rest}.tsx`, `${rest}.js`, `${rest}.vue`,
-          `${rest}/index.ts`]
-          .some((suffix) => candidate === suffix || candidate.endsWith(`/${suffix}`)));
-    } else if (source.startsWith(".")) {
-      const dir = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "";
-      const base = normalizePath(`${dir}/${source}`);
-      target = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.jsx`,
-        `${base}.vue`, base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx"),
-        `${base}/index.ts`, `${base}/index.vue`]
-        .find((candidate) => knownPaths.has(candidate));
-    }
+  while ((match = IMPORT_PATTERN.exec(script)) !== null) {
+    if (insideSpans(spans, match.index)) continue;
+    const target = resolveImportSource(match[6], context.file.path, knownPaths);
     if (!target) continue;
-    const namedList = match[1] ?? match[3];
-    const names = [
-      ...(match[2] ? [match[2]] : []),
-      ...(namedList
-        ? namedList.split(",").map((part) =>
-            part.trim().replace(/^type\s+/, "").split(/\s+as\s+/).pop() ?? "")
-        : []),
-    ];
-    for (const name of names) if (name) map.set(name, target);
+    const namedList = match[1] ?? match[4];
+    if (namedList) {
+      for (const part of namedList.split(",")) {
+        const binding = part.trim().replace(/^type\s+/, "")
+          .match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+        if (binding) {
+          map.set(binding[2] ?? binding[1],
+            { file: target, original: binding[1] });
+        }
+      }
+    }
+    const namespace = match[2] ?? match[5];
+    if (namespace) map.set(namespace, { file: target, original: "*" });
+    if (match[3]) map.set(match[3], { file: target, original: "default" });
+  }
+  // CommonJS: const api = require('./api'), const { list } = require(...)
+  REQUIRE_PATTERN.lastIndex = 0;
+  while ((match = REQUIRE_PATTERN.exec(script)) !== null) {
+    if (insideSpans(spans, match.index)) continue;
+    const target = resolveImportSource(match[2], context.file.path, knownPaths);
+    if (!target) continue;
+    if (match[1].startsWith("{")) {
+      for (const part of match[1].slice(1, -1).split(",")) {
+        const binding = part.trim()
+          .match(/^([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?$/);
+        if (binding) {
+          map.set(binding[2] ?? binding[1],
+            { file: target, original: binding[1] });
+        }
+      }
+    } else {
+      map.set(match[1], { file: target, original: "*" });
+    }
+  }
+  return map;
+}
+
+// Re-exports: export { helper as assist } from './helper'.
+// Maps the exported name to where the real definition lives.
+function reexportMap(
+  context: FileContext, knownPaths: Set<string>,
+): Map<string, ImportInfo> {
+  const map = new Map<string, ImportInfo>();
+  REEXPORT_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REEXPORT_PATTERN.exec(context.script)) !== null) {
+    if (insideSpans(context.spans, match.index)) continue;
+    const target = resolveImportSource(match[2], context.file.path, knownPaths);
+    if (!target) continue;
+    for (const part of match[1].split(",")) {
+      const binding = part.trim().replace(/^type\s+/, "")
+        .match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+      if (binding) {
+        map.set(binding[2] ?? binding[1],
+          { file: target, original: binding[1] });
+      }
+    }
   }
   return map;
 }
@@ -392,16 +922,22 @@ export function normalizeRoutePath(raw: string): string {
   path = path.replace(/^https?:\/\/[^/]+/i, "");
   path = path.split(/[?#]/)[0];
   path = path.replace(/\$\{[^}]+\}/g, ":id");
+  path = path.replace(/\[([^\]]+)\]/g, ":$1");
   if (!path.startsWith("/")) path = `/${path}`;
   if (path.length > 1) path = path.replace(/\/+$/, "");
   return path;
 }
 
+// Path with parameter names erased: /users/:id and /users/:userId
+// share a key, so they match as a guess rather than not at all.
+function routeKey(path: string): string {
+  return path.split("/").map((segment) =>
+    segment.startsWith(":") || segment === "*" ? ":param" : segment).join("/");
+}
+
 // True when one path is the other with an extra prefix segment,
 // e.g. client /api/posts against route /posts (baseURL split).
 function pathSuffixMatch(a: string, b: string): boolean {
-  // Both paths start with "/", so a suffix match is segment-aligned:
-  // /api/posts ends with /posts, the /api prefix is whole segments.
   return (a.length > b.length && a.endsWith(b))
     || (b.length > a.length && b.endsWith(a));
 }
@@ -418,11 +954,30 @@ function pascalCase(tag: string): string {
 }
 
 // Build the graph index for a set of source files.
-export function indexFiles(files: SourceFile[]): GraphIndex {
+export function indexFiles(allFiles: SourceFile[]): GraphIndex {
   const started = Date.now();
+  const notes: string[] = [];
+  let skippedFiles = 0;
+  const files = allFiles.filter((file) => {
+    const segments = file.path.split("/");
+    if (segments.some((segment) => CONFIG.skippedSegments.has(segment))) {
+      skippedFiles++;
+      return false;
+    }
+    if (file.text.length > CONFIG.maxFileChars) {
+      skippedFiles++;
+      notes.push(
+        `Skipped ${file.path}: over ${CONFIG.maxFileChars / 1_000_000} MB, ` +
+        "likely generated or bundled code.");
+      return false;
+    }
+    return true;
+  });
+  if (skippedFiles > 0 && notes.length === 0) {
+    notes.push(`Skipped ${skippedFiles} file(s) in generated folders.`);
+  }
   const knownPaths = new Set(files.map((file) => file.path));
-  const scriptByFile = new Map(files.map((file) => [file.path, scriptSourceOf(file)]));
-  const blocksByFile = new Map<string, FoundBlock[]>();
+  const contexts = new Map<string, FileContext>();
   const nodes: GraphNode[] = [];
   const wires: GraphWire[] = [];
   const wireKeys = new Set<string>();
@@ -434,46 +989,152 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
   };
 
   for (const file of files) {
-    const blocks = findBlocks(file, scriptByFile.get(file.path) ?? file.text);
-    blocksByFile.set(file.path, blocks);
-    nodes.push(...blocks.map((block) => block.node));
+    const script = scriptSourceOf(file);
+    const { masked, spans } = maskAndSpans(script);
+    primeMaskCache(script, masked);
+    const context: FileContext = {
+      file, script, masked, spans,
+      offsets: lineOffsetsOf(script),
+      blocks: findBlocks(file, script, masked),
+    };
+    contexts.set(file.path, context);
+    nodes.push(...context.blocks.map((block) => block.node));
   }
 
   // Routes first, so client HTTP calls can wire to them.
   interface RouteNode { node: GraphNode; method: string; path: string }
   const routes: RouteNode[] = [];
-  for (const file of files) {
-    const scriptText = scriptByFile.get(file.path) ?? file.text;
-    ROUTE_PATTERN.lastIndex = 0;
+  const addRoute = (context: FileContext, method: string, rawPath: string, at: number) => {
+    const path = normalizeRoutePath(rawPath);
+    const name = `${method} ${path}`;
+    const line = lineAtOffset(context.offsets, at);
+    const node: GraphNode = {
+      id: `${context.file.path}#route:${name}`, name, kind: "route",
+      range: { file: context.file.path, startLine: line, endLine: line },
+      entryPoint: true, inputs: [], sideEffects: ["network"],
+      confidence: "resolved",
+    };
+    if (!nodes.some((candidate) => candidate.id === node.id)) nodes.push(node);
+    routes.push({ node, method, path });
+  };
+  for (const context of contexts.values()) {
     let routeMatch: RegExpExecArray | null;
-    while ((routeMatch = ROUTE_PATTERN.exec(scriptText)) !== null) {
-      const method = routeMatch[1].toUpperCase();
-      const path = normalizeRoutePath(routeMatch[2]);
-      const name = `${method} ${path}`;
-      const line = lineAt(scriptText, routeMatch.index);
-      const node: GraphNode = {
-        id: `${file.path}#route:${name}`, name, kind: "route",
-        range: { file: file.path, startLine: line, endLine: line },
-        entryPoint: true, inputs: [], sideEffects: ["network"], confidence: "resolved",
-      };
-      if (!nodes.some((candidate) => candidate.id === node.id)) nodes.push(node);
-      routes.push({ node, method, path });
+    ROUTE_PATTERN.lastIndex = 0;
+    while ((routeMatch = ROUTE_PATTERN.exec(context.script)) !== null) {
+      if (insideSpans(context.spans, routeMatch.index)) continue;
+      addRoute(context, routeMatch[1].toUpperCase(), routeMatch[2], routeMatch.index);
+    }
+    ROUTE_CHAIN_PATTERN.lastIndex = 0;
+    while ((routeMatch = ROUTE_CHAIN_PATTERN.exec(context.script)) !== null) {
+      if (insideSpans(context.spans, routeMatch.index)) continue;
+      addRoute(context, routeMatch[2].toUpperCase(), routeMatch[1], routeMatch.index);
     }
   }
 
-  // Structured probe mocks: resolve each input's named type against
-  // interface/type declarations, preferring the node's own file and
-  // the file the type was imported from.
-  const declarations = collectTypeDeclarations(files);
-  const tables = collectDrizzleTables(files);
-  for (const file of files) {
-    const imports = importMap(file, scriptByFile.get(file.path) ?? file.text, knownPaths);
-    for (const block of blocksByFile.get(file.path) ?? []) {
+  // Duplicate ids (same file and name, e.g. two methods or a
+  // redeclared function) get a line suffix; unique ids stay stable
+  // so saved layouts and budgets keep matching.
+  {
+    const byId = new Map<string, GraphNode[]>();
+    for (const node of nodes) {
+      const list = byId.get(node.id) ?? [];
+      list.push(node);
+      byId.set(node.id, list);
+    }
+    for (const [id, list] of byId) {
+      if (list.length < 2) continue;
+      for (const node of list) {
+        node.id = `${id}@${node.range.startLine}`;
+      }
+      const stillDup = new Map<string, GraphNode[]>();
+      for (const node of list) {
+        const group = stillDup.get(node.id) ?? [];
+        group.push(node);
+        stillDup.set(node.id, group);
+      }
+      for (const group of stillDup.values()) {
+        if (group.length < 2) continue;
+        group.forEach((node, index) => {
+          node.id = `${node.id}:${node.range.startColumn ?? index}`;
+        });
+      }
+    }
+  }
+
+  // Resolution maps, built after id disambiguation.
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const nodesByFileAndName = new Map<string, GraphNode[]>();
+  const methodsByName = new Map<string, GraphNode[]>();
+  for (const node of nodes) {
+    const key = `${node.range.file}#${node.name}`;
+    const list = nodesByFileAndName.get(key) ?? [];
+    list.push(node);
+    nodesByFileAndName.set(key, list);
+    if (node.kind === "method") {
+      const methods = methodsByName.get(node.name) ?? [];
+      methods.push(node);
+      methodsByName.set(node.name, methods);
+    }
+  }
+  const importsByFile = new Map<string, Map<string, ImportInfo>>();
+  const reexportsByFile = new Map<string, Map<string, ImportInfo>>();
+  for (const context of contexts.values()) {
+    importsByFile.set(context.file.path, importMap(context, knownPaths));
+    reexportsByFile.set(context.file.path, reexportMap(context, knownPaths));
+  }
+
+  // Pick among same-name candidates: exported first, then the last
+  // definition at or before the call line, then the first.
+  const pickCandidate = (
+    candidates: GraphNode[] | undefined, callLine?: number,
+  ): GraphNode | undefined => {
+    if (!candidates || candidates.length === 0) return undefined;
+    if (candidates.length === 1) return candidates[0];
+    const exported = candidates.filter((node) => node.exported);
+    const pool = exported.length > 0 ? exported : candidates;
+    if (callLine !== undefined) {
+      const before = pool.filter((node) => node.range.startLine <= callLine);
+      if (before.length > 0) return before[before.length - 1];
+    }
+    return pool[0];
+  };
+
+  // Node for an exported name in a file, following re-export chains.
+  const resolveExported = (
+    file: string, original: string, callLine?: number, depth = 0,
+  ): GraphNode | undefined => {
+    if (depth > 5) return undefined;
+    if (original === "default") {
+      const inFile = nodes.filter((node) => node.range.file === file);
+      return inFile.find((node) => node.defaultExport)
+        ?? inFile.find((node) => node.kind === "component")
+        ?? pickCandidate(
+          inFile.filter((node) => node.exported && node.kind === "function"),
+          callLine);
+    }
+    const direct = pickCandidate(
+      nodesByFileAndName.get(`${file}#${original}`), callLine);
+    if (direct) return direct;
+    const reexport = reexportsByFile.get(file)?.get(original);
+    if (reexport) {
+      return resolveExported(reexport.file, reexport.original, callLine, depth + 1);
+    }
+    return undefined;
+  };
+
+  // Structured probe mocks for each input's named type.
+  const maskedByPath = new Map(
+    [...contexts.values()].map((context) => [context.file.path, context.masked]));
+  const declarations = collectTypeDeclarations(files, maskedByPath);
+  const tables = collectDrizzleTables(files, maskedByPath);
+  for (const context of contexts.values()) {
+    const imports = importsByFile.get(context.file.path) ?? new Map();
+    for (const block of context.blocks) {
       for (const input of block.node.inputs) {
         const bareName = input.typeText.trim().match(/^([A-Za-z_$][\w$]*)/)?.[1];
-        const preferred = [file.path];
+        const preferred = [context.file.path];
         if (bareName && imports.has(bareName)) {
-          preferred.push(imports.get(bareName) as string);
+          preferred.push(imports.get(bareName)?.file as string);
         }
         const { template, note } = mockTemplateForType(
           input.typeText, declarations, preferred, tables);
@@ -483,161 +1144,370 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
     }
   }
 
-  const nodeByFileAndName = new Map(nodes.map((node) => [node.id, node]));
   const calledIds = new Set<string>();
   const externalTargetIds = new Set<string>();
 
-  // Smallest block in a file whose range contains a line: the
-  // function a fetch/store call belongs to, else the component.
-  const enclosingBlock = (file: SourceFile, line: number): FoundBlock | undefined =>
-    (blocksByFile.get(file.path) ?? [])
+  // Smallest block in a file whose range contains a line.
+  const enclosingBlock = (context: FileContext, line: number): FoundBlock | undefined =>
+    context.blocks
       .filter((block) =>
-        line >= block.node.range.startLine && line <= block.node.range.endLine)
+        block.node.kind !== "component"
+        && line >= block.node.range.startLine && line <= block.node.range.endLine)
       .sort((a, b) =>
         (a.node.range.endLine - a.node.range.startLine)
-        - (b.node.range.endLine - b.node.range.startLine))[0];
+        - (b.node.range.endLine - b.node.range.startLine))[0]
+    ?? context.blocks.find((block) => block.node.kind === "component");
 
-  // External "User action" node for a template/JSX handler line.
-  const externalNode = (file: SourceFile, line: number): GraphNode => {
-    const externalId = `${file.path}#external:${line}`;
-    let external = nodeByFileAndName.get(externalId);
+  const externalNode = (context: FileContext, line: number): GraphNode => {
+    const externalId = `${context.file.path}#external:${line}`;
+    let external = nodeById.get(externalId);
     if (!external) {
       external = {
         id: externalId, name: "User action", kind: "external",
-        range: { file: file.path, startLine: line, endLine: line },
+        range: { file: context.file.path, startLine: line, endLine: line },
         entryPoint: true, inputs: [], sideEffects: [], confidence: "guessed",
       };
       nodes.push(external);
-      nodeByFileAndName.set(externalId, external);
+      nodeById.set(externalId, external);
     }
     return external;
   };
 
-  for (const file of files) {
-    const scriptText = scriptByFile.get(file.path) ?? file.text;
-    const imports = importMap(file, scriptText, knownPaths);
-    const resolveName = (name: string): GraphNode | undefined => {
-      const local = nodeByFileAndName.get(`${file.path}#${name}`);
+  for (const context of contexts.values()) {
+    const { file, script, masked, spans, offsets } = context;
+    const imports = importsByFile.get(file.path) ?? new Map<string, ImportInfo>();
+
+    // Resolve a plain name called in this file.
+    const resolveName = (name: string, callLine?: number): GraphNode | undefined => {
+      const local = pickCandidate(
+        nodesByFileAndName.get(`${file.path}#${name}`), callLine);
       if (local) return local;
-      const importedFile = imports.get(name);
-      return importedFile
-        ? nodeByFileAndName.get(`${importedFile}#${name}`)
-        : undefined;
+      const imported = imports.get(name);
+      if (imported && imported.original !== "*") {
+        return resolveExported(imported.file, imported.original, callLine);
+      }
+      return undefined;
     };
 
-    // Plain calls inside each block body.
-    for (const block of blocksByFile.get(file.path) ?? []) {
-      CALL_PATTERN.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = CALL_PATTERN.exec(block.bodyText)) !== null) {
-        const calleeName = match[1];
-        if (calleeName === block.node.name || NOT_CALLS.has(calleeName)) continue;
-        const target = resolveName(calleeName);
+    // Variables bound to a Pinia store or a class instance, so
+    // auth.logout() and repo.get() resolve to real nodes.
+    const storeVars = new Map<string, string>(); // var -> store file
+    for (const assignment of masked.matchAll(
+      /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(use[A-Z][\w$]*Store)\s*\(/g)) {
+      const storeImport = imports.get(assignment[2]);
+      if (storeImport) storeVars.set(assignment[1], storeImport.file);
+      else if (nodesByFileAndName.has(`${file.path}#${assignment[2]}`)) {
+        storeVars.set(assignment[1], file.path);
+      }
+    }
+    const classVars = new Map<string, { className: string; file: string }>();
+    for (const assignment of masked.matchAll(
+      /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*new\s+([A-Za-z_$][\w$]*)\s*\(/g)) {
+      const classImport = imports.get(assignment[2]);
+      classVars.set(assignment[1], {
+        className: assignment[2],
+        file: classImport?.file ?? file.path,
+      });
+    }
+
+    // Resolve a member call receiver.method() to a node, honestly:
+    // namespace/store/class/imported-object receivers resolve; a
+    // uniquely named method guesses; builtins and common names
+    // never wire.
+    const resolveMember = (
+      root: string, receiver: string, method: string,
+      block: FoundBlock, callLine: number,
+    ): { node: GraphNode; confidence: GraphWire["confidence"] } | undefined => {
+      if (BUILTIN_RECEIVERS.has(root) || BUILTIN_RECEIVERS.has(receiver)) {
+        return undefined;
+      }
+      const inFile = (targetFile: string) =>
+        pickCandidate(nodesByFileAndName.get(`${targetFile}#${method}`), callLine);
+      if (root === "this") {
+        const owner = block.node.ownerName;
+        const candidates = (nodesByFileAndName.get(`${file.path}#${method}`) ?? [])
+          .filter((node) => !owner || node.ownerName === owner);
+        const node = pickCandidate(candidates, callLine);
+        return node ? { node, confidence: "resolved" } : undefined;
+      }
+      const rootImport = imports.get(root);
+      if (rootImport?.original === "*" && receiver === root) {
+        const node = resolveExported(rootImport.file, method, callLine);
+        return node ? { node, confidence: "resolved" } : undefined;
+      }
+      if (storeVars.has(receiver)) {
+        const node = inFile(storeVars.get(receiver) as string);
+        return node ? { node, confidence: "resolved" } : undefined;
+      }
+      if (classVars.has(receiver)) {
+        const { className, file: classFile } = classVars.get(receiver) as
+          { className: string; file: string };
+        const candidates = (nodesByFileAndName.get(`${classFile}#${method}`) ?? [])
+          .filter((node) => node.ownerName === className
+            || node.ownerName === imports.get(className)?.original);
+        const node = pickCandidate(candidates, callLine);
+        return node ? { node, confidence: "resolved" } : undefined;
+      }
+      if (rootImport && receiver === root) {
+        // Imported object: import api from './api'; api.list()
+        const node = inFile(rootImport.file);
+        if (node && (node.kind === "method" || node.kind === "function")) {
+          return { node, confidence: "resolved" };
+        }
+        return undefined;
+      }
+      // Local object literal: const api = { list() {} }; api.list()
+      const localObject = (nodesByFileAndName.get(`${file.path}#${method}`) ?? [])
+        .filter((node) => node.ownerName === receiver);
+      if (localObject.length > 0) {
+        const node = pickCandidate(localObject, callLine);
+        return node ? { node, confidence: "resolved" } : undefined;
+      }
+      if (COMMON_METHODS.has(method)) return undefined;
+      const unique = methodsByName.get(method) ?? [];
+      if (unique.length === 1) {
+        return { node: unique[0], confidence: "guessed" };
+      }
+      return undefined;
+    };
+
+    // Calls inside each block body, scanned on masked text.
+    for (const block of context.blocks) {
+      if (block.node.kind === "component") continue;
+      const body = block.bodyText;
+      const lineOf = (at: number) => lineAtOffset(offsets, block.bodyOffset + at);
+      // Names declared as plain variables in the body shadow imports.
+      const localVars = new Set<string>();
+      for (const decl of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g)) {
+        localVars.add(decl[1]);
+      }
+
+      // Member calls first: a.b.c(), ns.helper(), this.save()
+      const memberPattern =
+        /([A-Za-z_$][\w$]*|this)((?:\s*(?:\?\.)?\.\s*[A-Za-z_$][\w$]*)+)/g;
+      let memberMatch: RegExpExecArray | null;
+      while ((memberMatch = memberPattern.exec(body)) !== null) {
+        const parts = [memberMatch[1],
+          ...memberMatch[2].split(".").map((part) => part.trim().replace(/^\?/, ""))
+            .filter(Boolean)];
+        const method = parts[parts.length - 1];
+        const receiver = parts[parts.length - 2];
+        const after = skipSpace(body, memberMatch.index + memberMatch[0].length);
+        if (!isCallAt(body, after)) continue;
+        if (NOT_CALLS.has(method)) continue;
+        const resolved = resolveMember(
+          parts[0], receiver, method, block, lineOf(memberMatch.index));
+        if (resolved && resolved.node.id !== block.node.id) {
+          calledIds.add(resolved.node.id);
+          addWire(block.node.id, resolved.node.id, resolved.confidence);
+        }
+      }
+
+      // Plain calls: helper(), helper<T>(), await helper()
+      const callPattern = /([A-Za-z_$][\w$]*)(?=\s*(?:\(|<))/g;
+      let callMatch: RegExpExecArray | null;
+      while ((callMatch = callPattern.exec(body)) !== null) {
+        const calleeName = callMatch[1];
+        if (NOT_CALLS.has(calleeName)) continue;
+        // Member names are handled above; declarations are not calls.
+        let prev = callMatch.index - 1;
+        while (prev >= 0 && /\s/.test(body[prev])) prev--;
+        if (body[prev] === ".") continue;
+        const prevWord = body.slice(Math.max(0, prev - 10), prev + 1)
+          .match(/(function|class|new)$/)?.[1];
+        if (prevWord === "function" || prevWord === "class") continue;
+        const after = skipSpace(body, callMatch.index + calleeName.length);
+        if (!isCallAt(body, after)) continue;
+        // A method definition inside an object in the body:
+        // { save() { ... } } is a declaration, not a call.
+        if ("{,;".includes(body[prev] ?? "")) {
+          const openParen = body.indexOf("(", after);
+          if (openParen !== -1) {
+            const closeParen = matchingBracketMasked(body, openParen);
+            const afterParams = skipSpace(body, closeParen + 1);
+            if (body[afterParams] === "{"
+              || (body[afterParams] === ":"
+                && body[skipSpace(body, consumeType(body, afterParams + 1))] === "{")) {
+              continue;
+            }
+          }
+        }
+        if (block.paramNames.has(calleeName)) continue; // shadowed
+        const callLine = lineOf(callMatch.index);
+        const target = resolveName(calleeName, callLine);
         if (target) {
+          if (target.id === block.node.id) continue;
+          // A local variable with this name and no local node at
+          // the call site means the import is shadowed.
+          if (localVars.has(calleeName)
+            && target.range.file !== file.path) continue;
           calledIds.add(target.id);
           addWire(block.node.id, target.id, "resolved");
-        } else if (imports.has(calleeName)) {
-          // Imported but not indexed (library or missing file):
-          // keep it visible as unresolved.
+        } else if (imports.has(calleeName)
+          && imports.get(calleeName)?.original !== "*") {
           const guessId = `unresolved#${calleeName}`;
-          if (!nodeByFileAndName.has(guessId)) {
+          if (!nodeById.has(guessId)) {
             const guess: GraphNode = {
               id: guessId, name: calleeName, kind: "external",
-              range: { file: file.path, startLine: block.node.range.startLine, endLine: block.node.range.startLine },
-              entryPoint: false, inputs: [], sideEffects: [], confidence: "unresolved",
+              range: {
+                file: file.path,
+                startLine: block.node.range.startLine,
+                endLine: block.node.range.startLine,
+              },
+              entryPoint: false, inputs: [], sideEffects: [],
+              confidence: "unresolved",
             };
             nodes.push(guess);
-            nodeByFileAndName.set(guessId, guess);
+            nodeById.set(guessId, guess);
           }
           addWire(block.node.id, guessId, "unresolved");
         }
       }
+
+      // Callback references: items.map(helper), setInterval(tick, 50)
+      const callbackPattern =
+        /(?:\.(?:map|filter|forEach|find|findIndex|some|every|reduce|sort|then|catch)|\b(?:setTimeout|setInterval|requestAnimationFrame|queueMicrotask|addEventListener))\s*\(\s*(?:'[^']*'|"[^"]*"\s*,\s*)?([A-Za-z_$][\w$]*)\s*[,)]/g;
+      let callbackMatch: RegExpExecArray | null;
+      const maskedBody = body;
+      while ((callbackMatch = callbackPattern.exec(maskedBody)) !== null) {
+        const name = callbackMatch[1];
+        if (NOT_CALLS.has(name) || block.paramNames.has(name)) continue;
+        const target = resolveName(name, lineOf(callbackMatch.index));
+        if (target && target.id !== block.node.id) {
+          calledIds.add(target.id);
+          addWire(block.node.id, target.id, "resolved");
+        }
+      }
+
+      // JSX component usage: <PostCard post={post} />
+      const jsxPattern = /<([A-Z][A-Za-z0-9_$]*)(?:\.([A-Z][A-Za-z0-9_$]*))?[\s/>]/g;
+      let jsxMatch: RegExpExecArray | null;
+      while ((jsxMatch = jsxPattern.exec(body)) !== null) {
+        let prev = jsxMatch.index - 1;
+        while (prev >= 0 && /\s/.test(body[prev])) prev--;
+        // A tag follows (, =, return, ?, :, &&, [, {, ,, ;, >, or
+        // starts a line. a < B > c comparisons do not.
+        const prevChar = body[prev] ?? "";
+        if (prevChar && !"([=?:&|{,;>".includes(prevChar)
+          && !/\breturn$/.test(body.slice(Math.max(0, prev - 6), prev + 1))) {
+          continue;
+        }
+        const componentName = jsxMatch[2] ?? jsxMatch[1];
+        let target: GraphNode | undefined;
+        if (jsxMatch[2]) {
+          const rootImport = imports.get(jsxMatch[1]);
+          if (rootImport?.original === "*") {
+            target = resolveExported(rootImport.file, componentName);
+          }
+        } else {
+          target = resolveName(componentName, lineOf(jsxMatch.index))
+            ?? nodes.find((node) =>
+              node.kind === "component" && node.name === componentName);
+        }
+        if (target && target.id !== block.node.id
+          && (target.kind === "component" || target.kind === "function")) {
+          calledIds.add(target.id);
+          addWire(block.node.id, target.id,
+            target.kind === "component" ? "resolved" : "guessed");
+        }
+      }
     }
 
-    // Route -> handler function, when named in the registration:
-    // router.post('/login', loginHandler)
-    ROUTE_PATTERN.lastIndex = 0;
+    // Route -> handler function named in the registration.
     let routeMatch: RegExpExecArray | null;
-    while ((routeMatch = ROUTE_PATTERN.exec(scriptText)) !== null) {
+    ROUTE_PATTERN.lastIndex = 0;
+    while ((routeMatch = ROUTE_PATTERN.exec(script)) !== null) {
+      if (insideSpans(spans, routeMatch.index)) continue;
       const name = `${routeMatch[1].toUpperCase()} ${normalizeRoutePath(routeMatch[2])}`;
-      const routeNode = nodeByFileAndName.get(`${file.path}#route:${name}`);
+      const routeNode = nodes.find((node) =>
+        node.kind === "route" && node.range.file === file.path && node.name === name);
       if (!routeNode) continue;
-      const rest = scriptText.slice(
+      const rest = script.slice(
         routeMatch.index + routeMatch[0].length,
-        routeMatch.index + routeMatch[0].length + 160);
+        routeMatch.index + routeMatch[0].length + 200);
       const handlerName = rest.match(
-        /^\s*,\s*(?:async\s*)?([A-Za-z_$][\w$]*)\s*[,)]/)?.[1];
+        /^\s*,\s*(?:async\s*)?([A-Za-z_$][\w$]*)\s*[,)]/)?.[1]
+        ?? rest.match(/^\s*,\s*(?:async\s*)?([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\s*[,)]/)
+          ?.slice(1).join(".");
       if (!handlerName || ["req", "res", "next"].includes(handlerName)) continue;
-      const handler = resolveName(handlerName);
-      if (handler && handler.kind === "function") {
+      let handler: GraphNode | undefined;
+      if (handlerName.includes(".")) {
+        const [root, method] = handlerName.split(".");
+        const rootImport = imports.get(root);
+        if (rootImport) {
+          handler = pickCandidate(
+            nodesByFileAndName.get(`${rootImport.file}#${method}`));
+        }
+      } else {
+        handler = resolveName(handlerName, lineAtOffset(offsets, routeMatch.index));
+      }
+      if (handler && (handler.kind === "function" || handler.kind === "method")) {
         calledIds.add(handler.id);
         addWire(routeNode.id, handler.id, "resolved");
       }
     }
 
-    // Client HTTP calls -> route nodes. Exact method+path resolves;
-    // a prefix difference (/api split) or unknown method only guesses.
+    // Client HTTP calls -> route nodes.
     const httpCalls: Array<{ method?: string; path: string; index: number }> = [];
-    HTTP_CALL_PATTERN.lastIndex = 0;
-    let httpMatch: RegExpExecArray | null;
-    while ((httpMatch = HTTP_CALL_PATTERN.exec(scriptText)) !== null) {
-      httpCalls.push({
-        method: httpMatch[1].toUpperCase(),
-        path: normalizeRoutePath(httpMatch[2]),
-        index: httpMatch.index,
-      });
-    }
-    FETCH_PATTERN.lastIndex = 0;
-    while ((httpMatch = FETCH_PATTERN.exec(scriptText)) !== null) {
-      const openParen = scriptText.indexOf("(", httpMatch.index);
-      const callText = scriptText.slice(openParen, matchingBracket(scriptText, openParen) + 1);
-      const method = callText.match(/method\s*:\s*['"]([A-Za-z]+)['"]/)?.[1];
-      httpCalls.push({
-        method: (method ?? "GET").toUpperCase(),
-        path: normalizeRoutePath(httpMatch[1]),
-        index: httpMatch.index,
-      });
-    }
-    const genericPattern = /\b(?:api|request|client)\s*\(\s*['"`]([^'"`]+)['"`]/g;
-    while ((httpMatch = genericPattern.exec(scriptText)) !== null) {
-      const openParen = scriptText.indexOf("(", httpMatch.index);
-      const callText = scriptText.slice(openParen, matchingBracket(scriptText, openParen) + 1);
-      const method = callText.match(/method\s*:\s*['"]([A-Za-z]+)['"]/)?.[1];
-      httpCalls.push({
-        method: method?.toUpperCase(),
-        path: normalizeRoutePath(httpMatch[1]),
-        index: httpMatch.index,
-      });
-    }
+    const collectHttp = (
+      pattern: RegExp,
+      read: (match: RegExpExecArray) => { method?: string; path: string },
+    ) => {
+      pattern.lastIndex = 0;
+      let httpMatch: RegExpExecArray | null;
+      while ((httpMatch = pattern.exec(script)) !== null) {
+        if (insideSpans(spans, httpMatch.index)) continue;
+        const { method, path } = read(httpMatch);
+        httpCalls.push({ method, path: normalizeRoutePath(path), index: httpMatch.index });
+      }
+    };
+    const methodInOptions = (at: number): string | undefined => {
+      const openParen = script.indexOf("(", at);
+      if (openParen === -1) return undefined;
+      const callText = script.slice(
+        openParen, matchingBracketMasked(masked, openParen) + 1);
+      return callText.match(/method\s*:\s*['"]([A-Za-z]+)['"]/)?.[1]?.toUpperCase();
+    };
+    collectHttp(HTTP_CALL_PATTERN, (m) => ({ method: m[1].toUpperCase(), path: m[2] }));
+    collectHttp(FETCH_PATTERN, (m) => ({
+      method: methodInOptions(m.index) ?? "GET", path: m[1],
+    }));
+    collectHttp(HTTP_WRAPPER_PATTERN, (m) => ({
+      method: methodInOptions(m.index), path: m[2],
+    }));
+    collectHttp(HTTP_VERB_WRAPPER_PATTERN, (m) => ({
+      method: m[1].toUpperCase(), path: m[2],
+    }));
     for (const call of httpCalls) {
-      const line = lineAt(scriptText, call.index);
-      const owner = enclosingBlock(file, line);
+      const line = lineAtOffset(offsets, call.index);
+      const owner = enclosingBlock(context, line);
       if (!owner) continue;
       if (!owner.node.sideEffects.includes("network")) {
         owner.node.sideEffects.push("network");
       }
+      const sameMethod = (route: RouteNode) =>
+        !call.method || route.method === call.method || route.method === "ALL";
       const exact = routes.find((route) =>
-        route.path === call.path && route.method === call.method);
+        route.path === call.path && sameMethod(route) && call.method);
+      const paramMatch = routes.find((route) =>
+        sameMethod(route) && routeKey(route.path) === routeKey(call.path));
       const suffix = routes.find((route) =>
-        route.method === call.method && pathSuffixMatch(route.path, call.path));
-      const pathOnly = !call.method
-        ? routes.find((route) =>
-            route.path === call.path || pathSuffixMatch(route.path, call.path))
-        : undefined;
-      const target = exact ?? suffix ?? pathOnly;
+        sameMethod(route)
+        && (pathSuffixMatch(route.path, call.path)
+          || pathSuffixMatch(routeKey(route.path), routeKey(call.path))));
+      const target = exact ?? paramMatch ?? suffix;
       if (!target) continue;
       calledIds.add(target.node.id);
       addWire(owner.node.id, target.node.id, exact ? "resolved" : "guessed");
     }
 
-    // Pinia useXStore() at setup top level belongs to the component;
-    // inside functions the plain call scan already wired it.
+    // Pinia useXStore() at setup top level belongs to the component.
     const storeUsePattern = /\b(use[A-Z][\w$]*Store)\s*\(/g;
     let storeUse: RegExpExecArray | null;
-    while ((storeUse = storeUsePattern.exec(scriptText)) !== null) {
+    while ((storeUse = storeUsePattern.exec(masked)) !== null) {
       const target = resolveName(storeUse[1]);
       if (!target || target.kind !== "store") continue;
-      const owner = enclosingBlock(file, lineAt(scriptText, storeUse.index));
+      const owner = enclosingBlock(context, lineAtOffset(offsets, storeUse.index));
       if (!owner || owner.node.id === target.id) continue;
       calledIds.add(target.id);
       addWire(owner.node.id, target.id, "resolved");
@@ -646,10 +1516,10 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
     // JSX handlers are external callers (the user poking the app).
     JSX_HANDLER_PATTERN.lastIndex = 0;
     let handlerMatch: RegExpExecArray | null;
-    while ((handlerMatch = JSX_HANDLER_PATTERN.exec(scriptText)) !== null) {
+    while ((handlerMatch = JSX_HANDLER_PATTERN.exec(masked)) !== null) {
       const target = resolveName(handlerMatch[1]);
       if (!target) continue;
-      const external = externalNode(file, lineAt(scriptText, handlerMatch.index));
+      const external = externalNode(context, lineAtOffset(offsets, handlerMatch.index));
       addWire(external.id, target.id, "guessed");
       externalTargetIds.add(target.id);
     }
@@ -657,17 +1527,9 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
     // Vue template: event handlers and child component usage.
     if (file.path.endsWith(".vue")) {
       const template = vueTemplateBlock(file.text);
-      const component = (blocksByFile.get(file.path) ?? [])
+      const component = context.blocks
         .find((block) => block.node.kind === "component");
       if (template && component) {
-        // const auth = useAuthStore() lets @click="auth.logout"
-        // resolve to the logout action in the store file.
-        const storeVars = new Map<string, string>();
-        for (const assignment of scriptText.matchAll(
-          /const\s+([A-Za-z_$][\w$]*)\s*=\s*(use[A-Z][\w$]*Store)\s*\(/g)) {
-          const storeFile = imports.get(assignment[2]);
-          if (storeFile) storeVars.set(assignment[1], storeFile);
-        }
         VUE_HANDLER_PATTERN.lastIndex = 0;
         while ((handlerMatch = VUE_HANDLER_PATTERN.exec(template.content)) !== null) {
           const expression = handlerMatch[1];
@@ -676,19 +1538,20 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
             const [objectName, memberName] = expression.split(".");
             const storeFile = storeVars.get(objectName);
             if (storeFile) {
-              target = nodeByFileAndName.get(`${storeFile}#${memberName}`);
+              target = pickCandidate(
+                nodesByFileAndName.get(`${storeFile}#${memberName}`));
             }
           } else {
-            target = nodeByFileAndName.get(`${file.path}#${expression}`);
+            target = pickCandidate(
+              nodesByFileAndName.get(`${file.path}#${expression}`));
           }
           if (!target) continue;
-          const line = lineAt(file.text, template.startOffset + handlerMatch.index);
-          const external = externalNode(file, line);
+          const line = lineAtOffset(
+            lineOffsetsOf(file.text), template.startOffset + handlerMatch.index);
+          const external = externalNode(context, line);
           addWire(external.id, target.id, "guessed");
           externalTargetIds.add(target.id);
         }
-        // Child components: <PostCard>, <post-card>. Vuetify v-*
-        // and Vue builtins are not project components.
         const tagPattern = /<([A-Z][A-Za-z0-9]*|[a-z]+(?:-[a-z]+)+)[\s/>]/g;
         let tagMatch: RegExpExecArray | null;
         while ((tagMatch = tagPattern.exec(template.content)) !== null) {
@@ -711,8 +1574,8 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
 
   // Entry points: exported blocks nobody calls, plus anything a
   // user action reaches. Components and stores keep their own rules.
-  for (const blocks of blocksByFile.values()) {
-    for (const block of blocks) {
+  for (const context of contexts.values()) {
+    for (const block of context.blocks) {
       if (externalTargetIds.has(block.node.id)) block.node.entryPoint = true;
       if (block.node.kind !== "function") continue;
       const handlerLike = /^(handle|on)[A-Z]/.test(block.node.name);
@@ -722,5 +1585,24 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
     }
   }
 
-  return { nodes, wires, filesScanned: files.length, indexMillis: Date.now() - started };
+  return {
+    nodes, wires,
+    filesScanned: files.length,
+    indexMillis: Date.now() - started,
+    skippedFiles: skippedFiles || undefined,
+    notes: notes.length ? notes : undefined,
+  };
+}
+
+// True when a call follows at offset: a plain ( or generic <T>(
+// whose inside reads as types, not a comparison chain.
+function isCallAt(masked: string, at: number): boolean {
+  if (masked[at] === "(") return true;
+  if (masked[at] !== "<") return false;
+  const close = matchingBracketMasked(masked, at);
+  const after = skipSpace(masked, close + 1);
+  if (masked[after] !== "(") return false;
+  const inner = masked.slice(at + 1, close);
+  return /^[A-Za-z_$'"{\[(\s]/.test(inner)
+    && !/[+\-*/%!?]/.test(inner.replace(/=>/g, ""));
 }

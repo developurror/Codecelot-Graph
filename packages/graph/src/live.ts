@@ -2,10 +2,10 @@
 // Two modes: spawn runs the user's command with --inspect; attach
 // connects to an already-running Node process (for example in Docker
 // with port 9229 published) and detaches without killing it.
-// Breakpoints sit at indexed functions; hits light nodes and resume.
-// Honest limits: Node only, breakpoints pause briefly, browser apps
-// are not attached in this version, compiled JS line numbers may not
-// match TypeScript source lines.
+// Breakpoints sit at indexed function bodies; hits light nodes and
+// resume. Honest limits: Node only, breakpoints pause briefly,
+// browser apps are not attached in this version, compiled JS line
+// numbers may not match TypeScript source lines.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import type { GraphIndex, GraphNode } from "../../shared/src/types.js";
@@ -21,6 +21,68 @@ export interface LiveSession {
 type OnNode = (nodeId: string) => void;
 type OnState = (running: boolean, note: string) => void;
 
+const CONFIG = {
+  // A function hit more than this many times inside the window is
+  // hot: its breakpoint is removed for a cooldown so a tight loop
+  // cannot freeze the target app one pause at a time.
+  hotHitLimit: 20,
+  hotWindowMillis: 1000,
+  hotCooldownMillis: 5000,
+  // Light events for one node are coalesced to at most this rate.
+  lightCoalesceMillis: 100,
+};
+
+// Split a command line into arguments, honoring single and double
+// quotes and backslash escapes: node "my app/server.js" --flag='a b'
+export function parseCommand(command: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let quote: string | undefined;
+  let hasCurrent = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      else if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        current += command[++i];
+      } else current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasCurrent = true;
+    } else if (ch === "\\" && i + 1 < command.length) {
+      current += command[++i];
+      hasCurrent = true;
+    } else if (/\s/.test(ch)) {
+      if (hasCurrent || current) {
+        parts.push(current);
+        current = "";
+        hasCurrent = false;
+      }
+    } else {
+      current += ch;
+      hasCurrent = true;
+    }
+  }
+  if (hasCurrent || current) parts.push(current);
+  return parts;
+}
+
+interface ArmedBreakpoint {
+  nodeId: string;
+  scriptId: string;
+  lineNumber: number;
+  columnNumber: number;
+  breakpointId?: string;
+  hitTimes: number[];
+  cooldownTimer?: ReturnType<typeof setTimeout>;
+  // Resolved outside the node for now (lazy parsing can move it
+  // once the function is first called); hits are verified against
+  // the top call frame before lighting.
+  suspect?: boolean;
+}
+
 // Shared CDP session: arm breakpoints as scripts load, light on hit.
 // Scripts are matched to indexed files by path mapping, then suffix,
 // so container paths (/app/server/src/db.ts) find workspace nodes
@@ -32,20 +94,64 @@ function connectInspector(
   onNode: OnNode,
   onOpen: () => void,
   onClose: () => void,
+  onNote: (note: string) => void,
 ): { detach: () => void } {
   const socket = new WebSocket(wsUrl);
   let nextId = 1;
-  const breakpointNodes = new Map<string, string>();
-  const pendingRequests = new Map<number, string>();
+  const breakpoints = new Map<string, ArmedBreakpoint>(); // breakpointId -> armed
+  const pendingRequests = new Map<number, ArmedBreakpoint>();
   const armedScripts = new Set<string>();
   const functionNodes = index.nodes.filter(
     (node) => node.kind === "function" || node.kind === "method");
+  const nodeById = new Map(functionNodes.map((node) => [node.id, node]));
+  let droppedBreakpoints = 0;
+  let closed = false;
+  const lastLitAt = new Map<string, number>();
 
   const send = (method: string, params: Record<string, unknown> = {},
-    nodeId?: string) => {
+    armed?: ArmedBreakpoint) => {
     const id = nextId++;
-    if (nodeId) pendingRequests.set(id, nodeId);
-    socket.send(JSON.stringify({ id, method, params }));
+    if (armed) pendingRequests.set(id, armed);
+    try {
+      socket.send(JSON.stringify({ id, method, params }));
+    } catch {
+      // Socket closing; the close handler reports state.
+    }
+  };
+
+  const armBreakpoint = (armed: ArmedBreakpoint) => {
+    send("Debugger.setBreakpoint", {
+      location: {
+        scriptId: armed.scriptId,
+        lineNumber: armed.lineNumber,
+        columnNumber: armed.columnNumber,
+      },
+    }, armed);
+  };
+
+  const lightNode = (nodeId: string) => {
+    const now = Date.now();
+    if (now - (lastLitAt.get(nodeId) ?? 0) < CONFIG.lightCoalesceMillis) return;
+    lastLitAt.set(nodeId, now);
+    onNode(nodeId);
+  };
+
+  // Hot function: remove its breakpoint for a cooldown, then re-arm.
+  const coolDown = (armed: ArmedBreakpoint) => {
+    if (armed.breakpointId) {
+      send("Debugger.removeBreakpoint", { breakpointId: armed.breakpointId });
+      breakpoints.delete(armed.breakpointId);
+      armed.breakpointId = undefined;
+    }
+    armed.hitTimes = [];
+    const node = nodeById.get(armed.nodeId);
+    onNote(
+      `Live: ${node?.name ?? armed.nodeId} is hot (over ` +
+      `${CONFIG.hotHitLimit} hits/second); its breakpoint is paused ` +
+      `for ${CONFIG.hotCooldownMillis / 1000}s so the app stays responsive.`);
+    armed.cooldownTimer = setTimeout(() => {
+      if (!closed) armBreakpoint(armed);
+    }, CONFIG.hotCooldownMillis);
   };
 
   socket.onopen = () => {
@@ -56,51 +162,136 @@ function connectInspector(
     send("Runtime.runIfWaitingForDebugger");
     onOpen();
   };
-  socket.onclose = () => onClose();
-  socket.onerror = () => onClose();
+  socket.onclose = () => { closed = true; onClose(); };
+  socket.onerror = () => { closed = true; onClose(); };
   socket.onmessage = (event) => {
-    const message = JSON.parse(String(event.data)) as {
+    let message: {
       id?: number;
-      result?: { breakpointId?: string };
+      result?: {
+        breakpointId?: string;
+        actualLocation?: { lineNumber?: number; columnNumber?: number };
+      };
       method?: string;
       params?: {
         hitBreakpoints?: string[];
         scriptId?: string;
         url?: string;
+        breakpointId?: string;
+        location?: { lineNumber?: number };
+        callFrames?: Array<{ location?: { lineNumber?: number } }>;
       };
     };
-    if (message.id !== undefined && message.result?.breakpointId) {
-      const nodeId = pendingRequests.get(message.id);
-      if (nodeId) breakpointNodes.set(message.result.breakpointId, nodeId);
-      pendingRequests.delete(message.id);
+    try {
+      message = JSON.parse(String(event.data)) as typeof message;
+    } catch {
+      return; // A malformed frame must not break the session.
     }
-    if (message.method === "Debugger.scriptParsed"
-      && message.params?.scriptId && message.params.url) {
-      const { scriptId, url } = message.params;
-      if (armedScripts.has(scriptId)) return;
-      armedScripts.add(scriptId);
-      for (const node of functionNodes) {
-        if (!scriptMatchesFile(url, node.range.file, pathMap)) continue;
-        send("Debugger.setBreakpoint", {
-          location: {
+    try {
+      if (message.id !== undefined && message.result?.breakpointId) {
+        const armed = pendingRequests.get(message.id);
+        pendingRequests.delete(message.id);
+        if (armed) {
+          const node = nodeById.get(armed.nodeId);
+          const actualLine = message.result.actualLocation?.lineNumber;
+          // V8 resolves a breakpoint to the nearest breakpointable
+          // position, which can land in a neighbouring function
+          // (the classic arrow-function false light). Outside the
+          // node's own range, drop it and say so.
+          armed.breakpointId = message.result.breakpointId;
+          breakpoints.set(armed.breakpointId, armed);
+          if (node && actualLine !== undefined
+            && (actualLine < node.range.startLine - 1
+              || actualLine > node.range.endLine - 1)) {
+            // Keep it but verify hits: lazy parsing often resolves
+            // an uncalled function to the next statement, then
+            // re-resolves inside once the function is called. A hit
+            // whose top frame is outside the node never lights.
+            armed.suspect = true;
+            droppedBreakpoints++;
+            onNote(
+              `Live: breakpoint for ${node.name} resolved outside its ` +
+              "node for now (lazy parsing or compiled lines); hits " +
+              "outside the node will not light it " +
+              `(${droppedBreakpoints} suspect so far).`);
+          }
+        }
+      }
+      if (message.method === "Debugger.scriptParsed"
+        && message.params?.scriptId && message.params.url) {
+        const { scriptId, url } = message.params;
+        if (armedScripts.has(scriptId)) return;
+        armedScripts.add(scriptId);
+        for (const node of functionNodes) {
+          if (!scriptMatchesFile(url, node.range.file, pathMap)) continue;
+          // Break at the body, not the declaration line: column 0
+          // of "const f = () => {" resolves to module load or the
+          // previous function, never to f itself.
+          armBreakpoint({
+            nodeId: node.id,
             scriptId,
-            lineNumber: node.range.startLine - 1,
-            columnNumber: 0,
-          },
-        }, node.id);
+            lineNumber: (node.range.bodyStartLine ?? node.range.startLine) - 1,
+            columnNumber: node.range.bodyStartColumn
+              ?? node.range.startColumn ?? 0,
+            hitTimes: [],
+          });
+        }
       }
-    }
-    if (message.method === "Debugger.paused") {
-      for (const breakpointId of message.params?.hitBreakpoints ?? []) {
-        const nodeId = breakpointNodes.get(breakpointId);
-        if (nodeId) onNode(nodeId);
+      if (message.method === "Debugger.breakpointResolved"
+        && message.params?.breakpointId) {
+        const armed = breakpoints.get(message.params.breakpointId);
+        const node = armed ? nodeById.get(armed.nodeId) : undefined;
+        const line = message.params.location?.lineNumber;
+        if (armed && node && line !== undefined) {
+          armed.suspect = line < node.range.startLine - 1
+            || line > node.range.endLine - 1;
+        }
       }
-      send("Debugger.resume");
+      if (message.method === "Debugger.paused") {
+        // Resume first, whatever the lighting callback does: a
+        // throw in our code must never leave the target frozen.
+        send("Debugger.resume");
+        const now = Date.now();
+        const frameLine =
+          message.params?.callFrames?.[0]?.location?.lineNumber;
+        for (const breakpointId of message.params?.hitBreakpoints ?? []) {
+          const armed = breakpoints.get(breakpointId);
+          if (!armed) continue;
+          if (armed.suspect && frameLine !== undefined) {
+            const node = nodeById.get(armed.nodeId);
+            if (node && (frameLine < node.range.startLine - 1
+              || frameLine > node.range.endLine - 1)) {
+              // False neighbour hit: drop the breakpoint so it
+              // stops pausing the app for the wrong node.
+              send("Debugger.removeBreakpoint", { breakpointId });
+              breakpoints.delete(breakpointId);
+              continue;
+            }
+            armed.suspect = false;
+          }
+          armed.hitTimes = armed.hitTimes
+            .filter((at) => now - at < CONFIG.hotWindowMillis);
+          armed.hitTimes.push(now);
+          lightNode(armed.nodeId);
+          if (armed.hitTimes.length > CONFIG.hotHitLimit) coolDown(armed);
+        }
+      }
+    } catch {
+      // Lighting failures stay inside the session; if the target
+      // is paused, make sure it resumes.
+      try {
+        send("Debugger.resume");
+      } catch {
+        // Socket already gone.
+      }
     }
   };
 
   return {
     detach: () => {
+      closed = true;
+      for (const armed of breakpoints.values()) {
+        if (armed.cooldownTimer) clearTimeout(armed.cooldownTimer);
+      }
       try {
         socket.close();
       } catch {
@@ -108,6 +299,24 @@ function connectInspector(
       }
     },
   };
+}
+
+// Kill a spawned process and, on POSIX, its whole process group,
+// so children the app started do not outlive the live session.
+function killTree(child: ChildProcess): void {
+  if (child.pid && process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, "SIGTERM");
+      return;
+    } catch {
+      // Group already gone; fall through to the child itself.
+    }
+  }
+  try {
+    child.kill();
+  } catch {
+    // Already exited.
+  }
 }
 
 // Spawn mode: run the command with the inspector attached.
@@ -118,39 +327,95 @@ export function startLive(
   onNode: OnNode,
   onState: OnState,
 ): LiveSession {
-  const parts = command.split(/\s+/).filter(Boolean);
-  const isNode = parts[0] === "node";
+  const parts = parseCommand(command);
+  if (parts.length === 0) {
+    onState(false,
+      "Live command is empty. Set codecelotGraph.liveCommand to the " +
+      "command that starts your app, for example \"node src/server.ts\".");
+    return { stop: () => {} };
+  }
+  // Leading VAR=value assignments belong to the environment.
+  const envAssignments: Record<string, string> = {};
+  while (parts.length > 1 && /^[A-Za-z_][\w]*=/.test(parts[0])) {
+    const [name, ...rest] = parts.shift()?.split("=") ?? [];
+    if (name) envAssignments[name] = rest.join("=");
+  }
+  const isNode = parts[0] === "node" || parts[0].endsWith("/node");
+  // --inspect-brk pauses the app until the inspector connects and
+  // breakpoints are armed, so one-shot scripts still light nodes
+  // instead of finishing before the session attaches.
   const args = isNode
-    ? ["--inspect=127.0.0.1:0", ...parts.slice(1)]
+    ? ["--inspect-brk=127.0.0.1:0", ...parts.slice(1)]
     : parts.slice(1);
-  const child: ChildProcess = spawn(parts[0], args, { cwd, shell: !isNode });
+  const child: ChildProcess = isNode
+    ? spawn(parts[0], args, {
+        cwd,
+        detached: process.platform !== "win32",
+        env: { ...process.env, ...envAssignments },
+      })
+    : spawn(command, {
+        cwd,
+        shell: true,
+        detached: process.platform !== "win32",
+        env: { ...process.env, ...envAssignments },
+      });
   let session: { detach: () => void } | null = null;
   let stopped = false;
+  let stderrTail = "";
 
   child.stderr?.on("data", (chunk: Buffer) => {
-    const match = chunk.toString().match(/ws:\/\/[^\s]+/);
-    if (match && !session) {
+    const text = chunk.toString();
+    stderrTail = (stderrTail + text).slice(-2000);
+    if (/Waiting for the debugger to disconnect/.test(text)) {
+      // The app finished or crashed while the inspector held it
+      // open. Report it and let the process go.
+      if (!stopped) {
+        stopped = true;
+        session?.detach();
+        killTree(child);
+        onState(false,
+          "Live app finished or crashed and was waiting for the " +
+          "debugger to disconnect. Live stopped; check the app output " +
+          "and Start live again.");
+      }
+      return;
+    }
+    const match = text.match(/ws:\/\/[^\s]+/);
+    if (match && !session && isNode) {
       session = connectInspector(match[0], index, [], onNode,
         () => onState(true,
           "Live: Node inspector attached, breakpoints armed."),
-        () => {});
+        () => {},
+        (note) => onState(true, note));
     }
   });
   child.on("exit", (code) => {
-    if (!stopped) onState(false, `Live app exited (code ${code ?? "?"}).`);
+    if (!stopped) {
+      stopped = true;
+      const tail = stderrTail.trim().split("\n").slice(-3).join(" ");
+      onState(false,
+        `Live app exited (code ${code ?? "?"}).` +
+        (tail && !session ? ` Last output: ${tail}` : ""));
+    }
   });
-  child.on("error", (error) =>
-    onState(false, `Could not start live app: ${error.message}`));
+  child.on("error", (error) => {
+    if (!stopped) {
+      stopped = true;
+      onState(false, `Could not start live app: ${error.message}`);
+    }
+  });
   if (!isNode) {
     onState(true,
-      "Live: command started without inspector; lighting unavailable.");
+      "Live: command started without inspector; lighting unavailable. " +
+      "Use a node command (or attach mode) for live lighting.");
   }
 
   return {
     stop: () => {
+      if (stopped) return;
       stopped = true;
       session?.detach();
-      child.kill();
+      killTree(child);
       onState(false, "Live stopped.");
     },
   };
@@ -195,7 +460,8 @@ export function startLiveAttach(
             "Live attach: inspector connection closed. " +
             "The process may have restarted; Start live to reattach.");
         }
-      });
+      },
+      (note) => onState(true, note));
   };
 
   if (target.webSocketUrl) {
@@ -234,6 +500,7 @@ export function startLiveAttach(
 
   return {
     stop: () => {
+      if (stopped) return;
       stopped = true;
       session?.detach();
       session = null;

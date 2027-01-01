@@ -4,6 +4,11 @@
 // of a post instead of a bare text field labelled "DbPost".
 
 import type { SourceFile } from "./indexer.js";
+import {
+  maskNonCode, matchingBracket, matchingBracketMasked, splitTopLevel,
+} from "./lex.ts";
+
+export { matchingBracket, splitTopLevel };
 
 export interface TypeField {
   name: string;
@@ -17,62 +22,7 @@ export interface TypeDeclaration {
   fields?: TypeField[]; // set for interface / object type alias
   aliasOf?: string; // set for type X = <other type text>
   extendsNames?: string[]; // interface extends A, B
-}
-
-// Split on a separator that sits at bracket depth zero.
-// Strings and template literals are skipped over.
-export function splitTopLevel(text: string, separator: string): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      i = skipQuoted(text, i) - 1;
-      continue;
-    }
-    if (text.startsWith("=>", i)) { i++; continue; }
-    if ("([{<".includes(ch)) depth++;
-    else if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
-    else if (ch === separator && depth === 0) {
-      parts.push(text.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(text.slice(start));
-  return parts;
-}
-
-// Index just past the quoted string starting at start.
-function skipQuoted(text: string, start: number): number {
-  const quote = text[start];
-  for (let i = start + 1; i < text.length; i++) {
-    if (text[i] === "\\") i++;
-    else if (text[i] === quote) return i + 1;
-  }
-  return text.length;
-}
-
-// Index of the closing bracket matching the opening bracket at openIndex.
-export function matchingBracket(text: string, openIndex: number): number {
-  const pairs: Record<string, string> = { "{": "}", "(": ")", "[": "]", "<": ">" };
-  const open = text[openIndex];
-  const close = pairs[open];
-  let depth = 0;
-  for (let i = openIndex; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      i = skipQuoted(text, i) - 1;
-      continue;
-    }
-    if (open === "<" && text.startsWith("=>", i)) { i++; continue; }
-    if (ch === open) depth++;
-    else if (ch === close) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return text.length - 1;
+  typeParams?: string[]; // generic parameter names, in order
 }
 
 // Parse the fields inside an object type body: "id: number; tags?: string[]".
@@ -80,17 +30,15 @@ export function matchingBracket(text: string, openIndex: number): number {
 // JSON mock value.
 export function parseTypeFields(body: string): TypeField[] {
   const fields: TypeField[] = [];
-  // Fields end with ; or , or a newline at depth zero.
+  // Fields end with ; or , or a newline at depth zero. Masked text
+  // decides depth, so separators in strings never split a field.
+  const masked = maskNonCode(body);
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      i = skipQuoted(body, i) - 1;
-      continue;
-    }
-    if (body.startsWith("=>", i)) { i++; continue; }
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if (masked.startsWith("=>", i)) { i++; continue; }
     if ("([{<".includes(ch)) depth++;
     else if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
     else if ((ch === ";" || ch === "," || ch === "\n") && depth === 0) {
@@ -100,6 +48,12 @@ export function parseTypeFields(body: string): TypeField[] {
   }
   parts.push(body.slice(start));
   for (const part of parts) {
+    const indexSig = part.trim().match(
+      /^\[[A-Za-z_$][\w$]*\s*:\s*string\]\s*:\s*([\s\S]+)$/);
+    if (indexSig) {
+      fields.push({ name: "key", optional: false, typeText: indexSig[1].trim() });
+      continue;
+    }
     const match = part.trim().match(
       /^(?:readonly\s+)?['"]?([A-Za-z_$][\w$]*)['"]?(\?)?\s*:\s*([\s\S]+)$/);
     if (!match) continue;
@@ -113,13 +67,24 @@ export function parseTypeFields(body: string): TypeField[] {
 }
 
 const INTERFACE_PATTERN =
-  /(?:^|\n)\s*(?:export\s+)?(?:declare\s+)?interface\s+([A-Za-z_$][\w$]*)(?:<[^>]*>)?(?:\s+extends\s+([^{]+))?\s*\{/g;
+  /(?:^|\n|;)\s*(?:export\s+)?(?:declare\s+)?interface\s+([A-Za-z_$][\w$]*)/g;
 const TYPE_ALIAS_PATTERN =
-  /(?:^|\n)\s*(?:export\s+)?(?:declare\s+)?type\s+([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*=\s*/g;
+  /(?:^|\n|;)\s*(?:export\s+)?(?:declare\s+)?type\s+([A-Za-z_$][\w$]*)/g;
+
+// Generic parameter names inside <...>: T, U extends string, V = number.
+function typeParamNames(text: string, open: number): string[] {
+  const close = matchingBracket(text, open);
+  return splitTopLevel(text.slice(open + 1, close), ",")
+    .map((part) => part.trim().match(/^(?:in\s+|out\s+)?([A-Za-z_$][\w$]*)/)?.[1] ?? "")
+    .filter(Boolean);
+}
 
 // Collect interface and type alias declarations from every file.
+// Patterns run on masked text so declarations inside strings or
+// comments never register; slices come from the original text.
 export function collectTypeDeclarations(
   files: SourceFile[],
+  maskedByPath?: Map<string, string>,
 ): Map<string, TypeDeclaration[]> {
   const byName = new Map<string, TypeDeclaration[]>();
   const add = (decl: TypeDeclaration) => {
@@ -128,53 +93,78 @@ export function collectTypeDeclarations(
     byName.set(decl.name, list);
   };
   for (const file of files) {
+    const masked = maskedByPath?.get(file.path) ?? maskNonCode(file.text);
     INTERFACE_PATTERN.lastIndex = 0;
     let match: RegExpExecArray | null;
-    while ((match = INTERFACE_PATTERN.exec(file.text)) !== null) {
-      const openBrace = match.index + match[0].length - 1;
-      const closeBrace = matchingBracket(file.text, openBrace);
-      const extendsNames = match[2]
-        ? splitTopLevel(match[2], ",")
+    while ((match = INTERFACE_PATTERN.exec(masked)) !== null) {
+      let at = match.index + match[0].length;
+      let typeParams: string[] = [];
+      const genericAt = masked.slice(at).match(/^\s*</);
+      if (genericAt) {
+        const open = at + genericAt[0].length - 1;
+        typeParams = typeParamNames(file.text, open);
+        at = matchingBracketMasked(masked, open) + 1;
+      }
+      const openBrace = masked.indexOf("{", at);
+      if (openBrace === -1) continue;
+      const heritage = masked.slice(at, openBrace);
+      const extendsMatch = heritage.match(/extends\s+([\s\S]+)$/);
+      const extendsNames = extendsMatch
+        ? splitTopLevel(extendsMatch[1], ",")
             .map((part) => part.trim().match(/^([A-Za-z_$][\w$]*)/)?.[1] ?? "")
             .filter(Boolean)
         : [];
+      const closeBrace = matchingBracketMasked(masked, openBrace);
       add({
         name: match[1],
         file: file.path,
         fields: parseTypeFields(file.text.slice(openBrace + 1, closeBrace)),
         extendsNames,
+        typeParams,
       });
     }
     TYPE_ALIAS_PATTERN.lastIndex = 0;
-    while ((match = TYPE_ALIAS_PATTERN.exec(file.text)) !== null) {
-      const rest = file.text.slice(match.index + match[0].length);
-      if (rest.startsWith("{")) {
+    while ((match = TYPE_ALIAS_PATTERN.exec(masked)) !== null) {
+      let at = match.index + match[0].length;
+      let typeParams: string[] = [];
+      const genericAt = masked.slice(at).match(/^\s*</);
+      if (genericAt) {
+        const open = at + genericAt[0].length - 1;
+        typeParams = typeParamNames(file.text, open);
+        at = matchingBracketMasked(masked, open) + 1;
+      }
+      const equals = masked.slice(at).match(/^\s*=\s*/);
+      if (!equals) continue;
+      const restStart = at + equals[0].length;
+      const rest = file.text.slice(restStart);
+      const maskedRest = masked.slice(restStart);
+      if (maskedRest.startsWith("{")) {
         const closeBrace = matchingBracket(rest, 0);
         add({
           name: match[1],
           file: file.path,
           fields: parseTypeFields(rest.slice(1, closeBrace)),
+          typeParams,
         });
       } else {
-        // Alias to another type: take up to the semicolon at depth zero,
-        // or the end of the line when there is no semicolon.
+        // Alias to another type: take up to the semicolon at depth
+        // zero, or the end of the line when there is no semicolon.
+        // A leading-pipe union spans lines, so keep going while
+        // lines start with | or &.
         let depth = 0;
-        let end = rest.length;
-        for (let i = 0; i < rest.length; i++) {
-          const ch = rest[i];
-          if (ch === "'" || ch === '"' || ch === "`") {
-            i = skipQuoted(rest, i) - 1;
-            continue;
-          }
+        let end = maskedRest.length;
+        for (let i = 0; i < maskedRest.length; i++) {
+          const ch = maskedRest[i];
           if ("([{<".includes(ch)) depth++;
           else if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
-          else if (depth === 0 && (ch === ";" || ch === "\n")) {
-            end = i;
-            break;
+          else if (depth === 0 && ch === ";") { end = i; break; }
+          else if (depth === 0 && ch === "\n") {
+            const nextLine = maskedRest.slice(i + 1).match(/^\s*(\S)/)?.[1];
+            if (nextLine !== "|" && nextLine !== "&") { end = i; break; }
           }
         }
         const aliasOf = rest.slice(0, end).trim();
-        if (aliasOf) add({ name: match[1], file: file.path, aliasOf });
+        if (aliasOf) add({ name: match[1], file: file.path, aliasOf, typeParams });
       }
     }
   }
@@ -214,27 +204,53 @@ function columnGuess(expression: string): unknown {
   }
   if (mode === "json") return {};
   if (mode === "boolean") return false;
-  const builder = expression.trim().match(/^([A-Za-z_$][\w$]*)/)?.[1] ?? "";
+  // Builder is the last name before the call: integer(...), or the
+  // callback form t.integer(...) / table.varchar(...).
+  const builder = expression.trim()
+    .match(/([A-Za-z_$][\w$]*)\s*\(/)?.[1] ?? "";
   const guess = COLUMN_GUESSES[builder];
   // Clone objects so fields never share one {} instance.
   return guess && typeof guess === "object" ? { ...guess } : guess ?? "";
 }
 
 // Collect drizzle table definitions from every file. The columns
-// object is the second argument; field names are its keys.
+// object is the second argument, either directly or returned from
+// a callback: sqliteTable('t', (t) => ({ id: t.integer() })).
 export function collectDrizzleTables(
   files: SourceFile[],
+  maskedByPath?: Map<string, string>,
 ): Map<string, DrizzleTable[]> {
   const byName = new Map<string, DrizzleTable[]>();
   for (const file of files) {
+    const masked = maskedByPath?.get(file.path) ?? maskNonCode(file.text);
     TABLE_PATTERN.lastIndex = 0;
     let match: RegExpExecArray | null;
-    while ((match = TABLE_PATTERN.exec(file.text)) !== null) {
+    while ((match = TABLE_PATTERN.exec(masked)) !== null) {
       const openParen = match.index + match[0].length - 1;
-      const closeParen = matchingBracket(file.text, openParen);
+      const closeParen = matchingBracketMasked(masked, openParen);
       const args = splitTopLevel(
         file.text.slice(openParen + 1, closeParen), ",");
-      const columnsArg = args.find((arg) => arg.trim().startsWith("{"));
+      let columnsArg = args.find((arg) => arg.trim().startsWith("{"));
+      if (!columnsArg) {
+        // Callback form: find the object it returns.
+        const callback = args.find((arg) => arg.includes("=>"));
+        if (callback) {
+          const maskedCallback = maskNonCode(callback);
+          const arrow = maskedCallback.indexOf("=>");
+          const brace = maskedCallback.indexOf("{", arrow);
+          if (brace !== -1) {
+            // ({ ... }) returns the object; { return { ... } }
+            // wraps it in a block, so look for the return object.
+            const returned = maskedCallback.slice(brace)
+              .match(/^\{\s*return\s*(\{)/);
+            const objectAt = returned
+              ? brace + (returned.index ?? 0) + returned[0].length - 1
+              : brace;
+            columnsArg = callback.slice(
+              objectAt, matchingBracket(callback, objectAt) + 1);
+          }
+        }
+      }
       if (!columnsArg) continue;
       const body = columnsArg.trim().slice(1, -1);
       const fields: TypeField[] = [];
@@ -381,17 +397,50 @@ function guessValue(
     const close = matchingBracket(text, 0);
     return fieldsToValue(parseTypeFields(text.slice(1, close)), context, seen);
   }
-  // Record<K, V> and Map/Set have no fixed fields to show.
-  if (/^(Record|Map|Partial|Required|Readonly)\s*</.test(text)) {
+  // Utility types: unwrap, pick/omit fields, or show one example
+  // entry so the shape is editable instead of an empty object.
+  const utility = text.match(
+    /^(Record|Map|Set|Partial|Required|Readonly|Pick|Omit|NonNullable|Awaited)\s*</);
+  if (utility) {
     const open = text.indexOf("<");
     const inner = text.slice(open + 1, matchingBracket(text, open));
     const args = splitTopLevel(inner, ",").map((part) => part.trim());
-    if (text.startsWith("Record")) return {};
-    if (args.length === 1) return guessValue(args[0], context, seen);
-    return {};
+    const kind = utility[1];
+    if (kind === "Partial" || kind === "Required" || kind === "Readonly"
+      || kind === "NonNullable" || kind === "Awaited") {
+      return guessValue(args[0], context, seen);
+    }
+    if (kind === "Set") {
+      return args[0] ? [guessValue(args[0], context, seen)] : [];
+    }
+    if (kind === "Record" || kind === "Map") {
+      // One example entry: literal key types name their keys,
+      // string keys get a placeholder "key". Map templates are
+      // JSON objects; the probe revives them into a real Map.
+      const keys = splitTopLevel(args[0] ?? "string", "|")
+        .map((part) => part.trim().replace(/^['"]|['"]$/g, ""))
+        .filter((part) => part && part !== "string" && part !== "number");
+      const value: Record<string, unknown> = {};
+      for (const key of keys.length ? keys : ["key"]) {
+        value[key] = guessValue(args[1] ?? "unknown", context, seen);
+      }
+      return value;
+    }
+    // Pick<T, 'a' | 'b'> keeps named fields; Omit drops them.
+    const base = guessValue(args[0], context, seen);
+    if (!base || typeof base !== "object" || Array.isArray(base)) return {};
+    const named = splitTopLevel(args[1] ?? "", "|")
+      .map((part) => part.trim().replace(/^['"]|['"]$/g, ""))
+      .filter(Boolean);
+    const picked: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(base)) {
+      if (kind === "Pick" ? named.includes(key) : !named.includes(key)) {
+        picked[key] = value;
+      }
+    }
+    return picked;
   }
-  if (/^Set\s*</.test(text)) return [];
-  const bare = text.match(/^([A-Za-z_$][\w$]*)(?:<[\s\S]*>)?$/);
+  const bare = text.match(/^([A-Za-z_$][\w$]*)(?:<([\s\S]*)>)?$/);
   if (bare) {
     const name = bare[1];
     if (name in SCALAR_GUESSES) return SCALAR_GUESSES[name];
@@ -402,13 +451,35 @@ function guessValue(
       return {};
     }
     const nextSeen = new Set([...seen, name]);
-    if (declaration.aliasOf) return guessValue(declaration.aliasOf, context, nextSeen);
+    // Generic instantiation: Box<number> substitutes number for T
+    // in the declaration's fields and alias target.
+    const typeArgs = bare[2]
+      ? splitTopLevel(bare[2], ",").map((part) => part.trim())
+      : [];
+    const substitution = new Map<string, string>();
+    (declaration.typeParams ?? []).forEach((param, index) => {
+      if (typeArgs[index]) substitution.set(param, typeArgs[index]);
+    });
+    const substitute = (typeText: string): string => {
+      let result = typeText;
+      for (const [param, arg] of substitution) {
+        result = result.replace(
+          new RegExp(`\\b${param}\\b`, "g"), arg);
+      }
+      return result;
+    };
+    if (declaration.aliasOf) {
+      return guessValue(substitute(declaration.aliasOf), context, nextSeen);
+    }
     const value: Record<string, unknown> = {};
     for (const parentName of declaration.extendsNames ?? []) {
-      const parent = guessValue(parentName, context, nextSeen);
+      const parent = guessValue(substitute(parentName), context, nextSeen);
       if (parent && typeof parent === "object") Object.assign(value, parent);
     }
-    Object.assign(value, fieldsToValue(declaration.fields ?? [], context, nextSeen));
+    const fields = (declaration.fields ?? []).map((field) => ({
+      ...field, typeText: substitute(field.typeText),
+    }));
+    Object.assign(value, fieldsToValue(fields, context, nextSeen));
     return value;
   }
   // Anything else (function types, typeof, conditional types):
@@ -438,7 +509,7 @@ export function isStructured(
   const text = typeText.trim().replace(/^readonly\s+/, "");
   if (/^typeof\s+[\w$.]+\.\$(?:inferSelect|inferInsert)$/.test(text)) return true;
   if (text.startsWith("{") || text.startsWith("[")) return true;
-  if (/^(Record|Map|Partial|Required|Readonly)\s*</.test(text)) return true;
+  if (/^(Record|Map|Set|Partial|Required|Readonly|Pick|Omit)\s*</.test(text)) return true;
   if (text.endsWith("[]")) return isStructured(text.slice(0, -2), context);
   const arrayOf = text.match(/^(?:Array|ReadonlyArray|Promise)\s*</);
   if (arrayOf) {
