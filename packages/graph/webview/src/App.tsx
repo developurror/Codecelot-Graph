@@ -30,6 +30,7 @@ export default function App() {
   const [budgets, setBudgets] = useState<Record<string, number>>(isDemo ? demoBudgets : {});
   const [mode, setMode] = useState<GraphMode>("edition");
   const [search, setSearch] = useState("");
+  const [hideFiltered, setHideFiltered] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
@@ -133,11 +134,6 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const layout = useMemo(() => (index ? layoutGraph(index) : null), [index]);
-  const placedById = useMemo(
-    () => new Map((layout?.placed ?? []).map((placed) => [placed.node.id, placed])),
-    [layout],
-  );
   const nodeById = useMemo(
     () => new Map((index?.nodes ?? []).map((node) => [node.id, node])),
     [index],
@@ -166,10 +162,30 @@ export default function App() {
     ? (index?.nodes.filter((node) => node.name.toLowerCase().includes(query)).length ?? 0)
     : (index?.nodes.length ?? 0);
 
-  // A node is dimmed when search or a focused chain excludes it.
-  const isDimmed = (nodeId: string, name: string) =>
+  // A node is excluded when search or a focused chain leaves it out.
+  // Excluded nodes hide entirely when hideFiltered is on, else they dim.
+  const isExcluded = (nodeId: string, name: string) =>
     (query !== "" && !name.toLowerCase().includes(query)) ||
     (focusChain !== null && !focusChain.has(nodeId));
+  const isDimmed = (nodeId: string, name: string) =>
+    !hideFiltered && isExcluded(nodeId, name);
+
+  const visibleIndex = useMemo(() => {
+    if (!index || !hideFiltered || (query === "" && focusChain === null)) return index;
+    const nodes = index.nodes.filter((node) => !isExcluded(node.id, node.name));
+    const visibleIds = new Set(nodes.map((node) => node.id));
+    const wires = index.wires.filter(
+      (wire) => visibleIds.has(wire.fromId) && visibleIds.has(wire.toId));
+    return { ...index, nodes, wires };
+    // isExcluded reads query and focusChain, both listed here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [index, hideFiltered, query, focusChain]);
+  const layout = useMemo(
+    () => (visibleIndex ? layoutGraph(visibleIndex) : null), [visibleIndex]);
+  const placedById = useMemo(
+    () => new Map((layout?.placed ?? []).map((placed) => [placed.node.id, placed])),
+    [layout],
+  );
 
   const selectNode = (nodeId: string) => {
     setSelectedId(nodeId);
@@ -288,6 +304,20 @@ export default function App() {
             </button>
           )}
         </label>
+        <button
+          className={hideFiltered ? "toolbar-button toolbar-button-active" : "toolbar-button"}
+          title={hideFiltered
+            ? "Filtered-out nodes are hidden. Click to dim them instead."
+            : "Filtered-out nodes are dimmed. Click to hide them."}
+          aria-pressed={hideFiltered}
+          onClick={() => setHideFiltered((current) => !current)}
+        >
+          <span
+            className={`codicon ${hideFiltered ? "codicon-eye-closed" : "codicon-eye"}`}
+            aria-hidden="true"
+          />{" "}
+          Hide filtered
+        </button>
         {query && (
           <span className="toolbar-note">
             {matchCount}/{index?.nodes.length ?? 0}
@@ -376,7 +406,7 @@ export default function App() {
                     <path d="M 0 0 L 10 5 L 0 10 z" className="wire-arrow-head" />
                   </marker>
                 </defs>
-                {index.wires.map((wire) => {
+                {(visibleIndex?.wires ?? []).map((wire) => {
                   const from = placedById.get(wire.fromId);
                   const to = placedById.get(wire.toId);
                   if (!from || !to) return null;
