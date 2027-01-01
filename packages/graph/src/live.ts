@@ -9,10 +9,17 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import type { GraphIndex, GraphNode } from "../../shared/src/types.js";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
-  attachErrorNote, inspectorListHasTarget, parseAttachUrl,
-  parsePathMap, rewriteWsHost, scriptMatchesFile, spawnExitMessage,
+  attachErrorNote, compiledScriptMatchesFile, findCompiledDefinition,
+  inspectorListHasTarget, parseAttachUrl, parsePathMap, rewriteWsHost,
+  scriptMatchesFile, scriptPathOf, spawnExitMessage,
 } from "../../shared/src/liveAttach.ts";
+import {
+  decodeInlineSourceMap, decodeSourceMap, generatedPositionFor,
+  sourceIndexForFile, type DecodedSourceMap,
+} from "../../shared/src/sourceMap.ts";
 import { appendNodeOptions } from "../../shared/src/liveRun.ts";
 
 export interface LiveSession {
@@ -82,12 +89,47 @@ interface ArmedBreakpoint {
   // once the function is first called); hits are verified against
   // the top call frame before lighting.
   suspect?: boolean;
+  // How the position was found: source lines, source map, or by
+  // name in compiled text.
+  via: "source" | "map" | "name";
+  // Generated-line range for compiled arms, used to verify hits
+  // instead of the TypeScript source range.
+  generatedStartLine?: number;
+  generatedEndLine?: number;
+}
+
+// Find .map files under the workspace (bounded walk, dependencies
+// skipped) so compiled scripts can resolve source maps that live
+// beside dist output on the host even when the container only
+// serves the JS.
+function collectMapFiles(root: string): string[] {
+  const found: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (depth > 6 || found.length > 2000) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path, depth + 1);
+      else if (entry.name.endsWith(".map")) found.push(path);
+    }
+  };
+  walk(root, 0);
+  return found;
 }
 
 // Shared CDP session: arm breakpoints as scripts load, light on hit.
 // Scripts are matched to indexed files by path mapping, then suffix,
 // so container paths (/app/server/src/db.ts) find workspace nodes
-// (server/src/db.ts). Returns a detach function.
+// (server/src/db.ts). Compiled scripts (server/dist/routes/feed.js)
+// arm through source maps when available, else by definition name
+// in the script text. The banner reports armed/total so a silent
+// no-light session is diagnosable. Returns a detach function.
 function connectInspector(
   wsUrl: string,
   index: GraphIndex,
@@ -96,23 +138,37 @@ function connectInspector(
   onOpen: () => void,
   onClose: () => void,
   onNote: (note: string) => void,
+  workspaceRoot?: string,
 ): { detach: () => void } {
   const socket = new WebSocket(wsUrl);
   let nextId = 1;
-  const breakpoints = new Map<string, ArmedBreakpoint>(); // breakpointId -> armed
+  const breakpoints = new Map<string, ArmedBreakpoint>();
   const pendingRequests = new Map<number, ArmedBreakpoint>();
+  const pendingCallbacks = new Map<
+    number, (result: Record<string, unknown>) => void>();
   const armedScripts = new Set<string>();
-  const functionNodes = index.nodes.filter(
-    (node) => node.kind === "function" || node.kind === "method");
-  const nodeById = new Map(functionNodes.map((node) => [node.id, node]));
+  const armableNodes = index.nodes.filter(
+    (node) => (node.kind === "function" || node.kind === "method"
+      || node.kind === "route")
+      && !node.range.file.endsWith(".vue"));
+  const nodeById = new Map(armableNodes.map((node) => [node.id, node]));
+  const armedNodeIds = new Set<string>();
+  const viaCounts = { source: 0, map: 0, name: 0 };
+  const unarmedReasons = new Map<string, string>();
   let droppedBreakpoints = 0;
   let closed = false;
+  let bannerTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastBanner = "";
   const lastLitAt = new Map<string, number>();
+  let mapFiles: string[] | undefined;
+  const decodedMaps = new Map<string, DecodedSourceMap | undefined>();
 
   const send = (method: string, params: Record<string, unknown> = {},
-    armed?: ArmedBreakpoint) => {
+    armed?: ArmedBreakpoint,
+    callback?: (result: Record<string, unknown>) => void) => {
     const id = nextId++;
     if (armed) pendingRequests.set(id, armed);
+    if (callback) pendingCallbacks.set(id, callback);
     try {
       socket.send(JSON.stringify({ id, method, params }));
     } catch {
@@ -120,7 +176,40 @@ function connectInspector(
     }
   };
 
+  const scheduleBanner = () => {
+    if (bannerTimer) clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(() => {
+      if (closed) return;
+      const unarmed = armableNodes.length - armedNodeIds.size;
+      const reasons = new Map<string, number>();
+      for (const node of armableNodes) {
+        if (armedNodeIds.has(node.id)) continue;
+        const reason = unarmedReasons.get(node.id)
+          ?? "no matching script loaded yet";
+        reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+      }
+      const reasonText = [...reasons.entries()]
+        .map(([reason, count]) => `${count} ${reason}`).join(", ");
+      const banner =
+        `Live: ${armedNodeIds.size}/${armableNodes.length} nodes armed ` +
+        `(${viaCounts.source} source, ${viaCounts.map} source map, ` +
+        `${viaCounts.name} by name` +
+        (unarmed > 0 ? `; ${unarmed} unarmed: ${reasonText}` : "") +
+        "). Use the app; hit nodes light in order.";
+      if (banner !== lastBanner) {
+        lastBanner = banner;
+        onNote(banner);
+      }
+    }, 700);
+  };
+
   const armBreakpoint = (armed: ArmedBreakpoint) => {
+    if (!armedNodeIds.has(armed.nodeId)) {
+      armedNodeIds.add(armed.nodeId);
+      viaCounts[armed.via]++;
+      unarmedReasons.delete(armed.nodeId);
+      scheduleBanner();
+    }
     send("Debugger.setBreakpoint", {
       location: {
         scriptId: armed.scriptId,
@@ -137,7 +226,6 @@ function connectInspector(
     onNode(nodeId);
   };
 
-  // Hot function: remove its breakpoint for a cooldown, then re-arm.
   const coolDown = (armed: ArmedBreakpoint) => {
     if (armed.breakpointId) {
       send("Debugger.removeBreakpoint", { breakpointId: armed.breakpointId });
@@ -155,20 +243,132 @@ function connectInspector(
     }, CONFIG.hotCooldownMillis);
   };
 
+  // Source map for a script: inline data URI first, then a .map
+  // file in the workspace whose path aligns with the script path.
+  const mapForScript = (
+    scriptUrl: string,
+    sourceMapUrl: string | undefined,
+  ): DecodedSourceMap | undefined => {
+    const inline = decodeInlineSourceMap(sourceMapUrl);
+    if (inline) return inline;
+    if (!workspaceRoot) return undefined;
+    const scriptBase = scriptPathOf(scriptUrl).split("/").pop() ?? "";
+    if (!scriptBase) return undefined;
+    mapFiles ??= collectMapFiles(workspaceRoot);
+    const candidates = mapFiles.filter(
+      (path) => path.endsWith(`/${scriptBase}.map`)
+        || path.endsWith(`\\${scriptBase}.map`));
+    // Prefer the candidate whose folder tail aligns with the script.
+    const scriptParts = scriptPathOf(scriptUrl).split("/").filter(Boolean);
+    candidates.sort((a, b) => {
+      const score = (path: string) => {
+        const parts = path.split(/[\\/]/);
+        let matched = 0;
+        for (let i = 1; i <= Math.min(parts.length, scriptParts.length); i++) {
+          if (parts[parts.length - i].replace(/\.map$/, "")
+            === scriptParts[scriptParts.length - i]) matched++;
+          else break;
+        }
+        return matched;
+      };
+      return score(b) - score(a);
+    });
+    for (const candidate of candidates) {
+      if (!decodedMaps.has(candidate)) {
+        try {
+          decodedMaps.set(candidate, decodeSourceMap(
+            JSON.parse(readFileSync(candidate, "utf8")) as unknown));
+        } catch {
+          decodedMaps.set(candidate, undefined);
+        }
+      }
+      const map = decodedMaps.get(candidate);
+      if (map) return map;
+    }
+    return undefined;
+  };
+
+  const armViaMap = (
+    node: GraphNode, scriptId: string, map: DecodedSourceMap,
+  ): boolean => {
+    const sourceIndex = sourceIndexForFile(map, node.range.file);
+    if (sourceIndex === undefined) return false;
+    const bodyLine = (node.range.bodyStartLine ?? node.range.startLine) - 1;
+    const position = generatedPositionFor(map, bodyLine, 3, sourceIndex);
+    if (!position) {
+      unarmedReasons.set(node.id, "source map has no mapping for the body");
+      return false;
+    }
+    const span = Math.max(0, node.range.endLine - node.range.startLine);
+    armBreakpoint({
+      nodeId: node.id,
+      scriptId,
+      lineNumber: position.line,
+      columnNumber: position.column,
+      hitTimes: [],
+      via: "map",
+      generatedStartLine: position.line,
+      generatedEndLine: position.line + span + 2,
+    });
+    return true;
+  };
+
+  const armCompiled = (
+    scriptId: string,
+    scriptUrl: string,
+    sourceMapUrl: string | undefined,
+    candidates: GraphNode[],
+  ) => {
+    const map = mapForScript(scriptUrl, sourceMapUrl);
+    const remaining: GraphNode[] = [];
+    for (const node of candidates) {
+      if (armedNodeIds.has(node.id)) continue;
+      if (map && armViaMap(node, scriptId, map)) continue;
+      remaining.push(node);
+    }
+    if (!remaining.length) return;
+    // Name fallback needs the script text once.
+    send("Debugger.getScriptSource", { scriptId }, undefined, (result) => {
+      const source = typeof result.scriptSource === "string"
+        ? result.scriptSource : "";
+      for (const node of remaining) {
+        if (armedNodeIds.has(node.id)) continue;
+        const found = source
+          ? findCompiledDefinition(source, node.name) : undefined;
+        if (!found) {
+          unarmedReasons.set(node.id,
+            "definition not found by name in compiled script");
+          scheduleBanner();
+          continue;
+        }
+        const span = Math.max(0, node.range.endLine - node.range.startLine);
+        armBreakpoint({
+          nodeId: node.id,
+          scriptId,
+          lineNumber: found.line,
+          columnNumber: found.column,
+          hitTimes: [],
+          via: "name",
+          generatedStartLine: found.line,
+          generatedEndLine: found.line + span + 2,
+        });
+      }
+    });
+  };
+
   socket.onopen = () => {
     send("Debugger.enable");
     send("Runtime.enable");
-    // In case the process waits for a debugger (spawn --inspect-brk
-    // style, or attach to a paused container), let it run.
     send("Runtime.runIfWaitingForDebugger");
     onOpen();
+    scheduleBanner();
   };
   socket.onclose = () => { closed = true; onClose(); };
   socket.onerror = () => { closed = true; onClose(); };
   socket.onmessage = (event) => {
     let message: {
       id?: number;
-      result?: {
+      result?: Record<string, unknown> & {
         breakpointId?: string;
         actualLocation?: { lineNumber?: number; columnNumber?: number };
       };
@@ -177,36 +377,43 @@ function connectInspector(
         hitBreakpoints?: string[];
         scriptId?: string;
         url?: string;
+        sourceMapURL?: string;
         breakpointId?: string;
         location?: { lineNumber?: number };
-        callFrames?: Array<{ location?: { lineNumber?: number } }>;
+        callFrames?: Array<{
+          functionName?: string;
+          location?: { lineNumber?: number };
+        }>;
       };
     };
     try {
       message = JSON.parse(String(event.data)) as typeof message;
     } catch {
-      return; // A malformed frame must not break the session.
+      return;
     }
     try {
+      if (message.id !== undefined && message.result) {
+        const callback = pendingCallbacks.get(message.id);
+        if (callback) {
+          pendingCallbacks.delete(message.id);
+          callback(message.result);
+        }
+      }
       if (message.id !== undefined && message.result?.breakpointId) {
         const armed = pendingRequests.get(message.id);
         pendingRequests.delete(message.id);
         if (armed) {
           const node = nodeById.get(armed.nodeId);
           const actualLine = message.result.actualLocation?.lineNumber;
-          // V8 resolves a breakpoint to the nearest breakpointable
-          // position, which can land in a neighbouring function
-          // (the classic arrow-function false light). Outside the
-          // node's own range, drop it and say so.
           armed.breakpointId = message.result.breakpointId;
           breakpoints.set(armed.breakpointId, armed);
+          const rangeStart = armed.generatedStartLine
+            ?? (node ? node.range.startLine - 1 : undefined);
+          const rangeEnd = armed.generatedEndLine
+            ?? (node ? node.range.endLine - 1 : undefined);
           if (node && actualLine !== undefined
-            && (actualLine < node.range.startLine - 1
-              || actualLine > node.range.endLine - 1)) {
-            // Keep it but verify hits: lazy parsing often resolves
-            // an uncalled function to the next statement, then
-            // re-resolves inside once the function is called. A hit
-            // whose top frame is outside the node never lights.
+            && rangeStart !== undefined && rangeEnd !== undefined
+            && (actualLine < rangeStart || actualLine > rangeEnd)) {
             armed.suspect = true;
             droppedBreakpoints++;
             onNote(
@@ -219,14 +426,20 @@ function connectInspector(
       }
       if (message.method === "Debugger.scriptParsed"
         && message.params?.scriptId && message.params.url) {
-        const { scriptId, url } = message.params;
+        const { scriptId, url, sourceMapURL } = message.params;
         if (armedScripts.has(scriptId)) return;
         armedScripts.add(scriptId);
-        for (const node of functionNodes) {
-          if (!scriptMatchesFile(url, node.range.file, pathMap)) continue;
-          // Break at the body, not the declaration line: column 0
-          // of "const f = () => {" resolves to module load or the
-          // previous function, never to f itself.
+        const exact: GraphNode[] = [];
+        const compiled: GraphNode[] = [];
+        for (const node of armableNodes) {
+          if (armedNodeIds.has(node.id)) continue;
+          if (scriptMatchesFile(url, node.range.file, pathMap)) {
+            exact.push(node);
+          } else if (compiledScriptMatchesFile(url, node.range.file, pathMap)) {
+            compiled.push(node);
+          }
+        }
+        for (const node of exact) {
           armBreakpoint({
             nodeId: node.id,
             scriptId,
@@ -234,8 +447,24 @@ function connectInspector(
             columnNumber: node.range.bodyStartColumn
               ?? node.range.startColumn ?? 0,
             hitTimes: [],
+            via: "source",
           });
         }
+        if (compiled.length) {
+          armCompiled(scriptId, url, sourceMapURL, compiled);
+        } else if (!exact.length) {
+          // Flattened build output (dist/feed.js for
+          // server/src/routes/feed.ts) matches no path; a source
+          // map naming the source file still identifies its nodes.
+          const map = mapForScript(url, sourceMapURL);
+          if (map) {
+            const byMap = armableNodes.filter((node) =>
+              !armedNodeIds.has(node.id)
+              && sourceIndexForFile(map, node.range.file) !== undefined);
+            for (const node of byMap) armViaMap(node, scriptId, map);
+          }
+        }
+        scheduleBanner();
       }
       if (message.method === "Debugger.breakpointResolved"
         && message.params?.breakpointId) {
@@ -243,26 +472,43 @@ function connectInspector(
         const node = armed ? nodeById.get(armed.nodeId) : undefined;
         const line = message.params.location?.lineNumber;
         if (armed && node && line !== undefined) {
-          armed.suspect = line < node.range.startLine - 1
-            || line > node.range.endLine - 1;
+          const rangeStart = armed.generatedStartLine
+            ?? node.range.startLine - 1;
+          const rangeEnd = armed.generatedEndLine
+            ?? node.range.endLine - 1;
+          armed.suspect = line < rangeStart || line > rangeEnd;
         }
       }
       if (message.method === "Debugger.paused") {
-        // Resume first, whatever the lighting callback does: a
-        // throw in our code must never leave the target frozen.
         send("Debugger.resume");
         const now = Date.now();
-        const frameLine =
-          message.params?.callFrames?.[0]?.location?.lineNumber;
+        const frame = message.params?.callFrames?.[0];
+        const frameLine = frame?.location?.lineNumber;
         for (const breakpointId of message.params?.hitBreakpoints ?? []) {
           const armed = breakpoints.get(breakpointId);
           if (!armed) continue;
-          if (armed.suspect && frameLine !== undefined) {
-            const node = nodeById.get(armed.nodeId);
-            if (node && (frameLine < node.range.startLine - 1
-              || frameLine > node.range.endLine - 1)) {
-              // False neighbour hit: drop the breakpoint so it
-              // stops pausing the app for the wrong node.
+          const node = nodeById.get(armed.nodeId);
+          // Name-armed breakpoints verify the frame really is the
+          // named function; anonymous frames (route handlers,
+          // arrows) pass on position alone.
+          if (armed.via === "name" && node && node.kind !== "route"
+            && frame?.functionName
+            && frame.functionName !== node.name) {
+            send("Debugger.removeBreakpoint", { breakpointId });
+            breakpoints.delete(breakpointId);
+            armedNodeIds.delete(armed.nodeId);
+            viaCounts.name = Math.max(0, viaCounts.name - 1);
+            unarmedReasons.set(armed.nodeId,
+              "name match hit a different function");
+            scheduleBanner();
+            continue;
+          }
+          if (armed.suspect && frameLine !== undefined && node) {
+            const rangeStart = armed.generatedStartLine
+              ?? node.range.startLine - 1;
+            const rangeEnd = armed.generatedEndLine
+              ?? node.range.endLine - 1;
+            if (frameLine < rangeStart || frameLine > rangeEnd) {
               send("Debugger.removeBreakpoint", { breakpointId });
               breakpoints.delete(breakpointId);
               continue;
@@ -277,8 +523,6 @@ function connectInspector(
         }
       }
     } catch {
-      // Lighting failures stay inside the session; if the target
-      // is paused, make sure it resumes.
       try {
         send("Debugger.resume");
       } catch {
@@ -290,6 +534,7 @@ function connectInspector(
   return {
     detach: () => {
       closed = true;
+      if (bannerTimer) clearTimeout(bannerTimer);
       for (const armed of breakpoints.values()) {
         if (armed.cooldownTimer) clearTimeout(armed.cooldownTimer);
       }
@@ -429,7 +674,7 @@ export function startLive(
         () => onState(true,
           "Live: Node inspector attached, breakpoints armed."),
         () => {},
-        (note) => onState(true, note));
+        (note) => onState(true, note), cwd);
     }
   });
   child.on("exit", (code) => {
@@ -484,7 +729,7 @@ export function startLive(
                   () => onState(true,
                     "Live: Node inspector attached, breakpoints armed."),
                   () => {},
-                  (note) => onState(true, note));
+                  (note) => onState(true, note), cwd);
                 return;
               }
             }
@@ -523,6 +768,9 @@ export function startLive(
 export interface AttachOptions {
   attachUrl: string;
   pathMap?: Record<string, string> | string;
+  // Workspace root, used to find dist .map files for compiled
+  // scripts whose source maps are not inline.
+  workspaceRoot?: string;
 }
 
 // Attach mode: connect to an existing Node inspector, for example a
@@ -560,7 +808,7 @@ export function startLiveAttach(
             "The process may have restarted; Start live to reattach.");
         }
       },
-      (note) => onState(true, note));
+      (note) => onState(true, note), options.workspaceRoot);
   };
 
   if (target.webSocketUrl) {

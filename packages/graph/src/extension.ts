@@ -563,6 +563,7 @@ async function startLiveChosen(
     liveSession = startLiveAttach({
       attachUrl,
       pathMap: pathMapSetting(config),
+      workspaceRoot: root,
     }, index, onNode, onState);
   };
   const runCommand = () => {
@@ -703,9 +704,14 @@ async function startLiveChosen(
     const attachSession = startLiveAttach({
       attachUrl: "http://127.0.0.1:9229",
       pathMap: pathMapSetting(config),
+      workspaceRoot: root,
     }, index, onNode, (running, note) => {
       if (!running) stopService();
-      onState(running, running
+      // Armed-count and hot-node notes from the session pass
+      // through; only the plain connected note gets the Docker
+      // framing, so silent no-light stays diagnosable.
+      const sessionNote = /nodes armed|is hot|resolved outside/.test(note);
+      onState(running, running && !sessionNote
         ? `Live Docker: attached to "${service.name}" with the ` +
           "temporary inspector override. Stop live detaches and " +
           "stops the service." +
