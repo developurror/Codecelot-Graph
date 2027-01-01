@@ -72,3 +72,60 @@ test("probe runs the chain and records values per node", async () => {
   assert.equal(sort?.status, "ok");
   assert.equal(sort?.callCount, 1);
 });
+
+// db.ts-shaped fixture: bare imports with top-level setup, namespace and
+// side-effect imports, relative import, export list. This is the shape
+// that used to die with "Cannot use import statement outside a module".
+const dbFiles = [
+  {
+    path: "server/src/schema.ts",
+    text: `export const tags = { name: "tags" };
+export function tagName() { return "tag"; }`,
+  },
+  {
+    path: "server/src/helper.ts",
+    text: `export function shout(text: string) { return text.toUpperCase(); }
+export default shout;`,
+  },
+  {
+    path: "server/src/db.ts",
+    text: `import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import * as schema from "./schema.ts";
+import helper, { shout as yell } from "./helper.ts";
+import "dotenv/config";
+const sqlite = new Database("app.db");
+sqlite.pragma("journal_mode = WAL");
+export const db = drizzle(sqlite, { schema });
+async function setTagsForPost(postId: number, tagNames: string[]) {
+  const rows = await db.insert(schema.tags).values(
+    tagNames.map((name) => ({ postId, name }))).returning();
+  return yell(tagNames.join(",")) + ":" + schema.tagName() + ":" + helper("ok");
+}
+export { setTagsForPost };`,
+  },
+];
+
+test("probe loads ESM db module, stubs bare imports by name", async () => {
+  const index = indexFiles(dbFiles);
+  const entry = index.nodes.find((node) => node.name === "setTagsForPost");
+  assert.ok(entry);
+  const result = await runProbe(dbFiles, index, entry.id, {
+    postId: "0",
+    tagNames: "cat!",
+  });
+  assert.equal(result.errorText, undefined);
+  assert.ok(result.returnText?.startsWith("CAT!:tag:OK"));
+  assert.ok(result.returnText?.includes("better-sqlite3"));
+  assert.ok(result.returnText?.includes("drizzle-orm/better-sqlite3"));
+  assert.ok(result.returnText?.includes("dotenv/config"));
+  const own = result.results.find((entryResult) =>
+    entryResult.nodeId.endsWith("#setTagsForPost"));
+  assert.equal(own?.status, "ok");
+  assert.equal(own?.callCount, 1);
+});
+
+test("mock bare value for array type wraps into one element", () => {
+  assert.deepEqual(parseMockValue("cat!", "string[]"), ["cat!"]);
+  assert.deepEqual(parseMockValue("[a, b]", "string[]"), ["a", "b"]);
+});
