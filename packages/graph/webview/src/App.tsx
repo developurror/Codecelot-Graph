@@ -706,14 +706,15 @@ export default function App() {
                 <defs>
                   <marker
                     id="wire-arrow"
-                    viewBox="0 0 10 10"
-                    refX="9"
+                    viewBox="0 0 12 10"
+                    refX="11"
                     refY="5"
-                    markerWidth="7"
-                    markerHeight="7"
-                    orient="auto-start-reverse"
+                    markerWidth="12"
+                    markerHeight="10"
+                    markerUnits="userSpaceOnUse"
+                    orient="auto"
                   >
-                    <path d="M 0 0 L 10 5 L 0 10 z" className="wire-arrow-head" />
+                    <path d="M 0 0 L 12 5 L 0 10 z" className="wire-arrow-head" />
                   </marker>
                 </defs>
                 {visibleWires.map((wire) => {
@@ -730,6 +731,11 @@ export default function App() {
                   const x2 = to.x + NODE_WIDTH / 2;
                   const y2 = toExternal ? to.y + 2 : to.y;
                   const bend = Math.max(36, Math.abs(y2 - y1) / 2);
+                  // End the line at the arrowhead base; the marker
+                  // (refX at its tip) carries the last 11px so the
+                  // tip lands exactly on the target card edge.
+                  const arrowTrim = y2 >= y1 ? 11 : -11;
+                  const endY = y2 - arrowTrim;
                   const dimmed =
                     (!hideFiltered && (isExcluded(from.display) || isExcluded(to.display))) ||
                     (neighbourIds !== null &&
@@ -750,7 +756,7 @@ export default function App() {
                         ]
                           .filter(Boolean)
                           .join(" ")}
-                        d={`M ${x1} ${y1} C ${x1} ${y1 + bend}, ${x2} ${y2 - bend}, ${x2} ${y2}`}
+                        d={`M ${x1} ${y1} C ${x1} ${y1 + bend}, ${x2} ${endY - bend}, ${x2} ${endY}`}
                         markerEnd="url(#wire-arrow)"
                       />
                       {wire.count > 1 && (
