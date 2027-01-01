@@ -20,12 +20,13 @@ import type {
 } from "../../shared/src/types.js";
 import { startLive, startLiveAttach, type LiveSession } from "./live.js";
 import {
-  decideLiveMode, inspectorListHasTarget, parseAttachUrl,
+  inspectorListHasTarget, parseAttachUrl,
 } from "../../shared/src/liveAttach.ts";
 import {
-  composeOverrideYaml, detectPackageScripts, findComposeFile,
-  isNodeService, liveRunSourceOrder, parseComposeServices,
-  type ComposeService, type PackageScript,
+  classifyComposeService, composeOverrideYaml, detectPackageScripts,
+  findComposeFile, liveRunSourceOrder, parseComposeServices,
+  type ComposeService, type NodeServiceClassification,
+  type PackageScript,
 } from "../../shared/src/liveRun.ts";
 
 const CONFIG = {
@@ -46,6 +47,10 @@ let currentIndex: GraphIndex | undefined;
 let currentFiles: SourceFile[] = [];
 let liveSession: LiveSession | undefined;
 let liveStarting = false;
+// Incremented by Stop/reset so an in-flight start (picker, compose
+// up, inspector wait) cannot resurrect live state after Stop.
+let liveGeneration = 0;
+let livePickerCancellation: vscode.CancellationTokenSource | undefined;
 let lastLiveState: { running: boolean; note: string } | undefined;
 let refreshSequence = 0;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -477,13 +482,19 @@ type LiveRunChoice =
 // while their app sat in a container.
 async function startLiveChosen(
   context: vscode.ExtensionContext,
+  generation: number,
 ): Promise<void> {
   if (!currentIndex) return;
   const index = currentIndex;
   const config = vscode.workspace.getConfiguration("codecelotGraph");
-  const onNode = (nodeId: string) =>
-    post({ type: "liveEvent", nodeId, atMillis: Date.now() });
+  const isCancelled = () => generation !== liveGeneration;
+  const onNode = (nodeId: string) => {
+    if (!isCancelled()) {
+      post({ type: "liveEvent", nodeId, atMillis: Date.now() });
+    }
+  };
   const onState = (running: boolean, note: string) => {
+    if (isCancelled()) return;
     lastLiveState = { running, note };
     post({ type: "liveState", running, note });
     if (!running) liveSession = undefined;
@@ -504,11 +515,38 @@ async function startLiveChosen(
       composeFile = undefined;
     }
   }
-  let composeServices: ComposeService[] = [];
+  type ClassifiedComposeService = ComposeService & {
+    classification: NodeServiceClassification;
+  };
+  let composeServices: ClassifiedComposeService[] = [];
   if (composeFile) {
     try {
+      const composePath = path.join(root, composeFile);
+      const composeDir = path.dirname(composePath);
       composeServices = parseComposeServices(
-        readFileSync(path.join(root, composeFile), "utf8"));
+        readFileSync(composePath, "utf8")).map((service) => {
+        let dockerfileText: string | undefined;
+        if (service.build) {
+          const context = service.build.context ?? ".";
+          const isRemoteContext = /^(?:https?|git):\/\//.test(context)
+            || context.startsWith("git@");
+          if (!isRemoteContext) {
+            const contextPath = path.resolve(composeDir, context);
+            const dockerfile = service.build.dockerfile ?? "Dockerfile";
+            const dockerfilePath = path.isAbsolute(dockerfile)
+              ? dockerfile : path.resolve(contextPath, dockerfile);
+            try {
+              dockerfileText = readFileSync(dockerfilePath, "utf8");
+            } catch {
+              dockerfileText = undefined;
+            }
+          }
+        }
+        return {
+          ...service,
+          classification: classifyComposeService(service, dockerfileText),
+        };
+      });
     } catch {
       composeServices = [];
     }
@@ -547,6 +585,7 @@ async function startLiveChosen(
         "choose Attach if that is your app already running.");
       return;
     }
+    if (isCancelled()) return;
     // Script runs exactly as written (watch included); the
     // inspector rides in through NODE_OPTIONS.
     liveSession = startLive(
@@ -563,21 +602,23 @@ async function startLiveChosen(
       return;
     }
     const service = composeServices.find((s) => s.name === serviceName)
-      ?? composeServices.find((s) => isNodeService(s))
+      ?? composeServices.find((s) => s.classification.status === "node")
+      ?? composeServices.find((s) => s.classification.status === "unknown")
       ?? composeServices[0];
     if (!service) {
       onState(false,
         `Live Docker mode: no services found in ${composeFile}.`);
       return;
     }
-    if (!isNodeService(service)) {
+    if (service.classification.status === "non-node") {
       onState(false,
         `Live Docker mode: service "${service.name}" in ${composeFile} ` +
-        "does not look node-based (no node image or node command), " +
+        `does not look node-based (${service.classification.reason}), ` +
         "so an inspector override would not light anything. " +
         "Pick a Node service, or use package/command/attach instead.");
       return;
     }
+    const nodeWarning = service.classification.warning;
     if (await portInUse(9229)) {
       onState(false,
         "Live Docker mode: port 9229 is already in use on this " +
@@ -586,8 +627,10 @@ async function startLiveChosen(
         "running with the inspector.");
       return;
     }
+    if (isCancelled()) return;
     const version = await runExternal(
       "docker", ["compose", "version"], root);
+    if (isCancelled()) return;
     if (!version.ok) {
       onState(false,
         "Live Docker mode: docker compose is not available " +
@@ -607,35 +650,53 @@ async function startLiveChosen(
     ];
     onState(true,
       `Live Docker: starting service "${service.name}" from ` +
-      `${composeFile} with a temporary inspector override...`);
+      `${composeFile} with a temporary inspector override...` +
+      (nodeWarning ? ` ${nodeWarning}` : ""));
+    let serviceStopRequested = false;
+    const stopService = () => {
+      if (serviceStopRequested) return;
+      serviceStopRequested = true;
+      void runExternal(
+        "docker", [...composeArgs, "stop", service.name], root);
+    };
     const up = await runExternal(
       "docker", [...composeArgs, "up", "-d", service.name], root);
+    if (isCancelled()) {
+      // Stop/reset landed while compose was starting. Do not
+      // attach or resurrect state; stop what the runner started.
+      if (up.ok) stopService();
+      return;
+    }
     if (!up.ok) {
       onState(false,
         `Live Docker: docker compose up failed for "${service.name}": ` +
         `${up.output.split("\n").slice(0, 5).join(" | ")}`);
       return;
     }
-    const stopService = () => {
-      void runExternal(
-        "docker", [...composeArgs, "stop", service.name], root);
-    };
     // Wait for the inspector, then attach like attach mode.
     const deadline = Date.now() + 30000;
     let listening = false;
-    while (Date.now() < deadline) {
+    while (!isCancelled() && Date.now() < deadline) {
       if (await inspectorListening("http://127.0.0.1:9229")) {
         listening = true;
         break;
       }
       await new Promise((resolve) => setTimeout(resolve, 700));
     }
+    if (isCancelled()) {
+      stopService();
+      return;
+    }
     if (!listening) {
       stopService();
       onState(false,
         `Live Docker: service "${service.name}" started but no ` +
-        "inspector answered on 127.0.0.1:9229 within 30s. Check " +
-        "the container logs (docker compose logs " +
+        "inspector answered on 127.0.0.1:9229 within 30s. " +
+        (nodeWarning
+          ? "The service may not run Node, so NODE_OPTIONS had " +
+            "nothing to act on. "
+          : "") +
+        "Check the container logs (docker compose logs " +
         `${service.name}); the service was stopped again.`);
       return;
     }
@@ -643,10 +704,12 @@ async function startLiveChosen(
       attachUrl: "http://127.0.0.1:9229",
       pathMap: pathMapSetting(config),
     }, index, onNode, (running, note) => {
+      if (!running) stopService();
       onState(running, running
         ? `Live Docker: attached to "${service.name}" with the ` +
           "temporary inspector override. Stop live detaches and " +
-          "stops the service."
+          "stops the service." +
+          (nodeWarning ? ` ${nodeWarning}` : "")
         : note);
     });
     liveSession = {
@@ -669,62 +732,58 @@ async function startLiveChosen(
     }
   };
 
-  // Explicit liveMode setting keeps its old meaning.
+  // Start live always offers the picker. Explicit settings and
+  // the remembered choice only preselect/order the first item;
+  // they never force it. That matters after a failure: the user
+  // can immediately try another starting point instead of being
+  // trapped by the last choice or an error state.
   const inspected = config.inspect<string>("liveMode");
   const explicitMode = inspected?.workspaceValue ?? inspected?.globalValue;
-  if (explicitMode !== undefined) {
-    const decision = decideLiveMode({
-      explicitMode, inspectorListening: false,
-    });
-    if (decision.action === "invalid") {
-      onState(false,
-        `codecelotGraph.liveMode is "${explicitMode}"; use "spawn" or "attach".`);
-      return;
-    }
-    await runChoice(decision.action === "attach"
-      ? { kind: "attach" } : { kind: "command" });
-    return;
-  }
-
-  // Explicit run source uses that source directly.
   const runSource = stringSetting(config, "liveRunSource", "auto");
-  if (runSource === "compose" || runSource === "package"
-    || runSource === "command") {
-    if (runSource === "compose") {
-      await runCompose(stringSetting(config, "liveComposeService", ""));
-    } else if (runSource === "package") {
-      await runPackage(stringSetting(config, "livePackageScript", ""));
+  let preferred: LiveRunChoice | undefined;
+  let preferredWhy = "last used";
+  if (explicitMode === "attach" || explicitMode === "spawn") {
+    preferred = explicitMode === "attach"
+      ? { kind: "attach" } : { kind: "command" };
+    preferredWhy = "configured liveMode";
+  } else if (runSource === "compose") {
+    const serviceName = stringSetting(config, "liveComposeService", "");
+    const service = composeServices.find((s) => s.name === serviceName)
+      ?? composeServices.find((s) => s.classification.status === "node")
+      ?? composeServices.find((s) => s.classification.status === "unknown")
+      ?? composeServices[0];
+    if (service) preferred = { kind: "compose", service: service.name };
+    preferredWhy = "configured liveRunSource";
+  } else if (runSource === "package") {
+    const scriptName = stringSetting(config, "livePackageScript", "");
+    const script = packageScripts.find((s) => s.name === scriptName)
+      ?? packageScripts[0];
+    if (script) preferred = { kind: "package", script: script.name };
+    preferredWhy = "configured liveRunSource";
+  } else if (runSource === "command") {
+    preferred = { kind: "command" };
+    preferredWhy = "configured liveRunSource";
+  }
+  if (!preferred) {
+    const remembered = context.workspaceState.get<LiveRunChoice>(
+      "liveRunChoice");
+    if (remembered && (remembered.kind !== "compose"
+      || composeServices.some((s) => s.name === remembered.service))
+      && (remembered.kind !== "package"
+        || packageScripts.some((s) => s.name === remembered.script))) {
+      preferred = remembered;
     } else {
-      runCommand();
+      const rememberedMode = context.workspaceState.get<string>(
+        "liveModeChoice");
+      if (rememberedMode === "attach" || rememberedMode === "spawn") {
+        preferred = rememberedMode === "attach"
+          ? { kind: "attach" } : { kind: "command" };
+      }
     }
-    return;
-  }
-  if (runSource !== "auto") {
-    onState(false,
-      `codecelotGraph.liveRunSource is "${runSource}"; ` +
-      'use "auto", "package", "compose", or "command".');
-    return;
   }
 
-  // Remembered picker choice (with the older spawn/attach choice
-  // migrated: attach stays attach, spawn becomes plain command).
-  const remembered = context.workspaceState.get<LiveRunChoice>(
-    "liveRunChoice");
-  if (remembered && (remembered.kind !== "compose"
-    || composeServices.some((s) => s.name === remembered.service))) {
-    await runChoice(remembered);
-    return;
-  }
-  const rememberedMode = context.workspaceState.get<string>(
-    "liveModeChoice");
-  if (rememberedMode === "attach" || rememberedMode === "spawn") {
-    await runChoice(rememberedMode === "attach"
-      ? { kind: "attach" } : { kind: "command" });
-    return;
-  }
-
-  // Ask, auto-detect order, Attach first when already listening.
   const listening = await inspectorListening(attachUrl);
+  if (isCancelled()) return;
   const order = liveRunSourceOrder({
     configured: runSource,
     hasCompose: composeServices.length > 0,
@@ -743,13 +802,19 @@ async function startLiveChosen(
   if (listening) items.push(attachItem);
   for (const source of order) {
     if (source === "compose") {
+      const rank = (service: ClassifiedComposeService) =>
+        service.classification.status === "node" ? 0
+          : service.classification.status === "unknown" ? 1 : 2;
       const sorted = [...composeServices].sort((a, b) =>
-        Number(isNodeService(b)) - Number(isNodeService(a)));
+        rank(a) - rank(b));
       for (const service of sorted) {
         items.push({
           label: "Docker: run with inspector (temporary override)",
           description: `${service.name} (${composeFile})` +
-            (isNodeService(service) ? "" : " — not node-based"),
+            (service.classification.status === "node" ? ""
+              : service.classification.status === "unknown"
+                ? " — Node not confirmed, will try"
+                : " — not node-based"),
           detail: "Adds ports 127.0.0.1:9229:9229 and NODE_OPTIONS " +
             "inspector via a generated override; your compose " +
             "file is not modified. Stop live stops the service.",
@@ -757,7 +822,14 @@ async function startLiveChosen(
         });
       }
     } else if (source === "package") {
-      for (const script of packageScripts.slice(0, 3)) {
+      const scripts = packageScripts.slice(0, 3);
+      if (preferred?.kind === "package"
+        && !scripts.some((s) => s.name === preferred.script)) {
+        const preferredScript = packageScripts.find(
+          (s) => s.name === preferred.script);
+        if (preferredScript) scripts.push(preferredScript);
+      }
+      for (const script of scripts) {
         items.push({
           label: `Package script: npm run ${script.name}`,
           description: script.command,
@@ -776,17 +848,62 @@ async function startLiveChosen(
     }
   }
   if (!listening) items.push(attachItem);
-  const picked = await vscode.window.showQuickPick(items, {
-    title: "Start live: how is your app running?",
-    placeHolder: listening
-      ? "An inspector already answers on 9229 (Docker?)"
-      : "Pick a starting point; this choice is remembered",
+
+  const sameChoice = (a: LiveRunChoice, b: LiveRunChoice) =>
+    a.kind === b.kind
+    && (a.kind !== "compose" || (b.kind === "compose"
+      && a.service === b.service))
+    && (a.kind !== "package" || (b.kind === "package"
+      && a.script === b.script));
+  let preferredItem: PickItem | undefined;
+  if (preferred) {
+    const at = items.findIndex((item) => sameChoice(item.choice, preferred));
+    if (at >= 0) {
+      [preferredItem] = items.splice(at, 1);
+      preferredItem.description =
+        `${preferredItem.description ?? ""} — ${preferredWhy}`.trim();
+      items.unshift(preferredItem);
+    }
+  }
+
+  const picker = vscode.window.createQuickPick<PickItem>();
+  picker.title = "Start live: how is your app running?";
+  picker.placeholder = listening
+    ? "An inspector already answers on 9229 (Docker?)"
+    : "Pick a starting point; the last choice is first, never forced";
+  picker.items = items;
+  if (preferredItem) picker.activeItems = [preferredItem];
+  picker.matchOnDescription = true;
+  picker.matchOnDetail = true;
+  const cancellation = new vscode.CancellationTokenSource();
+  livePickerCancellation = cancellation;
+  const picked = await new Promise<PickItem | undefined>((resolve) => {
+    let settled = false;
+    const finish = (item: PickItem | undefined) => {
+      if (settled) return;
+      settled = true;
+      resolve(item);
+    };
+    picker.onDidAccept(() => finish(picker.selectedItems[0]));
+    picker.onDidHide(() => finish(undefined));
+    cancellation.token.onCancellationRequested(() => {
+      picker.hide();
+      finish(undefined);
+    });
+    picker.show();
   });
+  picker.dispose();
+  cancellation.dispose();
+  if (livePickerCancellation === cancellation) {
+    livePickerCancellation = undefined;
+  }
+  if (isCancelled()) return;
   if (!picked) {
     onState(false, "Live start cancelled.");
     return;
   }
   await context.workspaceState.update("liveRunChoice", picked.choice);
+  if (isCancelled()) return;
   await runChoice(picked.choice);
 }
 
@@ -856,22 +973,42 @@ async function handleMessageInner(
         break;
       }
       liveStarting = true;
+      const generation = liveGeneration;
       try {
-        await startLiveChosen(context);
+        await startLiveChosen(context, generation);
       } finally {
-        liveStarting = false;
+        // Stop/reset may have cleared this and a newer start may
+        // already be in flight; only the current generation owns
+        // the starting flag.
+        if (generation === liveGeneration) liveStarting = false;
       }
       break;
     }
-    case "stopLive":
-      if (liveSession) {
-        liveSession.stop();
-        liveSession = undefined;
-      } else {
-        lastLiveState = { running: false, note: "Live stopped." };
-        post({ type: "liveState", running: false, note: "Live stopped." });
+    case "stopLive": {
+      // Always-available reset, idempotent from running, starting,
+      // error, stuck, or idle states. Invalidate in-flight work
+      // first so picker/compose/inspector waits cannot resurrect
+      // live state, then stop whatever session exists: spawn
+      // sessions kill their process group, attach sessions detach,
+      // compose sessions also stop the override service.
+      liveGeneration++;
+      liveStarting = false;
+      livePickerCancellation?.cancel();
+      const session = liveSession;
+      liveSession = undefined;
+      let stopError = "";
+      try {
+        session?.stop();
+      } catch (error) {
+        stopError = error instanceof Error ? error.message : String(error);
       }
+      const note = stopError
+        ? `Live state reset. Stopping reported: ${stopError}`
+        : "Live stopped. State reset.";
+      lastLiveState = { running: false, note };
+      post({ type: "liveState", running: false, note, reset: true });
       break;
+    }
     case "requestDiff":
       await refreshDiff();
       break;

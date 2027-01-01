@@ -119,7 +119,14 @@ export type HostMessage =
   | { type: "highlightNode"; nodeId: string | null }
   | { type: "probeResult"; result: ProbeResult }
   | { type: "liveEvent"; nodeId: string; atMillis: number }
-  | { type: "liveState"; running: boolean; note: string }
+  | {
+      type: "liveState";
+      running: boolean;
+      note: string;
+      // Explicit Stop/reset: clear lit queue, badges, and errors
+      // on every surface, not only the one that clicked Stop.
+      reset?: boolean;
+    }
   | { type: "error"; message: string }
   | { type: "diff"; diff: DiffState }
   | {

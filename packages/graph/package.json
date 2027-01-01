@@ -85,7 +85,7 @@
             "command"
           ],
           "default": "auto",
-          "description": "Where Start live gets the app: auto asks (compose file first, then package.json scripts, then liveCommand) and remembers the choice. package/compose/command use that source directly."
+          "description": "Preferred Start live starting point. The picker always opens; auto puts the last choice first, package/compose/command preselect that source without forcing it."
         },
         "codecelotGraph.livePackageScript": {
           "type": "string",

@@ -97,6 +97,18 @@ export default function App() {
     [lightNext],
   );
 
+  const clearLiveVisuals = useCallback(() => {
+    litQueue.current = [];
+    if (litTimer.current !== undefined) {
+      window.clearTimeout(litTimer.current);
+      litTimer.current = undefined;
+    }
+    setLitId(null);
+    setLiveRunning(false);
+    setLiveNote("");
+    setError("");
+  }, []);
+
   const applyProbeResult = useCallback(
     (result: ProbeResult) => {
       setProbeResult(result);
@@ -137,6 +149,7 @@ export default function App() {
           enqueueLit([message.nodeId], 180);
           break;
         case "liveState":
+          if (message.reset) clearLiveVisuals();
           setLiveRunning(message.running);
           setLiveNote(message.note);
           break;
@@ -161,7 +174,7 @@ export default function App() {
     window.addEventListener("message", onMessage);
     postToHost({ type: "ready" });
     return () => window.removeEventListener("message", onMessage);
-  }, [isDemo, applyProbeResult, enqueueLit]);
+  }, [isDemo, applyProbeResult, enqueueLit, clearLiveVisuals]);
 
   // Demo live mode: walk the export chain on a timer.
   useEffect(() => {
@@ -329,13 +342,22 @@ export default function App() {
     }
   };
 
-  const toggleLive = () => {
+  const startLive = () => {
     if (isDemo) {
-      setLiveRunning((running) => !running);
-      setLiveNote(liveRunning ? "" : "Demo live events");
+      setLiveRunning(true);
+      setLiveNote("Demo live events");
     } else {
-      postToHost(liveRunning ? { type: "stopLive" } : { type: "startLive" });
+      postToHost({ type: "startLive" });
     }
+  };
+
+  // Always available, even from error or stuck states. Reset this
+  // surface immediately; the host reset broadcast clears the other
+  // surface and stops/detaches whatever is actually running.
+  const stopLive = () => {
+    clearLiveVisuals();
+    if (!isDemo) postToHost({ type: "stopLive" });
+    setLiveNote("Live stopped. State reset.");
   };
 
   const setBudget = (nodeId: string, budgetMillis: number) => {
@@ -528,14 +550,22 @@ export default function App() {
         <span className="header-spacer" />
         <button
           className={liveRunning ? "live-button live-button-running" : "live-button"}
-          title={liveRunning ? "Stop live highlighting" : "Highlight nodes as they run"}
-          onClick={toggleLive}
+          title={liveRunning
+            ? "Live is running; use Stop to reset"
+            : "Highlight nodes as they run; pick a starting point"}
+          disabled={liveRunning}
+          onClick={startLive}
         >
-          <span
-            className={`codicon ${liveRunning ? "codicon-debug-stop" : "codicon-debug-start"}`}
-            aria-hidden="true"
-          />{" "}
-          {liveRunning ? "Stop live" : "Start live"}
+          <span className="codicon codicon-debug-start" aria-hidden="true" />{" "}
+          Start live
+        </button>
+        <button
+          className="live-button live-button-stop"
+          title="Stop live and reset live state"
+          onClick={stopLive}
+        >
+          <span className="codicon codicon-debug-stop" aria-hidden="true" />{" "}
+          Stop
         </button>
       </header>
 

@@ -61,8 +61,14 @@ probe a function inside it instead.
 ## Live lighting
 
 **Start live** lights nodes in the order they run while you use
-the app. The first time, it asks for a starting point and remembers
-the choice for the workspace. Auto-detection offers, in order:
+the app. It always asks for a starting point; the last choice (or
+configured source) is first and preselected, never forced, so a
+failed choice can immediately be replaced by another. **Stop** is
+always visible beside it and resets live state from running,
+starting, error, or stuck states: it detaches the inspector, kills
+a spawned process group, stops a compose service the runner
+started, and clears lit badges, queued events, and the error
+banner. Auto-detection offers, in order:
 
 - **Docker: run with inspector (temporary override)** — when a
   compose file (`docker-compose.yml`, `docker-compose.yaml`,
@@ -75,10 +81,16 @@ the choice for the workspace. Auto-detection offers, in order:
   `NODE_OPTIONS`), runs `docker compose -f <yours> -f <override>
   up -d <service>`, waits for the inspector, and attaches. The
   service command, watch mode included, runs exactly as written.
-  **Stop live** detaches and stops the service; `docker compose up`
-  restores the plain service. A service that does not look
-  node-based, a missing Docker/compose, or port 9229 already in
-  use each stop with a plain explanation.
+  **Stop** detaches and stops the service; `docker compose up`
+  restores the plain service. Build services are judged by their
+  Dockerfile's final/target stage and CMD/ENTRYPOINT, so
+  `build: .` with a Node Dockerfile works even when compose has
+  no image or command. If Node cannot be confirmed, the runner
+  still tries with a warning (`NODE_OPTIONS` is harmless on a
+  non-Node service, but no inspector will answer); only positively
+  non-Node services such as postgres/nginx are refused. Missing
+  Docker/compose or port 9229 already in use stop with a plain
+  explanation.
 - **Package script: npm run dev** — `dev`/`start`/`server` scripts
   from `package.json`, run exactly as written (tsx watch, nodemon,
   vite) with the inspector injected through
@@ -90,7 +102,7 @@ the choice for the workspace. Auto-detection offers, in order:
   on 9229, this is suggested first. **Stop live** detaches; the
   process keeps running.
 
-Settings, when you want to skip the picker:
+Settings, when you want a preferred starting point preselected:
 
 ```json
 {
@@ -104,13 +116,12 @@ Settings, when you want to skip the picker:
 }
 ```
 
-`liveRunSource` is `auto` (picker, remembered), `package`,
-`compose`, or `command` (that source directly).
+`liveRunSource` is `auto`, `package`, `compose`, or `command`;
+the configured source is preselected in the picker, not forced.
 `livePackageScript`, `liveComposeFile`, and `liveComposeService`
-pin the script/file/service; empty means auto-detect or ask.
-The older `liveMode` (`spawn`/`attach`) still wins when set:
-`spawn` is the plain command, `attach` connects to
-`liveAttachUrl`.
+pin the preferred script/file/service; empty means auto-detect.
+The older `liveMode` (`spawn`/`attach`) preselects the plain
+command or Attach when set.
 
 ### Attach to Docker by hand
 
