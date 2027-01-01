@@ -1,0 +1,12 @@
+{
+  "name": "codecelot-graph-monorepo",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "scripts": {
+    "build": "npm --prefix packages/graph run build",
+    "test": "npm --prefix packages/graph test",
+    "typecheck": "npm --prefix packages/graph run typecheck",
+    "check": "node --experimental-strip-types packages/graph/scripts/check.ts",
+    "package": "npm --prefix packages/graph run package"
+  }
+}
