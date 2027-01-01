@@ -12,6 +12,11 @@ export interface SourceRange {
   file: string; // workspace-relative path
   startLine: number; // 1-based
   endLine: number;
+  // 0-based column of the node name, when known. Live breakpoints
+  // use the body position below so arrow functions light correctly.
+  startColumn?: number;
+  bodyStartLine?: number; // 1-based line where the body begins
+  bodyStartColumn?: number; // 0-based column where the body begins
 }
 
 export interface BlockInput {
@@ -22,6 +27,8 @@ export interface BlockInput {
   mockTemplate?: string;
   // Where the type resolved from, or that it could not be found.
   mockNote?: string;
+  optional?: boolean; // name?: type
+  hasDefault?: boolean; // name = value, so an empty mock omits it
 }
 
 export interface GraphNode {
@@ -34,6 +41,10 @@ export interface GraphNode {
   sideEffects: string[]; // e.g. ["file"], ["network"]
   emits?: string[]; // Vue component events from defineEmits
   confidence: Confidence;
+  exported?: boolean;
+  defaultExport?: boolean;
+  // Class or object a method belongs to, for member-call wiring.
+  ownerName?: string;
 }
 
 export interface GraphWire {
@@ -47,6 +58,9 @@ export interface GraphIndex {
   wires: GraphWire[];
   filesScanned: number;
   indexMillis: number;
+  // Files skipped (too large) and other honest indexing notes.
+  skippedFiles?: number;
+  notes?: string[];
 }
 
 export interface NodeRunResult {

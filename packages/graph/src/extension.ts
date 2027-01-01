@@ -22,7 +22,13 @@ import { startLive, startLiveAttach, type LiveSession } from "./live.js";
 const CONFIG = {
   maxFiles: 400,
   includeGlob: "**/*.{ts,tsx,js,jsx,mjs,vue}",
-  excludeGlob: "**/{node_modules,dist,out,.git}/**",
+  excludeGlob:
+    "**/{node_modules,dist,out,.git,build,coverage,.next,.nuxt," +
+    ".output,.cache,.turbo,vendor,target}/**",
+  // Files over this size are skipped with a note in the index;
+  // they are almost always bundles or generated code.
+  maxFileBytes: 1_000_000,
+  gitMaxBuffer: 16 * 1024 * 1024,
 };
 
 let panel: vscode.WebviewPanel | undefined;
@@ -30,6 +36,9 @@ let sidebarView: vscode.WebviewView | undefined;
 let currentIndex: GraphIndex | undefined;
 let currentFiles: SourceFile[] = [];
 let liveSession: LiveSession | undefined;
+let lastLiveState: { running: boolean; note: string } | undefined;
+let refreshSequence = 0;
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 let errorDecoration: vscode.TextEditorDecorationType | undefined;
 let currentDiffFiles: FileDiff[] = [];
 
@@ -44,19 +53,44 @@ interface MockEditor {
 }
 const mockEditors = new Map<string, MockEditor>();
 
-// Read workspace source files for indexing.
-async function readWorkspaceFiles(): Promise<SourceFile[]> {
+// Read workspace source files for indexing. Oversized files are
+// skipped and counted; the note travels with the index.
+async function readWorkspaceFiles(): Promise<{
+  files: SourceFile[]; skipped: string[];
+}> {
   const uris = await vscode.workspace.findFiles(
     CONFIG.includeGlob, CONFIG.excludeGlob, CONFIG.maxFiles);
   const files: SourceFile[] = [];
+  const skipped: string[] = [];
   for (const uri of uris) {
-    const bytes = await vscode.workspace.fs.readFile(uri);
-    files.push({
-      path: vscode.workspace.asRelativePath(uri),
-      text: Buffer.from(bytes).toString("utf8"),
-    });
+    const relative = vscode.workspace.asRelativePath(uri);
+    try {
+      const stat = await vscode.workspace.fs.stat(uri);
+      if (stat.size > CONFIG.maxFileBytes) {
+        skipped.push(relative);
+        continue;
+      }
+    } catch {
+      // Stat failed; try reading anyway below.
+    }
+    try {
+      const bytes = await vscode.workspace.fs.readFile(uri);
+      if (bytes.byteLength > CONFIG.maxFileBytes) {
+        skipped.push(relative);
+        continue;
+      }
+      files.push({
+        path: relative,
+        text: Buffer.from(bytes).toString("utf8"),
+      });
+    } catch {
+      skipped.push(relative);
+    }
   }
-  return files;
+  if (uris.length >= CONFIG.maxFiles) {
+    skipped.push(`(file list capped at ${CONFIG.maxFiles})`);
+  }
+  return { files, skipped };
 }
 
 // Send one message to every open graph surface (panel and sidebar).
@@ -72,8 +106,23 @@ function graphOpen(): boolean {
 
 // Re-index and push the fresh graph plus saved budgets to the webview.
 async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
-  currentFiles = await readWorkspaceFiles();
+  // Sequenced: a slow earlier refresh never overwrites a newer one.
+  const sequence = ++refreshSequence;
+  const { files, skipped } = await readWorkspaceFiles();
+  if (sequence !== refreshSequence) return;
+  currentFiles = files;
   currentIndex = indexFiles(currentFiles);
+  if (skipped.length > 0) {
+    currentIndex.skippedFiles =
+      (currentIndex.skippedFiles ?? 0) + skipped.length;
+    currentIndex.notes = [
+      ...(currentIndex.notes ?? []),
+      `Skipped ${skipped.length} file(s) over ` +
+      `${CONFIG.maxFileBytes / 1_000_000} MB or unreadable: ` +
+      skipped.slice(0, 5).join(", ") +
+      (skipped.length > 5 ? ", ..." : ""),
+    ];
+  }
   const budgets = context.workspaceState.get<Record<string, number>>("budgets", {});
   const layouts = context.workspaceState.get<SavedLayouts>("layouts", {});
   const gridOn = context.workspaceState.get<boolean>("gridOn", true);
@@ -81,13 +130,28 @@ async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
   await refreshDiff();
 }
 
-// Run one git command in a folder; never throws.
-function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string }> {
+// Run one git command in a folder; never throws. The error code
+// travels back so an oversized diff is reported, not silent.
+function runGit(cwd: string, args: string[]): Promise<{
+  ok: boolean; stdout: string; errorCode?: string;
+}> {
   return new Promise((resolve) => {
-    execFile("git", args, { cwd, maxBuffer: 16 * 1024 * 1024 },
-      (error, stdout) => resolve({ ok: !error, stdout: stdout ?? "" }));
+    execFile("git", args, { cwd, maxBuffer: CONFIG.gitMaxBuffer },
+      (error, stdout) => resolve({
+        ok: !error,
+        stdout: stdout ?? "",
+        errorCode: (error as NodeJS.ErrnoException | null)?.code,
+      }));
   });
 }
+
+// Pinned git flags: unquoted UTF-8 paths, stable a/ b/ prefixes,
+// and no external diff driver rewriting the format under us.
+const GIT_DIFF_ARGS = [
+  "-c", "core.quotepath=false",
+  "-c", "diff.mnemonicPrefix=false",
+  "diff", "--no-ext-diff", "--no-color", "--unified=3",
+];
 
 // Read the working tree diff and map it onto the indexed nodes.
 // git diff HEAD covers staged and unstaged changes in one pass, so
@@ -114,14 +178,22 @@ async function refreshDiff(): Promise<void> {
     if (!prefix) return file;
     return file.startsWith(`${prefix}/`) ? file.slice(prefix.length + 1) : undefined;
   };
-  const headDiff = await runGit(root, ["diff", "HEAD", "--no-color", "--unified=3"]);
+  const headDiff = await runGit(root, [...GIT_DIFF_ARGS, "HEAD"]);
   let diffs: FileDiff[];
-  if (headDiff.ok) {
+  let diffNote: string | undefined;
+  if (headDiff.errorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+    diffNote =
+      "The working tree diff is too large to map fully " +
+      `(over ${CONFIG.gitMaxBuffer / (1024 * 1024)} MB of diff text). ` +
+      "Showing what could be read; commit or stash part of the " +
+      "change to see the rest.";
+    diffs = parseUnifiedDiff(headDiff.stdout);
+  } else if (headDiff.ok) {
     diffs = parseUnifiedDiff(headDiff.stdout);
   } else {
     // No commits yet: staged plus unstaged is the whole story.
-    const unstaged = await runGit(root, ["diff", "--no-color", "--unified=3"]);
-    const staged = await runGit(root, ["diff", "--cached", "--no-color", "--unified=3"]);
+    const unstaged = await runGit(root, GIT_DIFF_ARGS);
+    const staged = await runGit(root, [...GIT_DIFF_ARGS, "--cached"]);
     diffs = mergeFileDiffs([
       ...parseUnifiedDiff(unstaged.stdout),
       ...parseUnifiedDiff(staged.stdout),
@@ -132,10 +204,13 @@ async function refreshDiff(): Promise<void> {
     return file ? [{ ...diff, file }] : [];
   });
   // Untracked files: whole file counts as added.
+  // --full-name keeps paths relative to the git root even when the
+  // workspace folder is a subdirectory; -z keeps odd names intact.
   const untracked = await runGit(root,
-    ["ls-files", "--others", "--exclude-standard"]);
+    ["-c", "core.quotepath=false", "ls-files", "--others",
+     "--exclude-standard", "--full-name", "-z"]);
   if (untracked.ok) {
-    const names = untracked.stdout.split("\n").filter(Boolean).slice(0, 200);
+    const names = untracked.stdout.split("\0").filter(Boolean).slice(0, 200);
     for (const name of names) {
       const file = toWorkspacePath(name);
       if (!file) continue;
@@ -153,7 +228,10 @@ async function refreshDiff(): Promise<void> {
     }
   }
   currentDiffFiles = mergeFileDiffs(diffs);
-  post({ type: "diff", diff: buildDiffState(currentIndex, currentDiffFiles, true) });
+  post({
+    type: "diff",
+    diff: buildDiffState(currentIndex, currentDiffFiles, true, diffNote),
+  });
 }
 
 // Open the VS Code diff editor for a node's file, beside the graph.
@@ -303,14 +381,62 @@ function panelHtml(webview: vscode.Webview, extensionUri: vscode.Uri): string {
 </body></html>`;
 }
 
-// Handle one message coming from the webview.
+// Read a string setting, falling back when the stored value has
+// the wrong type (hand-edited settings.json can hold anything).
+function stringSetting(
+  config: vscode.WorkspaceConfiguration, key: string, fallback: string,
+): string {
+  const value = config.get<unknown>(key, fallback);
+  return typeof value === "string" ? value : fallback;
+}
+
+// Read the path-map setting as string-to-string entries only.
+function pathMapSetting(
+  config: vscode.WorkspaceConfiguration,
+): Record<string, string> {
+  const value = config.get<unknown>("livePathMap", {});
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const map: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "string") map[key] = entry;
+  }
+  return map;
+}
+
+// Handle one message coming from the webview. Failures are reported
+// to the webview as an error message, never an unhandled rejection
+// that leaves the panel silently stale.
 async function handleMessage(
+  context: vscode.ExtensionContext,
+  message: WebviewMessage,
+): Promise<void> {
+  try {
+    await handleMessageInner(context, message);
+  } catch (error) {
+    post({
+      type: "error",
+      message: `Codecelot Graph: ${
+        error instanceof Error ? error.message : String(error)}`,
+    });
+  }
+}
+
+async function handleMessageInner(
   context: vscode.ExtensionContext,
   message: WebviewMessage,
 ): Promise<void> {
   switch (message.type) {
     case "ready":
       await refreshIndex(context);
+      // A surface that opens (or reloads) during a live session
+      // learns the current state instead of showing Start.
+      if (lastLiveState) {
+        post({
+          type: "liveState",
+          running: lastLiveState.running,
+          note: lastLiveState.note,
+        });
+      }
       break;
     case "revealNode":
       await revealNode(message.nodeId);
@@ -325,32 +451,57 @@ async function handleMessage(
       break;
     }
     case "startLive": {
-      if (!currentIndex || liveSession) break;
+      if (!currentIndex) break;
+      if (liveSession) {
+        // Already running (started from the other surface): replay
+        // the state so this surface shows Stop, not a dead Start.
+        if (lastLiveState) {
+          post({
+            type: "liveState",
+            running: lastLiveState.running,
+            note: lastLiveState.note,
+          });
+        }
+        break;
+      }
       const config = vscode.workspace.getConfiguration("codecelotGraph");
       const onNode = (nodeId: string) =>
         post({ type: "liveEvent", nodeId, atMillis: Date.now() });
       const onState = (running: boolean, note: string) => {
+        lastLiveState = { running, note };
         post({ type: "liveState", running, note });
         if (!running) liveSession = undefined;
       };
-      if (config.get<string>("liveMode", "spawn") === "attach") {
+      const liveMode = stringSetting(config, "liveMode", "spawn");
+      if (liveMode === "attach") {
         // Existing process, e.g. Docker with 9229 published.
         // Stop live detaches; the container keeps running.
         liveSession = startLiveAttach({
-          attachUrl: config.get<string>(
-            "liveAttachUrl", "http://127.0.0.1:9229"),
-          pathMap: config.get<Record<string, string>>("livePathMap", {}),
+          attachUrl: stringSetting(
+            config, "liveAttachUrl", "http://127.0.0.1:9229"),
+          pathMap: pathMapSetting(config),
         }, currentIndex, onNode, onState);
       } else {
-        const command = config.get<string>("liveCommand", "node src/server.ts");
+        if (liveMode !== "spawn") {
+          onState(false,
+            `codecelotGraph.liveMode is "${liveMode}"; use "spawn" or "attach".`);
+          break;
+        }
+        const command = stringSetting(
+          config, "liveCommand", "node src/server.ts");
         const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ".";
         liveSession = startLive(command, cwd, currentIndex, onNode, onState);
       }
       break;
     }
     case "stopLive":
-      liveSession?.stop();
-      liveSession = undefined;
+      if (liveSession) {
+        liveSession.stop();
+        liveSession = undefined;
+      } else {
+        lastLiveState = { running: false, note: "Live stopped." };
+        post({ type: "liveState", running: false, note: "Live stopped." });
+      }
       break;
     case "requestDiff":
       await refreshDiff();
@@ -446,11 +597,31 @@ export function activate(context: vscode.ExtensionContext): void {
       "codecelotGraph.graph", new GraphViewProvider(context),
       { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.commands.registerCommand("codecelotGraph.open", () => openPanel(context)),
-    vscode.commands.registerCommand("codecelotGraph.refresh", () => refreshIndex(context)),
+    vscode.commands.registerCommand("codecelotGraph.refresh", () => {
+      void refreshIndex(context).catch((error: unknown) => {
+        post({
+          type: "error",
+          message: `Codecelot Graph refresh failed: ${
+            error instanceof Error ? error.message : String(error)}`,
+        });
+      });
+    }),
     vscode.workspace.onDidSaveTextDocument((document) => {
       const entry = mockEditorFor(document);
       if (entry) syncMockEditor(entry);
-      if (graphOpen()) void refreshIndex(context);
+      if (graphOpen()) {
+        // Debounced: saving several files at once re-indexes once.
+        if (refreshTimer) clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => {
+          void refreshIndex(context).catch((error: unknown) => {
+            post({
+              type: "error",
+              message: `Codecelot Graph refresh failed: ${
+                error instanceof Error ? error.message : String(error)}`,
+            });
+          });
+        }, 300);
+      }
     }),
     // Live-sync mock editor edits back to the panel, debounced so
     // the form view follows without a message per keystroke.

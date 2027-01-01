@@ -310,9 +310,11 @@ test("parseUnifiedDiff counts lines and ranges per file", () => {
   assert.equal(db.file, "server/src/db.ts");
   assert.equal(db.added, 3);
   assert.equal(db.removed, 2);
+  // Ranges cover changed lines only; hunk context (50, 53) is not
+  // a change and must not mark nodes.
   assert.deepEqual(db.ranges, [
-    { startLine: 50, endLine: 53 },
-    { startLine: 152, endLine: 153 },
+    { startLine: 51, endLine: 52 },
+    { startLine: 152, endLine: 152 },
   ]);
   assert.equal(diffs[1].added, 1);
 });

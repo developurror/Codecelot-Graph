@@ -81,7 +81,17 @@ export default function App() {
 
   const enqueueLit = useCallback(
     (nodeIds: string[], millis: number) => {
-      for (const nodeId of nodeIds) litQueue.current.push({ nodeId, millis });
+      for (const nodeId of nodeIds) {
+        // Coalesce repeats already waiting, and cap the queue so a
+        // hot function cannot build up minutes of stale lighting.
+        // Oldest events drop first; the newest state wins.
+        if (litQueue.current.some((entry) => entry.nodeId === nodeId)) continue;
+        litQueue.current.push({ nodeId, millis });
+      }
+      const MAX_LIT_QUEUE = 24;
+      if (litQueue.current.length > MAX_LIT_QUEUE) {
+        litQueue.current.splice(0, litQueue.current.length - MAX_LIT_QUEUE);
+      }
       if (litTimer.current === undefined) lightNext();
     },
     [lightNext],
@@ -124,7 +134,7 @@ export default function App() {
           applyProbeResult(message.result);
           break;
         case "liveEvent":
-          enqueueLit([message.nodeId], 600);
+          enqueueLit([message.nodeId], 180);
           break;
         case "liveState":
           setLiveRunning(message.running);
