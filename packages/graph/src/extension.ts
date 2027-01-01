@@ -15,7 +15,7 @@ import {
 } from "../../shared/src/diff.ts";
 import { checkMockJson, mockEditorKey } from "../../shared/src/mockJson.ts";
 import type { GraphIndex, HostMessage, WebviewMessage } from "../../shared/src/types.js";
-import { startLive, type LiveSession } from "./live.js";
+import { startLive, startLiveAttach, type LiveSession } from "./live.js";
 
 const CONFIG = {
   maxFiles: 400,
@@ -323,14 +323,25 @@ async function handleMessage(
     case "startLive": {
       if (!currentIndex || liveSession) break;
       const config = vscode.workspace.getConfiguration("codecelotGraph");
-      const command = config.get<string>("liveCommand", "node src/server.ts");
-      const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ".";
-      liveSession = startLive(command, cwd, currentIndex,
-        (nodeId) => post({ type: "liveEvent", nodeId, atMillis: Date.now() }),
-        (running, note) => {
-          post({ type: "liveState", running, note });
-          if (!running) liveSession = undefined;
-        });
+      const onNode = (nodeId: string) =>
+        post({ type: "liveEvent", nodeId, atMillis: Date.now() });
+      const onState = (running: boolean, note: string) => {
+        post({ type: "liveState", running, note });
+        if (!running) liveSession = undefined;
+      };
+      if (config.get<string>("liveMode", "spawn") === "attach") {
+        // Existing process, e.g. Docker with 9229 published.
+        // Stop live detaches; the container keeps running.
+        liveSession = startLiveAttach({
+          attachUrl: config.get<string>(
+            "liveAttachUrl", "http://127.0.0.1:9229"),
+          pathMap: config.get<Record<string, string>>("livePathMap", {}),
+        }, currentIndex, onNode, onState);
+      } else {
+        const command = config.get<string>("liveCommand", "node src/server.ts");
+        const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ".";
+        liveSession = startLive(command, cwd, currentIndex, onNode, onState);
+      }
       break;
     }
     case "stopLive":

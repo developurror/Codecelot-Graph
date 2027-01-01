@@ -583,3 +583,122 @@ function addToCount(amount: number) {
   const refused = await runProbe(files, index, component.id, {});
   assert.ok(refused.errorText?.includes("component node"), refused.errorText);
 });
+
+// --- Live attach (Docker): URL parsing, path mapping, real attach ---
+
+import {
+  attachErrorNote, mapContainerPath, parseAttachUrl, parsePathMap,
+  rewriteWsHost, scriptMatchesFile,
+} from "../../shared/src/liveAttach.ts";
+import { startLiveAttach } from "../src/live.ts";
+import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+test("parseAttachUrl accepts the shapes users type", () => {
+  assert.deepEqual(parseAttachUrl("http://127.0.0.1:9229"), {
+    httpBase: "http://127.0.0.1:9229", host: "127.0.0.1", port: 9229,
+  });
+  assert.equal(parseAttachUrl("127.0.0.1:9229")?.port, 9229);
+  assert.equal(parseAttachUrl("localhost")?.httpBase, "http://localhost:9229");
+  const ws = parseAttachUrl("ws://127.0.0.1:9229/abc-123");
+  assert.equal(ws?.webSocketUrl, "ws://127.0.0.1:9229/abc-123");
+  assert.equal(parseAttachUrl(""), undefined);
+  assert.equal(parseAttachUrl("http://127.0.0.1:99999"), undefined);
+  assert.equal(parseAttachUrl("ftp://127.0.0.1:9229"), undefined);
+});
+
+test("rewriteWsHost keeps the debugger path, fixes container host", () => {
+  assert.equal(
+    rewriteWsHost("ws://172.17.0.2:9229/abc-123", "127.0.0.1", 9229),
+    "ws://127.0.0.1:9229/abc-123");
+});
+
+test("path map and script matching cover container layouts", () => {
+  const map = parsePathMap({ "/app": "server", "/app/client": "client" });
+  // Longest prefix wins.
+  assert.equal(mapContainerPath("/app/client/src/api.ts", map),
+    "client/src/api.ts");
+  assert.equal(mapContainerPath("/app/src/db.ts", map), "server/src/db.ts");
+  assert.deepEqual(parsePathMap("/app=server, /srv="),
+    [["/app", "server"], ["/srv", ""]]);
+  // Suffix match without any map: /app/server/src/db.ts ~ server/src/db.ts
+  assert.equal(scriptMatchesFile(
+    "file:///app/server/src/db.ts", "server/src/db.ts", []), true);
+  // Even with a map that rewrites the prefix, suffix matching still
+  // lands on the same workspace file.
+  assert.equal(scriptMatchesFile(
+    "file:///app/server/src/db.ts", "server/src/db.ts", map), true);
+  assert.equal(scriptMatchesFile(
+    "file:///app/src/db.ts", "server/src/db.ts", map), true);
+  // Compiled extension, same folders.
+  assert.equal(scriptMatchesFile(
+    "file:///app/server/src/db.js", "server/src/db.ts", []), true);
+  // Different file does not match.
+  assert.equal(scriptMatchesFile(
+    "file:///app/server/src/other.ts", "server/src/db.ts", []), false);
+  assert.ok(attachErrorNote("http://127.0.0.1:9229", "fetch failed")
+    .includes("--inspect=0.0.0.0:9229"));
+});
+
+test("attach lights nodes in a running process, detach keeps it alive", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "codecelot-attach-"));
+  const scriptPath = join(dir, "app.js");
+  writeFileSync(scriptPath, [
+    "function tick() { return Date.now(); }",
+    "setInterval(tick, 50);",
+    "",
+  ].join("\n"));
+  const child = spawn(process.execPath,
+    ["--inspect=127.0.0.1:0", scriptPath],
+    { stdio: ["ignore", "ignore", "pipe"] });
+  try {
+    const inspectorUrl = await new Promise<string>((resolve, reject) => {
+      let buffer = "";
+      child.stderr?.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString();
+        const match = buffer.match(/ws:\/\/127\.0\.0\.1:(\d+)\//);
+        if (match) resolve(`http://127.0.0.1:${match[1]}`);
+      });
+      child.on("exit", () => reject(new Error("child exited early")));
+      setTimeout(() => reject(new Error("no inspector line")), 5000);
+    });
+    const index = indexFiles([{
+      path: "app.js",
+      text: "function tick() { return Date.now(); }\nsetInterval(tick, 50);\n",
+    }]);
+    const tick = index.nodes.find((node) => node.name === "tick");
+    assert.ok(tick);
+    const lit: string[] = [];
+    const states: string[] = [];
+    const session = startLiveAttach(
+      { attachUrl: inspectorUrl }, index,
+      (nodeId) => lit.push(nodeId),
+      (_running, note) => states.push(note));
+    const deadline = Date.now() + 5000;
+    while (!lit.includes(tick.id) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(lit.includes(tick.id),
+      `expected tick lit, got ${JSON.stringify(lit)} states ${states.join(" | ")}`);
+    session.stop();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    // Detach must not kill the attached process.
+    assert.equal(child.exitCode, null);
+    assert.ok(states.some((note) => note.includes("keeps running")));
+  } finally {
+    child.kill();
+  }
+});
+
+test("attach to a dead inspector reports plain instructions", async () => {
+  const index = indexFiles([{ path: "app.js", text: "function tick() {}" }]);
+  const note = await new Promise<string>((resolve) => {
+    startLiveAttach({ attachUrl: "http://127.0.0.1:1" }, index,
+      () => {}, (running, text) => { if (!running) resolve(text); });
+    setTimeout(() => resolve("timed out"), 5000);
+  });
+  assert.ok(note.includes("could not reach"), note);
+  assert.ok(note.includes("9229"), note);
+});
