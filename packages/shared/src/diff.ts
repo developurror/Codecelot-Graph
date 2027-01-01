@@ -45,14 +45,38 @@ export interface DiffState {
 // tab-separated timestamp, and surrounding quotes.
 function headerPath(raw: string): string {
   let path = raw.split("\t")[0].trim();
-  if (path.startsWith('"') && path.endsWith('"')) {
-    try {
-      path = JSON.parse(path) as string;
-    } catch {
-      path = path.slice(1, -1);
-    }
+  if (path.startsWith('"') && path.endsWith('"') && path.length >= 2) {
+    path = unquoteGitPath(path.slice(1, -1));
   }
   return path.replace(/^[ab]\//, "");
+}
+
+// Git C-quotes paths with special bytes: "b/src/caf\303\251.ts"
+// is UTF-8 bytes in octal. Decode escapes to bytes, then UTF-8.
+function unquoteGitPath(text: string): string {
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  const simple: Record<string, number> = {
+    n: 10, t: 9, r: 13, a: 7, b: 8, f: 12, v: 11, "\\": 92, '"': 34,
+  };
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== "\\") {
+      for (const byte of encoder.encode(text[i])) bytes.push(byte);
+      continue;
+    }
+    const octal = text.slice(i + 1).match(/^[0-7]{1,3}/);
+    if (octal) {
+      bytes.push(parseInt(octal[0], 8) & 0xff);
+      i += octal[0].length;
+    } else if (text[i + 1] !== undefined && text[i + 1] in simple) {
+      bytes.push(simple[text[i + 1]]);
+      i++;
+    } else if (text[i + 1] !== undefined) {
+      for (const byte of encoder.encode(text[i + 1])) bytes.push(byte);
+      i++;
+    }
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
 }
 
 // Parse one `git diff` output (unified format) into per-file diffs.
@@ -103,7 +127,11 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
     };
   };
 
-  for (const line of text.split("\n")) {
+  const allLines = text.split("\n");
+  for (let lineIndex = 0; lineIndex < allLines.length; lineIndex++) {
+    // CRLF diffs: the \r is the line ending, never path content.
+    const line = allLines[lineIndex].endsWith("\r")
+      ? allLines[lineIndex].slice(0, -1) : allLines[lineIndex];
     // Hunk content always starts with +, -, space, or \. A line
     // starting otherwise ends a malformed/short hunk instead of
     // swallowing the next file header as context.
@@ -202,8 +230,14 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
     }
     const hunk = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
     if (hunk) {
-      remainingOld = hunk[2] === undefined ? 1 : Number(hunk[2]);
-      remainingNew = hunk[4] === undefined ? 1 : Number(hunk[4]);
+      // Clamp counts to lines actually left: a corrupt or hostile
+      // @@ -1,999999999 +1,999999999 @@ must not make the parser
+      // treat the rest of the output as hunk content forever.
+      const linesLeft = allLines.length - lineIndex - 1;
+      remainingOld = Math.min(
+        hunk[2] === undefined ? 1 : Number(hunk[2]), linesLeft);
+      remainingNew = Math.min(
+        hunk[4] === undefined ? 1 : Number(hunk[4]), linesLeft);
       newLine = Number(hunk[3]);
       if (remainingNew === 0) newLine = Math.max(1, newLine);
       continue;

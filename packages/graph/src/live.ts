@@ -10,9 +10,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { GraphIndex, GraphNode } from "../../shared/src/types.js";
 import {
-  attachErrorNote, parseAttachUrl, parsePathMap, rewriteWsHost,
-  scriptMatchesFile,
+  attachErrorNote, inspectorListHasTarget, parseAttachUrl,
+  parsePathMap, rewriteWsHost, scriptMatchesFile, spawnExitMessage,
 } from "../../shared/src/liveAttach.ts";
+import { appendNodeOptions } from "../../shared/src/liveRun.ts";
 
 export interface LiveSession {
   stop: () => void;
@@ -319,6 +320,15 @@ function killTree(child: ChildProcess): void {
   }
 }
 
+export interface StartLiveOptions {
+  // Inject the inspector through NODE_OPTIONS instead of rewriting
+  // the command, so package scripts and watchers (tsx watch,
+  // nodemon, vite) run exactly as written and restarts keep the
+  // inspector. The session then polls 127.0.0.1:9229 and attaches.
+  nodeOptionsInspect?: boolean;
+  inspectPort?: number;
+}
+
 // Spawn mode: run the command with the inspector attached.
 export function startLive(
   command: string,
@@ -326,6 +336,7 @@ export function startLive(
   index: GraphIndex,
   onNode: OnNode,
   onState: OnState,
+  options: StartLiveOptions = {},
 ): LiveSession {
   const parts = parseCommand(command);
   if (parts.length === 0) {
@@ -341,42 +352,54 @@ export function startLive(
     if (name) envAssignments[name] = rest.join("=");
   }
   const isNode = parts[0] === "node" || parts[0].endsWith("/node");
+  const inspectPort = options.inspectPort ?? 9229;
+  const env: NodeJS.ProcessEnv = { ...process.env, ...envAssignments };
+  if (options.nodeOptionsInspect) {
+    env.NODE_OPTIONS = appendNodeOptions(
+      envAssignments.NODE_OPTIONS ?? process.env.NODE_OPTIONS,
+      `--inspect=127.0.0.1:${inspectPort}`);
+  }
   // --inspect-brk pauses the app until the inspector connects and
   // breakpoints are armed, so one-shot scripts still light nodes
-  // instead of finishing before the session attaches.
-  const args = isNode
+  // instead of finishing before the session attaches. Plain node
+  // commands keep that; NODE_OPTIONS mode leaves the command alone.
+  const args = isNode && !options.nodeOptionsInspect
     ? ["--inspect-brk=127.0.0.1:0", ...parts.slice(1)]
     : parts.slice(1);
-  const child: ChildProcess = isNode
+  const child: ChildProcess = isNode && !options.nodeOptionsInspect
     ? spawn(parts[0], args, {
         cwd,
         detached: process.platform !== "win32",
-        env: { ...process.env, ...envAssignments },
+        env,
       })
     : spawn(command, {
         cwd,
         shell: true,
         detached: process.platform !== "win32",
-        env: { ...process.env, ...envAssignments },
+        env,
       });
   let session: { detach: () => void } | null = null;
   let stopped = false;
-  let stderrTail = "";
+  let stderrHead = "";
 
   child.stderr?.on("data", (chunk: Buffer) => {
     const text = chunk.toString();
-    stderrTail = (stderrTail + text).slice(-2000);
+    if (stderrHead.length < 4000) {
+      stderrHead = (stderrHead + text).slice(0, 4000);
+    }
     if (/Waiting for the debugger to disconnect/.test(text)) {
-      // The app finished or crashed while the inspector held it
-      // open. Report it and let the process go.
+      // The spawned process ended while the inspector held it
+      // open. Say what ran and how it ended, then let it go.
       if (!stopped) {
         stopped = true;
         session?.detach();
         killTree(child);
-        onState(false,
-          "Live app finished or crashed and was waiting for the " +
-          "debugger to disconnect. Live stopped; check the app output " +
-          "and Start live again.");
+        onState(false, spawnExitMessage({
+          command, code: child.exitCode,
+          stderrLines: stderrHead.split("\n"),
+          waitingForDebugger: true,
+          inspectorAttached: session !== null,
+        }));
       }
       return;
     }
@@ -392,19 +415,75 @@ export function startLive(
   child.on("exit", (code) => {
     if (!stopped) {
       stopped = true;
-      const tail = stderrTail.trim().split("\n").slice(-3).join(" ");
-      onState(false,
-        `Live app exited (code ${code ?? "?"}).` +
-        (tail && !session ? ` Last output: ${tail}` : ""));
+      onState(false, spawnExitMessage({
+        command, code,
+        stderrLines: stderrHead.split("\n"),
+        waitingForDebugger: false,
+        inspectorAttached: session !== null,
+      }));
     }
   });
   child.on("error", (error) => {
     if (!stopped) {
       stopped = true;
-      onState(false, `Could not start live app: ${error.message}`);
+      onState(false,
+        `Live spawn could not run "${command}": ${error.message}. ` +
+        "Check codecelotGraph.liveCommand, or choose Attach if the " +
+        "app already runs in Docker (publish 127.0.0.1:9229:9229, " +
+        "Node with --inspect=0.0.0.0:9229).");
     }
   });
-  if (!isNode) {
+  if (options.nodeOptionsInspect) {
+    // The command runs as written; poll the inspector it opens
+    // through NODE_OPTIONS and attach when a target appears.
+    onState(true,
+      `Live: ran "${command}" with NODE_OPTIONS inspector on ` +
+      `${inspectPort}; waiting for the app to answer...`);
+    const deadline = Date.now() + 30000;
+    const poll = async (): Promise<void> => {
+      while (!stopped && !session && Date.now() < deadline) {
+        try {
+          const response = await fetch(
+            `http://127.0.0.1:${inspectPort}/json/list`,
+            { signal: AbortSignal.timeout(1000) });
+          if (response.ok) {
+            const targets = await response.json() as Array<{
+              type?: string; webSocketDebuggerUrl?: string;
+            }>;
+            if (inspectorListHasTarget(targets)) {
+              const target = targets.find((candidate) =>
+                candidate.webSocketDebuggerUrl
+                && (candidate.type === "node"
+                  || candidate.type === undefined))
+                ?? targets.find((c) => c.webSocketDebuggerUrl);
+              if (target?.webSocketDebuggerUrl && !stopped) {
+                session = connectInspector(
+                  rewriteWsHost(target.webSocketDebuggerUrl,
+                    "127.0.0.1", inspectPort),
+                  index, [], onNode,
+                  () => onState(true,
+                    "Live: Node inspector attached, breakpoints armed."),
+                  () => {},
+                  (note) => onState(true, note));
+                return;
+              }
+            }
+          }
+        } catch {
+          // App not up yet; keep polling until the deadline.
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      if (!stopped && !session) {
+        onState(true,
+          `Live: "${command}" is running but no inspector answered ` +
+          `on ${inspectPort} within 30s. If the script is not a ` +
+          "Node app (or sets its own NODE_OPTIONS without " +
+          "--inspect), lighting stays off; Stop live ends it.");
+      }
+    };
+    void poll();
+  } else if (!isNode) {
     onState(true,
       "Live: command started without inspector; lighting unavailable. " +
       "Use a node command (or attach mode) for live lighting.");

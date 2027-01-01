@@ -5,10 +5,11 @@
 
 import * as vscode from "vscode";
 import { execFile } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import * as path from "node:path";
 import { indexFiles, type SourceFile } from "../../shared/src/indexer.js";
-import { runProbe } from "../../shared/src/probe.js";
+import { ProbeClient } from "./probeClient.js";
 import {
   buildDiffState, mergeFileDiffs, parseUnifiedDiff, untrackedFileDiff,
   type FileDiff,
@@ -18,6 +19,14 @@ import type {
   GraphIndex, HostMessage, SavedLayouts, WebviewMessage,
 } from "../../shared/src/types.js";
 import { startLive, startLiveAttach, type LiveSession } from "./live.js";
+import {
+  decideLiveMode, inspectorListHasTarget, parseAttachUrl,
+} from "../../shared/src/liveAttach.ts";
+import {
+  composeOverrideYaml, detectPackageScripts, findComposeFile,
+  isNodeService, liveRunSourceOrder, parseComposeServices,
+  type ComposeService, type PackageScript,
+} from "../../shared/src/liveRun.ts";
 
 const CONFIG = {
   maxFiles: 400,
@@ -36,11 +45,14 @@ let sidebarView: vscode.WebviewView | undefined;
 let currentIndex: GraphIndex | undefined;
 let currentFiles: SourceFile[] = [];
 let liveSession: LiveSession | undefined;
+let liveStarting = false;
 let lastLiveState: { running: boolean; note: string } | undefined;
 let refreshSequence = 0;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 let errorDecoration: vscode.TextEditorDecorationType | undefined;
 let currentDiffFiles: FileDiff[] = [];
+let probeClient: ProbeClient | undefined;
+let probeSequence = 0;
 
 // Open mock JSON editors, one per structured input. The document
 // object is tracked, not only its uri, so untitled save-as (which
@@ -403,6 +415,381 @@ function pathMapSetting(
   return map;
 }
 
+
+// True when a Node inspector already answers at the attach URL
+// (a Docker container publishing 9229, usually).
+async function inspectorListening(attachUrl: string): Promise<boolean> {
+  const target = parseAttachUrl(attachUrl);
+  if (!target || target.webSocketUrl) return false;
+  try {
+    const response = await fetch(`${target.httpBase}/json/list`, {
+      signal: AbortSignal.timeout(700),
+    });
+    if (!response.ok) return false;
+    return inspectorListHasTarget(await response.json());
+  } catch {
+    return false;
+  }
+}
+
+// True when something already listens on the inspector port, so a
+// compose/package run would collide with it.
+function portInUse(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host: "127.0.0.1", port });
+    const done = (used: boolean) => {
+      socket.destroy();
+      resolve(used);
+    };
+    socket.setTimeout(500, () => done(false));
+    socket.on("connect", () => done(true));
+    socket.on("error", () => done(false));
+  });
+}
+
+// Run one external command, capturing output; never throws.
+function runExternal(
+  file: string, args: string[], cwd: string,
+): Promise<{ ok: boolean; output: string }> {
+  return new Promise((resolve) => {
+    execFile(file, args, { cwd, maxBuffer: 4 * 1024 * 1024 },
+      (error, stdout, stderr) => resolve({
+        ok: !error,
+        output: `${stdout ?? ""}${stderr ?? ""}`.trim(),
+      }));
+  });
+}
+
+type LiveRunChoice =
+  | { kind: "attach" }
+  | { kind: "command" }
+  | { kind: "package"; script: string }
+  | { kind: "compose"; service: string };
+
+// Start live from the starting point the user actually wants:
+// a compose service run with a temporary inspector override, a
+// package.json script, the plain liveCommand, or attach to an
+// already-running app. Explicit settings win, then the remembered
+// picker choice; otherwise ask, auto-detecting compose first,
+// then package scripts, then command, and suggesting Attach when
+// an inspector already answers on 9229. Spawn as a silent default
+// sent Docker users down a dead end: it ran liveCommand locally
+// while their app sat in a container.
+async function startLiveChosen(
+  context: vscode.ExtensionContext,
+): Promise<void> {
+  if (!currentIndex) return;
+  const index = currentIndex;
+  const config = vscode.workspace.getConfiguration("codecelotGraph");
+  const onNode = (nodeId: string) =>
+    post({ type: "liveEvent", nodeId, atMillis: Date.now() });
+  const onState = (running: boolean, note: string) => {
+    lastLiveState = { running, note };
+    post({ type: "liveState", running, note });
+    if (!running) liveSession = undefined;
+  };
+  const attachUrl = stringSetting(
+    config, "liveAttachUrl", "http://127.0.0.1:9229");
+  const command = stringSetting(
+    config, "liveCommand", "node src/server.ts");
+  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ".";
+
+  // Discover starting points in the workspace root.
+  const composeSetting = stringSetting(config, "liveComposeFile", "");
+  let composeFile = composeSetting || undefined;
+  if (!composeFile) {
+    try {
+      composeFile = findComposeFile(readdirSync(root));
+    } catch {
+      composeFile = undefined;
+    }
+  }
+  let composeServices: ComposeService[] = [];
+  if (composeFile) {
+    try {
+      composeServices = parseComposeServices(
+        readFileSync(path.join(root, composeFile), "utf8"));
+    } catch {
+      composeServices = [];
+    }
+  }
+  let packageScripts: PackageScript[] = [];
+  try {
+    packageScripts = detectPackageScripts(
+      readFileSync(path.join(root, "package.json"), "utf8"));
+  } catch {
+    packageScripts = [];
+  }
+
+  const runAttach = () => {
+    liveSession = startLiveAttach({
+      attachUrl,
+      pathMap: pathMapSetting(config),
+    }, index, onNode, onState);
+  };
+  const runCommand = () => {
+    liveSession = startLive(command, root, index, onNode, onState);
+  };
+  const runPackage = async (scriptName: string): Promise<void> => {
+    const script = packageScripts.find((s) => s.name === scriptName)
+      ?? packageScripts[0];
+    if (!script) {
+      onState(false,
+        "Live package mode: no scripts found in package.json. " +
+        "Add a dev/start script, or set codecelotGraph.liveRunSource " +
+        "to command or compose.");
+      return;
+    }
+    if (await portInUse(9229)) {
+      onState(false,
+        "Live package mode: port 9229 is already in use, so the " +
+        "inspector cannot bind there. Stop whatever holds it, or " +
+        "choose Attach if that is your app already running.");
+      return;
+    }
+    // Script runs exactly as written (watch included); the
+    // inspector rides in through NODE_OPTIONS.
+    liveSession = startLive(
+      `npm run ${script.name}`, root, index, onNode, onState,
+      { nodeOptionsInspect: true });
+  };
+  const runCompose = async (serviceName: string): Promise<void> => {
+    if (!composeFile) {
+      onState(false,
+        "Live Docker mode: no compose file found in the workspace " +
+        "root (docker-compose.yml, docker-compose.yaml, compose.yml, " +
+        "compose.yaml). Set codecelotGraph.liveComposeFile if yours " +
+        "lives elsewhere.");
+      return;
+    }
+    const service = composeServices.find((s) => s.name === serviceName)
+      ?? composeServices.find((s) => isNodeService(s))
+      ?? composeServices[0];
+    if (!service) {
+      onState(false,
+        `Live Docker mode: no services found in ${composeFile}.`);
+      return;
+    }
+    if (!isNodeService(service)) {
+      onState(false,
+        `Live Docker mode: service "${service.name}" in ${composeFile} ` +
+        "does not look node-based (no node image or node command), " +
+        "so an inspector override would not light anything. " +
+        "Pick a Node service, or use package/command/attach instead.");
+      return;
+    }
+    if (await portInUse(9229)) {
+      onState(false,
+        "Live Docker mode: port 9229 is already in use on this " +
+        "machine, so the container cannot publish it. Stop whatever " +
+        "holds it, or choose Attach if that is your app already " +
+        "running with the inspector.");
+      return;
+    }
+    const version = await runExternal(
+      "docker", ["compose", "version"], root);
+    if (!version.ok) {
+      onState(false,
+        "Live Docker mode: docker compose is not available " +
+        `(${version.output.split("\n")[0] || "docker not found"}). ` +
+        "Install/start Docker, or use package/command/attach instead.");
+      return;
+    }
+    // Temporary override in extension storage; the user's compose
+    // file is never modified.
+    const storageDir = context.globalStorageUri.fsPath;
+    mkdirSync(storageDir, { recursive: true });
+    const overridePath = path.join(
+      storageDir, "codecelot-live-override.yml");
+    writeFileSync(overridePath, composeOverrideYaml(service));
+    const composeArgs = [
+      "compose", "-f", composeFile, "-f", overridePath,
+    ];
+    onState(true,
+      `Live Docker: starting service "${service.name}" from ` +
+      `${composeFile} with a temporary inspector override...`);
+    const up = await runExternal(
+      "docker", [...composeArgs, "up", "-d", service.name], root);
+    if (!up.ok) {
+      onState(false,
+        `Live Docker: docker compose up failed for "${service.name}": ` +
+        `${up.output.split("\n").slice(0, 5).join(" | ")}`);
+      return;
+    }
+    const stopService = () => {
+      void runExternal(
+        "docker", [...composeArgs, "stop", service.name], root);
+    };
+    // Wait for the inspector, then attach like attach mode.
+    const deadline = Date.now() + 30000;
+    let listening = false;
+    while (Date.now() < deadline) {
+      if (await inspectorListening("http://127.0.0.1:9229")) {
+        listening = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 700));
+    }
+    if (!listening) {
+      stopService();
+      onState(false,
+        `Live Docker: service "${service.name}" started but no ` +
+        "inspector answered on 127.0.0.1:9229 within 30s. Check " +
+        "the container logs (docker compose logs " +
+        `${service.name}); the service was stopped again.`);
+      return;
+    }
+    const attachSession = startLiveAttach({
+      attachUrl: "http://127.0.0.1:9229",
+      pathMap: pathMapSetting(config),
+    }, index, onNode, (running, note) => {
+      onState(running, running
+        ? `Live Docker: attached to "${service.name}" with the ` +
+          "temporary inspector override. Stop live detaches and " +
+          "stops the service."
+        : note);
+    });
+    liveSession = {
+      stop: () => {
+        attachSession.stop();
+        stopService();
+        onState(false,
+          `Live Docker: detached and stopped service "${service.name}". ` +
+          "Your compose file was not modified; docker compose up " +
+          "restores the plain service.");
+      },
+    };
+  };
+  const runChoice = async (choice: LiveRunChoice): Promise<void> => {
+    switch (choice.kind) {
+      case "attach": runAttach(); break;
+      case "command": runCommand(); break;
+      case "package": await runPackage(choice.script); break;
+      case "compose": await runCompose(choice.service); break;
+    }
+  };
+
+  // Explicit liveMode setting keeps its old meaning.
+  const inspected = config.inspect<string>("liveMode");
+  const explicitMode = inspected?.workspaceValue ?? inspected?.globalValue;
+  if (explicitMode !== undefined) {
+    const decision = decideLiveMode({
+      explicitMode, inspectorListening: false,
+    });
+    if (decision.action === "invalid") {
+      onState(false,
+        `codecelotGraph.liveMode is "${explicitMode}"; use "spawn" or "attach".`);
+      return;
+    }
+    await runChoice(decision.action === "attach"
+      ? { kind: "attach" } : { kind: "command" });
+    return;
+  }
+
+  // Explicit run source uses that source directly.
+  const runSource = stringSetting(config, "liveRunSource", "auto");
+  if (runSource === "compose" || runSource === "package"
+    || runSource === "command") {
+    if (runSource === "compose") {
+      await runCompose(stringSetting(config, "liveComposeService", ""));
+    } else if (runSource === "package") {
+      await runPackage(stringSetting(config, "livePackageScript", ""));
+    } else {
+      runCommand();
+    }
+    return;
+  }
+  if (runSource !== "auto") {
+    onState(false,
+      `codecelotGraph.liveRunSource is "${runSource}"; ` +
+      'use "auto", "package", "compose", or "command".');
+    return;
+  }
+
+  // Remembered picker choice (with the older spawn/attach choice
+  // migrated: attach stays attach, spawn becomes plain command).
+  const remembered = context.workspaceState.get<LiveRunChoice>(
+    "liveRunChoice");
+  if (remembered && (remembered.kind !== "compose"
+    || composeServices.some((s) => s.name === remembered.service))) {
+    await runChoice(remembered);
+    return;
+  }
+  const rememberedMode = context.workspaceState.get<string>(
+    "liveModeChoice");
+  if (rememberedMode === "attach" || rememberedMode === "spawn") {
+    await runChoice(rememberedMode === "attach"
+      ? { kind: "attach" } : { kind: "command" });
+    return;
+  }
+
+  // Ask, auto-detect order, Attach first when already listening.
+  const listening = await inspectorListening(attachUrl);
+  const order = liveRunSourceOrder({
+    configured: runSource,
+    hasCompose: composeServices.length > 0,
+    hasPackageScripts: packageScripts.length > 0,
+  });
+  interface PickItem extends vscode.QuickPickItem { choice: LiveRunChoice }
+  const items: PickItem[] = [];
+  const attachItem: PickItem = {
+    label: "Attach to running app on 9229",
+    description: listening
+      ? "Inspector detected on 9229"
+      : "Docker or already-running Node",
+    detail: `Connect to ${attachUrl}; the app keeps running when you stop live.`,
+    choice: { kind: "attach" },
+  };
+  if (listening) items.push(attachItem);
+  for (const source of order) {
+    if (source === "compose") {
+      const sorted = [...composeServices].sort((a, b) =>
+        Number(isNodeService(b)) - Number(isNodeService(a)));
+      for (const service of sorted) {
+        items.push({
+          label: "Docker: run with inspector (temporary override)",
+          description: `${service.name} (${composeFile})` +
+            (isNodeService(service) ? "" : " — not node-based"),
+          detail: "Adds ports 127.0.0.1:9229:9229 and NODE_OPTIONS " +
+            "inspector via a generated override; your compose " +
+            "file is not modified. Stop live stops the service.",
+          choice: { kind: "compose", service: service.name },
+        });
+      }
+    } else if (source === "package") {
+      for (const script of packageScripts.slice(0, 3)) {
+        items.push({
+          label: `Package script: npm run ${script.name}`,
+          description: script.command,
+          detail: "Runs the script as written (watch included) " +
+            "with the inspector injected through NODE_OPTIONS.",
+          choice: { kind: "package", script: script.name },
+        });
+      }
+    } else {
+      items.push({
+        label: "Spawn command",
+        description: command,
+        detail: "Run codecelotGraph.liveCommand here with the inspector attached.",
+        choice: { kind: "command" },
+      });
+    }
+  }
+  if (!listening) items.push(attachItem);
+  const picked = await vscode.window.showQuickPick(items, {
+    title: "Start live: how is your app running?",
+    placeHolder: listening
+      ? "An inspector already answers on 9229 (Docker?)"
+      : "Pick a starting point; this choice is remembered",
+  });
+  if (!picked) {
+    onState(false, "Live start cancelled.");
+    return;
+  }
+  await context.workspaceState.update("liveRunChoice", picked.choice);
+  await runChoice(picked.choice);
+}
+
 // Handle one message coming from the webview. Failures are reported
 // to the webview as an error message, never an unhandled rejection
 // that leaves the panel silently stale.
@@ -442,9 +829,13 @@ async function handleMessageInner(
       await revealNode(message.nodeId);
       break;
     case "probe": {
-      if (!currentIndex) break;
-      const result = await runProbe(
+      if (!currentIndex || !probeClient) break;
+      // One worker per probe; a new probe supersedes the old one
+      // and only the latest result reaches the webview.
+      const sequence = ++probeSequence;
+      const result = await probeClient.run(
         currentFiles, currentIndex, message.nodeId, message.inputs);
+      if (sequence !== probeSequence) break;
       post({ type: "probeResult", result });
       const failed = result.results.find((entry) => entry.status === "error");
       if (failed) await markErrorLines(failed.nodeId);
@@ -452,7 +843,7 @@ async function handleMessageInner(
     }
     case "startLive": {
       if (!currentIndex) break;
-      if (liveSession) {
+      if (liveSession || liveStarting) {
         // Already running (started from the other surface): replay
         // the state so this surface shows Stop, not a dead Start.
         if (lastLiveState) {
@@ -464,33 +855,11 @@ async function handleMessageInner(
         }
         break;
       }
-      const config = vscode.workspace.getConfiguration("codecelotGraph");
-      const onNode = (nodeId: string) =>
-        post({ type: "liveEvent", nodeId, atMillis: Date.now() });
-      const onState = (running: boolean, note: string) => {
-        lastLiveState = { running, note };
-        post({ type: "liveState", running, note });
-        if (!running) liveSession = undefined;
-      };
-      const liveMode = stringSetting(config, "liveMode", "spawn");
-      if (liveMode === "attach") {
-        // Existing process, e.g. Docker with 9229 published.
-        // Stop live detaches; the container keeps running.
-        liveSession = startLiveAttach({
-          attachUrl: stringSetting(
-            config, "liveAttachUrl", "http://127.0.0.1:9229"),
-          pathMap: pathMapSetting(config),
-        }, currentIndex, onNode, onState);
-      } else {
-        if (liveMode !== "spawn") {
-          onState(false,
-            `codecelotGraph.liveMode is "${liveMode}"; use "spawn" or "attach".`);
-          break;
-        }
-        const command = stringSetting(
-          config, "liveCommand", "node src/server.ts");
-        const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ".";
-        liveSession = startLive(command, cwd, currentIndex, onNode, onState);
+      liveStarting = true;
+      try {
+        await startLiveChosen(context);
+      } finally {
+        liveStarting = false;
       }
       break;
     }
@@ -588,6 +957,9 @@ class GraphViewProvider implements vscode.WebviewViewProvider {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  probeClient = new ProbeClient({
+    workerPath: path.join(context.extensionPath, "dist", "probeWorker.js"),
+  });
   errorDecoration = vscode.window.createTextEditorDecorationType({
     backgroundColor: new vscode.ThemeColor("editorError.background"),
     isWholeLine: true,
@@ -652,4 +1024,6 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export function deactivate(): void {
   liveSession?.stop();
+  probeClient?.dispose();
+  probeClient = undefined;
 }

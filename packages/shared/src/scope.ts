@@ -46,7 +46,7 @@ export interface ScopeView {
 export function scopeKey(scope: Scope): string {
   switch (scope.level) {
     case "app": return "app";
-    case "folder": return `folder:${scope.path}`;
+    case "folder": return `folder:${scope.path.replace(/\/+$/, "")}`;
     case "file": return `file:${scope.path}`;
     case "component": return `component:${scope.nodeId}`;
   }
@@ -83,6 +83,8 @@ export function breadcrumbs(
   return trail;
 }
 
+const ROOT_KEY = "\u0000root";
+
 function folderOf(file: string): string {
   const slash = file.lastIndexOf("/");
   return slash === -1 ? "" : file.slice(0, slash);
@@ -103,7 +105,7 @@ function aggregateWires(
     const fromId = ownerOf(wire.fromId);
     const toId = ownerOf(wire.toId);
     if (!fromId || !toId || fromId === toId) continue;
-    const key = `${fromId}->${toId}`;
+    const key = `${fromId}\u0000${toId}`;
     const existing = merged.get(key);
     if (existing) {
       existing.count += 1;
@@ -159,14 +161,17 @@ function appView(index: GraphIndex): ScopeView {
   const groups = new Map<string, GraphNode[]>();
   for (const node of index.nodes) {
     const top = node.range.file.split("/")[0] ?? "";
-    const key = node.range.file.includes("/") ? top : "(root)";
+    // Root files group under a sentinel key a real folder named
+    // "(root)" can never collide with; the label stays "(root)".
+    const key = node.range.file.includes("/") ? top : ROOT_KEY;
     const list = groups.get(key) ?? [];
     list.push(node);
     groups.set(key, list);
   }
-  const nodes = [...groups.entries()].map(([name, members]) =>
-    groupNode(`group:${name}`, name, "group", members,
-      { level: "folder", path: name === "(root)" ? "" : name }));
+  const nodes = [...groups.entries()].map(([key, members]) =>
+    groupNode(`group:${key}`, key === ROOT_KEY ? "(root)" : key,
+      "group", members,
+      { level: "folder", path: key === ROOT_KEY ? "" : key }));
   const owner = new Map<string, string>();
   for (const node of nodes) for (const id of node.memberIds) owner.set(id, node.id);
   return { nodes, wires: aggregateWires(index, (id) => owner.get(id)) };
@@ -174,7 +179,8 @@ function appView(index: GraphIndex): ScopeView {
 
 // Folder scope: subfolders and files inside the folder; everything a
 // wire touches outside becomes one dashed stub per outside folder.
-function folderView(index: GraphIndex, path: string): ScopeView {
+function folderView(index: GraphIndex, rawPath: string): ScopeView {
+  const path = rawPath.replace(/\/+$/, "");
   const prefix = path === "" ? "" : `${path}/`;
   const containers = new Map<string, { node: DisplayNode; members: GraphNode[] }>();
   const owner = new Map<string, string>();
@@ -219,7 +225,7 @@ function folderView(index: GraphIndex, path: string): ScopeView {
       const outside = nodeById.get(outsideId);
       if (!outside) continue;
       const folder = folderOf(outside.range.file);
-      const entry = ensure(`edge:${folder || "(root)"}`,
+      const entry = ensure(`edge:${folder || ROOT_KEY}`,
         folder === "" ? "(root)" : folder, "group",
         { level: "folder", path: folder }, true);
       entry.members.push(outside);

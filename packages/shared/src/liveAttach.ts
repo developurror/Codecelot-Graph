@@ -62,8 +62,11 @@ export function parsePathMap(
   if (!raw) return [];
   const entries = typeof raw === "string"
     ? raw.split(",").map((pair) => {
-        const [from, to] = pair.split("=").map((part) => part.trim());
-        return [from, to] as [string, string];
+        // Split on the first = only: a=b=c maps a -> "b=c".
+        const equals = pair.indexOf("=");
+        if (equals === -1) return [pair.trim(), undefined] as unknown as [string, string];
+        return [pair.slice(0, equals).trim(),
+          pair.slice(equals + 1).trim()] as [string, string];
       })
     : Object.entries(raw);
   return entries
@@ -74,7 +77,10 @@ export function parsePathMap(
 }
 
 function trimSlash(path: string): string {
-  return path.replace(/\/+$/, "");
+  // "/" alone is a real prefix (container root); trimming it to ""
+  // would make the mapping match nothing (or everything).
+  const trimmed = path.replace(/\/+$/, "");
+  return trimmed === "" && path.startsWith("/") ? "/" : trimmed;
 }
 
 // Script path from a CDP script URL: file:///app/src/db.ts -> /app/src/db.ts
@@ -96,9 +102,16 @@ export function mapContainerPath(
   pathMap: Array<[string, string]>,
 ): string {
   for (const [containerPrefix, workspacePrefix] of pathMap) {
+    if (containerPrefix === "/") {
+      // Container root maps onto the workspace prefix (or itself).
+      const rest = scriptPath.replace(/^\//, "");
+      if (workspacePrefix === "/") return scriptPath;
+      return workspacePrefix ? `${workspacePrefix}/${rest}` : rest;
+    }
     if (scriptPath === containerPrefix
       || scriptPath.startsWith(`${containerPrefix}/`)) {
       const rest = scriptPath.slice(containerPrefix.length).replace(/^\//, "");
+      if (workspacePrefix === "/") return `/${rest}`;
       return workspacePrefix ? `${workspacePrefix}/${rest}` : rest;
     }
   }
@@ -129,6 +142,87 @@ export function scriptMatchesFile(
 // Plain instructions shown when the inspector cannot be reached.
 export function attachErrorNote(httpBase: string, reason: string): string {
   return `Live attach could not reach the Node inspector at ${httpBase} (${reason}). ` +
-    "Check the container publishes port 9229 and Node runs with " +
-    "--inspect=0.0.0.0:9229, then try Start live again.";
+    "If the app runs in Docker: publish the port with " +
+    "-p 127.0.0.1:9229:9229 (or ports: [\"127.0.0.1:9229:9229\"] in compose), " +
+    "start Node with --inspect=0.0.0.0:9229 inside the container, " +
+    "make sure the container is running, then Start live and choose Attach again.";
+}
+
+// --- Start live mode choice and spawn failure wording ---
+
+export type LiveMode = "spawn" | "attach";
+
+// Decide how Start live proceeds. An explicit liveMode setting
+// wins, then the remembered picker choice; otherwise the user
+// picks, with attach suggested first when an inspector already
+// answers on 9229 (the Docker case spawn cannot reach).
+export function decideLiveMode(options: {
+  explicitMode?: string;
+  rememberedMode?: string;
+  inspectorListening: boolean;
+}): { action: LiveMode | "pick" | "invalid"; suggest?: LiveMode } {
+  const valid = (value?: string): LiveMode | undefined =>
+    value === "spawn" || value === "attach" ? value : undefined;
+  if (options.explicitMode !== undefined) {
+    const explicit = valid(options.explicitMode);
+    return explicit ? { action: explicit } : { action: "invalid" };
+  }
+  const remembered = valid(options.rememberedMode);
+  if (remembered) return { action: remembered };
+  return {
+    action: "pick",
+    suggest: options.inspectorListening ? "attach" : "spawn",
+  };
+}
+
+// True when a /json/list answer holds a debuggable Node target.
+export function inspectorListHasTarget(payload: unknown): boolean {
+  if (!Array.isArray(payload)) return false;
+  return payload.some((target) =>
+    target !== null && typeof target === "object"
+    && typeof (target as { webSocketDebuggerUrl?: unknown })
+      .webSocketDebuggerUrl === "string");
+}
+
+// Plain spawn failure: what ran, how it ended, its first output,
+// and the Docker/attach way out. The old "waiting for the debugger
+// to disconnect" wording blamed the app when the real problem was
+// often that spawn ran the wrong command while the app sat in
+// Docker, unreachable.
+export function spawnExitMessage(options: {
+  command: string;
+  code: number | null;
+  stderrLines: string[];
+  waitingForDebugger: boolean;
+  inspectorAttached: boolean;
+}): string {
+  const lines = options.stderrLines
+    .map((line) => line.trim())
+    .filter((line) => line
+      && !line.startsWith("Debugger listening")
+      && !line.startsWith("For help, see:")
+      && !line.startsWith("Waiting for the debugger"))
+    .slice(0, 5);
+  const ended = options.waitingForDebugger
+    ? "ended while the inspector held it open"
+    : `exited (code ${options.code ?? "?"})`;
+  if (options.inspectorAttached
+    && (options.waitingForDebugger || options.code === 0)) {
+    // Attached and ran, then ended: a one-shot script finishing
+    // is normal, not a Docker mode mismatch.
+    return `Live app ran "${options.command}" and ended. ` +
+      "Start live again to relight nodes.";
+  }
+  const attached = options.inspectorAttached
+    ? ""
+    : " It never attached to a running app.";
+  const output = lines.length
+    ? ` First output: ${lines.join(" | ")}`
+    : " It printed nothing on stderr.";
+  return `Live spawn ran "${options.command}" and the process ${ended}.` +
+    `${attached}${output} If your app runs in Docker, spawn cannot ` +
+    "reach it: choose Attach when starting live, publish " +
+    "127.0.0.1:9229:9229, and run Node with " +
+    "--inspect=0.0.0.0:9229 in the container. Otherwise check " +
+    "codecelotGraph.liveCommand starts the app from this workspace.";
 }

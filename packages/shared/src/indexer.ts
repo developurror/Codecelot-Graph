@@ -33,12 +33,12 @@ const CONFIG = {
 
 const ROUTE_PATTERN = /\b(?:app|router|server|fastify|hono|instance)\.(get|post|put|patch|delete|all)\s*\(\s*['"`]([^'"`]+)['"`]/g;
 const ROUTE_CHAIN_PATTERN = /\b(?:app|router|server|fastify)\.route\s*\(\s*['"`]([^'"`]+)['"`]\s*\)\s*\.(get|post|put|patch|delete|all)\s*\(/g;
-const IMPORT_PATTERN = /import\s+(?:type\s+)?(?:\{([^}]+)\}|\*\s+as\s+([A-Za-z_$][\w$]*)|([A-Za-z_$][\w$]*)(?:\s*,\s*(?:\{([^}]+)\}|\*\s+as\s+([A-Za-z_$][\w$]*)))?)\s+from\s+['"`]([^'"`]+)['"`]/g;
+const IMPORT_PATTERN = /import\s+(?:type\s+)?(?:\{([^}]+)\}|\*\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*)|([\p{L}_$][\p{L}\p{N}_$]*)(?:\s*,\s*(?:\{([^}]+)\}|\*\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*)))?)\s+from\s+['"`]([^'"`]+)['"`]/gu;
 const REEXPORT_PATTERN = /export\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"`]([^'"`]+)['"`]/g;
-const REQUIRE_PATTERN = /(?:const|let|var)\s+(\{[^{}]*\}|[A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/g;
-const JSX_HANDLER_PATTERN = /on[A-Z][A-Za-z]*=\{\s*(?:\([^)]*\)\s*=>\s*)?([A-Za-z_$][\w$]*)\s*(?:\(|\})/g;
-const STORE_PATTERN = /(?:^|\n|;)\s*(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*defineStore\s*\(/g;
-const VUE_HANDLER_PATTERN = /(?:@|v-on:)[A-Za-z][\w-]*(?:\.[A-Za-z]+)*\s*=\s*"\s*(?:\([^)]*\)\s*=>\s*)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*(?:\(|"|$)/g;
+const REQUIRE_PATTERN = /(?:const|let|var)\s+(\{[^{}]*\}|[\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*require\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/gu;
+const JSX_HANDLER_PATTERN = /on[A-Z][A-Za-z]*=\{\s*(?:\([^)]*\)\s*=>\s*)?([\p{L}_$][\p{L}\p{N}_$]*)\s*(?:\(|\})/gu;
+const STORE_PATTERN = /(?:^|\n|;)\s*(export\s+)?const\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*defineStore\s*\(/gu;
+const VUE_HANDLER_PATTERN = /(?:@|v-on:)[A-Za-z][\w-]*(?:\.[A-Za-z]+)*\s*=\s*"\s*(?:\([^)]*\)\s*=>\s*)?([\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)?)\s*(?:\(|"|$)/gu;
 // Client HTTP call with a literal path: api.get('/posts'), axios.post(`...`)
 const HTTP_CALL_PATTERN = /\b(?:axios|api|client|http|request)\.(get|post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]/g;
 // Wrapper helpers common in hand-rolled clients: requestJson('/posts'),
@@ -99,11 +99,23 @@ export function vueTemplateBlock(text: string): VueBlock | undefined {
 // Script text of a file with line numbers preserved: for .vue files
 // only the script blocks, padded with blank lines to their real lines.
 // Other files pass through unchanged. The probe loader uses this too.
+// Strip a BOM and normalize CR-only / CRLF endings to \n, so line
+// offsets and declaration patterns see the same shape everywhere.
+// A BOM mid-file becomes a space (offsets stay true); the leading
+// one goes entirely. Line counts never change.
+export function normalizeSourceText(text: string): string {
+  return text
+    .replace(/^\uFEFF/, "")
+    .replace(/\uFEFF/g, " ")
+    .replace(/\r\n?/g, "\n");
+}
+
 export function scriptSourceOf(file: SourceFile): string {
-  if (!file.path.endsWith(".vue")) return file.text;
-  const lines = file.text.split("\n").map(() => "");
-  for (const block of vueScriptBlocks(file.text)) {
-    const startLine = file.text.slice(0, block.startOffset).split("\n").length - 1;
+  const text = normalizeSourceText(file.text);
+  if (!file.path.endsWith(".vue")) return text;
+  const lines = text.split("\n").map(() => "");
+  for (const block of vueScriptBlocks(text)) {
+    const startLine = text.slice(0, block.startOffset).split("\n").length - 1;
     block.content.split("\n").forEach((line, index) => {
       if (startLine + index < lines.length) lines[startLine + index] = line;
     });
@@ -210,7 +222,7 @@ function paramNamesOf(paramText: string): Set<string> {
   for (const part of splitTopLevel(paramText, ",")) {
     const head = splitTopLevel(part, ":")[0] ?? "";
     const binding = head.split("=")[0];
-    for (const match of binding.matchAll(/[A-Za-z_$][\w$]*/g)) {
+    for (const match of binding.matchAll(/[\p{L}_$][\p{L}\p{N}_$]*/gu)) {
       if (!["private", "public", "protected", "readonly", "override"]
         .includes(match[0])) {
         names.add(match[0]);
@@ -240,7 +252,7 @@ function vueProps(scriptText: string): BlockInput[] {
           const typeText = colon === -1 ? "unknown" : part.slice(colon + 1).trim();
           return { name, typeText: typeText || "unknown" };
         })
-        .filter((input) => /^[A-Za-z_$][\w$]*$/.test(input.name));
+        .filter((input) => /^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(input.name));
     }
     return [{ name: "props", typeText: inner }];
   }
@@ -260,7 +272,7 @@ function vueProps(scriptText: string): BlockInput[] {
         const typeText = ctor ? ctor.toLowerCase() : "unknown";
         return { name, typeText: typeText === "array" ? "unknown[]" : typeText };
       })
-      .filter((input) => /^[A-Za-z_$][\w$]*$/.test(input.name));
+      .filter((input) => /^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(input.name));
   }
   return [];
 }
@@ -317,8 +329,8 @@ function expressionEnd(masked: string, start: number): number {
     } else if (depth === 0 && (ch === ";" || ch === ",")) {
       return i;
     } else if (depth === 0 && ch === "\n") {
-      const before = masked.slice(start, i).trimEnd();
-      const after = masked.slice(i + 1);
+      const before = masked.slice(Math.max(start, i - 200), i).trimEnd();
+      const after = masked.slice(i + 1, i + 501);
       const nextLine = after.match(/^[ \t]*(\S[^\n]*)/)?.[1] ?? "";
       // Continue when the expression clearly continues: trailing
       // operator, or the next line chains (.then, [index], ? :, ...).
@@ -327,7 +339,7 @@ function expressionEnd(masked: string, start: number): number {
         || /^[.[\])?:+\-*/%<>=!&|]/.test(nextLine);
       const startsStatement = /^(export|const|let|var|function|class|import|return|if|for|while|switch|throw)\b/
         .test(nextLine)
-        || /^[A-Za-z_$][\w$]*\s*=[^=>]/.test(nextLine);
+        || /^[\p{L}_$][\p{L}\p{N}_$]*\s*=[^=>]/u.test(nextLine);
       if (!continues && startsStatement && before.length > 0) return i;
     }
     i++;
@@ -455,7 +467,7 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
 
   // 1. Function declarations, including nested ones and generators.
   const functionPattern =
-    /(?:^|\n|;|\})([ \t]*)(export\s+)?(default\s+)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/g;
+    /(?:^|\n|;|\})([ \t]*)(export\s+)?(default\s+)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([\p{L}_$][\p{L}\p{N}_$]*)/gu;
   let match: RegExpExecArray | null;
   while ((match = functionPattern.exec(masked)) !== null) {
     const name = match[4];
@@ -478,7 +490,7 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
   // 2. const/let/var bound to an arrow or function expression.
   // The => check is what keeps const x = (a + b) from indexing.
   const constPattern =
-    /(?:^|\n|;|\})([ \t]*)(export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
+    /(?:^|\n|;|\})([ \t]*)(export\s+)?(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu;
   while ((match = constPattern.exec(masked)) !== null) {
     const name = match[3];
     const nameOffset = match.index + match[0].length - name.length;
@@ -495,14 +507,14 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
       const afterAsync = at + asyncMatch[0].length;
       if (/^function\b/.test(masked.slice(afterAsync))
         || masked[afterAsync] === "(" || masked[afterAsync] === "<"
-        || /^[A-Za-z_$]/.test(masked[afterAsync] ?? "")) {
+        || /^[\p{L}_$]/u.test(masked[afterAsync] ?? "")) {
         at = afterAsync;
       }
     }
     if (/^function\b/.test(masked.slice(at))) {
       let fnAt = skipSpace(masked, at + "function".length);
       if (masked[fnAt] === "*") fnAt = skipSpace(masked, fnAt + 1);
-      const innerName = masked.slice(fnAt).match(/^[A-Za-z_$][\w$]*/);
+      const innerName = masked.slice(fnAt).match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
       if (innerName) fnAt = skipSpace(masked, fnAt + innerName[0].length);
       if (masked[fnAt] !== "(") continue;
       const { paramText, after } = readParams(fnAt);
@@ -536,7 +548,7 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
       continue;
     }
     // Single-parameter arrow: const f = x => x * 2
-    const single = masked.slice(at).match(/^([A-Za-z_$][\w$]*)\s*=>/);
+    const single = masked.slice(at).match(/^([\p{L}_$][\p{L}\p{N}_$]*)\s*=>/u);
     if (single) {
       const body = readBody(masked, script, at + single[1].length, true);
       if (!body) continue;
@@ -568,13 +580,13 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
   // property actions: { inside a store definition.
   const objectOwnerOf = (braceAt: number): string | undefined => {
     const before = masked.slice(Math.max(0, braceAt - 80), braceAt);
-    const assigned = before.match(/([A-Za-z_$][\w$]*)\s*(?::[^=]*)?=\s*(?:async\s*)?$/)
-      ?? before.match(/([A-Za-z_$][\w$]*)\s*:\s*$/);
+    const assigned = before.match(/([\p{L}_$][\p{L}\p{N}_$]*)\s*(?::[^=]*)?=\s*(?:async\s*)?$/u)
+      ?? before.match(/([\p{L}_$][\p{L}\p{N}_$]*)\s*:\s*$/u);
     return assigned?.[1];
   };
 
   // 4. Class methods and arrow-function fields.
-  const classPattern = /\bclass\s+([A-Za-z_$][\w$]*)?/g;
+  const classPattern = /\bclass\s+([\p{L}_$][\p{L}\p{N}_$]*)?/gu;
   while ((match = classPattern.exec(masked)) !== null) {
     const className = match[1] ?? "anonymous";
     // Find the class body brace: the first { outside parentheses
@@ -607,7 +619,7 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
         i += modifier[0].length;
       }
       if (masked[i] === "*") i = skipSpace(masked, i + 1);
-      const nameMatch = masked.slice(i).match(/^(#[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)/);
+      const nameMatch = masked.slice(i).match(/^(#[\p{L}_$][\p{L}\p{N}_$]*|[\p{L}_$][\p{L}\p{N}_$]*)/u);
       if (!nameMatch) { i++; continue; }
       const memberName = nameMatch[1];
       const nameOffset = i;
@@ -666,7 +678,7 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
 
   // 5. Object methods and property functions:
   // const api = { list() {}, get: async () => {}, fetch: function() {} }
-  const memberPattern = /([A-Za-z_$][\w$]*)(?=\s*(?:\(|<|:))/g;
+  const memberPattern = /(?<![\p{L}\p{N}_$])([\p{L}_$][\p{L}\p{N}_$]*)(?=\s*(?:\(|<|:))/gu;
   while ((match = memberPattern.exec(masked)) !== null) {
     const name = match[1];
     const nameOffset = match.index;
@@ -709,7 +721,7 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
       if (/^function\b/.test(masked.slice(valueAt))) {
         let fnAt = skipSpace(masked, valueAt + "function".length);
         if (masked[fnAt] === "*") fnAt = skipSpace(masked, fnAt + 1);
-        const inner = masked.slice(fnAt).match(/^[A-Za-z_$][\w$]*/);
+        const inner = masked.slice(fnAt).match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
         if (inner) fnAt = skipSpace(masked, fnAt + inner[0].length);
         if (masked[fnAt] !== "(") continue;
         const { paramText, after } = readParams(fnAt);
@@ -847,7 +859,7 @@ function importMap(
     if (namedList) {
       for (const part of namedList.split(",")) {
         const binding = part.trim().replace(/^type\s+/, "")
-          .match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+          .match(/^([\p{L}_$][\p{L}\p{N}_$]*)(?:\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*))?$/u);
         if (binding) {
           map.set(binding[2] ?? binding[1],
             { file: target, original: binding[1] });
@@ -867,7 +879,7 @@ function importMap(
     if (match[1].startsWith("{")) {
       for (const part of match[1].slice(1, -1).split(",")) {
         const binding = part.trim()
-          .match(/^([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?$/);
+          .match(/^([\p{L}_$][\p{L}\p{N}_$]*)(?:\s*:\s*([\p{L}_$][\p{L}\p{N}_$]*))?$/u);
         if (binding) {
           map.set(binding[2] ?? binding[1],
             { file: target, original: binding[1] });
@@ -894,7 +906,7 @@ function reexportMap(
     if (!target) continue;
     for (const part of match[1].split(",")) {
       const binding = part.trim().replace(/^type\s+/, "")
-        .match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+        .match(/^([\p{L}_$][\p{L}\p{N}_$]*)(?:\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*))?$/u);
       if (binding) {
         map.set(binding[2] ?? binding[1],
           { file: target, original: binding[1] });
@@ -935,13 +947,6 @@ function routeKey(path: string): string {
     segment.startsWith(":") || segment === "*" ? ":param" : segment).join("/");
 }
 
-// True when one path is the other with an extra prefix segment,
-// e.g. client /api/posts against route /posts (baseURL split).
-function pathSuffixMatch(a: string, b: string): boolean {
-  return (a.length > b.length && a.endsWith(b))
-    || (b.length > a.length && b.endsWith(a));
-}
-
 const TEMPLATE_BUILTINS = new Set([
   "component", "slot", "transition", "transition-group", "keep-alive",
   "teleport", "suspense", "router-view", "router-link",
@@ -958,7 +963,15 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
   const started = Date.now();
   const notes: string[] = [];
   let skippedFiles = 0;
-  const files = allFiles.filter((file) => {
+  // Duplicate paths (same file listed twice) index once, first
+  // copy wins, so node ids stay unique and counts stay honest.
+  const seenPaths = new Set<string>();
+  const deduped = allFiles.filter((file) => {
+    if (seenPaths.has(file.path)) return false;
+    seenPaths.add(file.path);
+    return true;
+  }).map((file) => ({ path: file.path, text: normalizeSourceText(file.text) }));
+  const files = deduped.filter((file) => {
     const segments = file.path.split("/");
     if (segments.some((segment) => CONFIG.skippedSegments.has(segment))) {
       skippedFiles++;
@@ -982,7 +995,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
   const wires: GraphWire[] = [];
   const wireKeys = new Set<string>();
   const addWire = (fromId: string, toId: string, confidence: GraphWire["confidence"]) => {
-    const key = `${fromId}->${toId}`;
+    const key = `${fromId}\u0000${toId}`;
     if (fromId === toId || wireKeys.has(key)) return;
     wireKeys.add(key);
     wires.push({ fromId, toId, confidence });
@@ -1002,8 +1015,11 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
   }
 
   // Routes first, so client HTTP calls can wire to them.
-  interface RouteNode { node: GraphNode; method: string; path: string }
+  interface RouteNode {
+    node: GraphNode; method: string; path: string; order: number;
+  }
   const routes: RouteNode[] = [];
+  const routeIds = new Set<string>();
   const addRoute = (context: FileContext, method: string, rawPath: string, at: number) => {
     const path = normalizeRoutePath(rawPath);
     const name = `${method} ${path}`;
@@ -1014,8 +1030,10 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       entryPoint: true, inputs: [], sideEffects: ["network"],
       confidence: "resolved",
     };
-    if (!nodes.some((candidate) => candidate.id === node.id)) nodes.push(node);
-    routes.push({ node, method, path });
+    if (routeIds.has(node.id)) return;
+    routeIds.add(node.id);
+    nodes.push(node);
+    routes.push({ node, method, path, order: routes.length });
   };
   for (const context of contexts.values()) {
     let routeMatch: RegExpExecArray | null;
@@ -1066,7 +1084,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
   const nodesByFileAndName = new Map<string, GraphNode[]>();
   const methodsByName = new Map<string, GraphNode[]>();
   for (const node of nodes) {
-    const key = `${node.range.file}#${node.name}`;
+    const key = `${node.range.file}\u0000${node.name}`;
     const list = nodesByFileAndName.get(key) ?? [];
     list.push(node);
     nodesByFileAndName.set(key, list);
@@ -1076,6 +1094,65 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       methodsByName.set(node.name, methods);
     }
   }
+  const nodesByFile = new Map<string, GraphNode[]>();
+  const componentByName = new Map<string, GraphNode>();
+  for (const node of nodes) {
+    const list = nodesByFile.get(node.range.file) ?? [];
+    list.push(node);
+    nodesByFile.set(node.range.file, list);
+    if (node.kind === "component" && !componentByName.has(node.name)) {
+      componentByName.set(node.name, node);
+    }
+  }
+  // Route handler lookup by file + "METHOD /path", first wins.
+  const routeNodeByFileAndName = new Map<string, GraphNode>();
+  for (const route of routes) {
+    const key = `${route.node.range.file}\u0000${route.node.name}`;
+    if (!routeNodeByFileAndName.has(key)) {
+      routeNodeByFileAndName.set(key, route.node);
+    }
+  }
+  // HTTP route matching maps: first route per (key, method), plus
+  // first overall and first ALL, so a client call never scans the
+  // whole route list. Suffix maps cover baseURL splits both ways.
+  type RoutePick = Map<string, RouteNode>;
+  const routePick = (map: RoutePick, key: string, route: RouteNode) => {
+    for (const suffix of [route.method, "*"]) {
+      const full = `${key}\u0000${suffix}`;
+      if (!map.has(full)) map.set(full, route);
+    }
+  };
+  const routesByPath: RoutePick = new Map();
+  const routesByKey: RoutePick = new Map();
+  const routesByPathSuffix: RoutePick = new Map();
+  const routesByKeySuffix: RoutePick = new Map();
+  const suffixesOf = (path: string): string[] => {
+    const out: string[] = [];
+    for (let i = 1; i < path.length; i++) {
+      if (path[i] === "/") out.push(path.slice(i));
+    }
+    return out;
+  };
+  for (const route of routes) {
+    routePick(routesByPath, route.path, route);
+    routePick(routesByKey, routeKey(route.path), route);
+    for (const suffix of suffixesOf(route.path)) {
+      routePick(routesByPathSuffix, suffix, route);
+    }
+    for (const suffix of suffixesOf(routeKey(route.path))) {
+      routePick(routesByKeySuffix, suffix, route);
+    }
+  }
+  const pickRoute = (
+    map: RoutePick, key: string, method: string | undefined,
+  ): RouteNode | undefined => {
+    if (!method) return map.get(`${key}\u0000*`);
+    const exact = map.get(`${key}\u0000${method}`);
+    const all = map.get(`${key}\u0000ALL`);
+    if (!exact) return all;
+    if (!all) return exact;
+    return exact.order <= all.order ? exact : all;
+  };
   const importsByFile = new Map<string, Map<string, ImportInfo>>();
   const reexportsByFile = new Map<string, Map<string, ImportInfo>>();
   for (const context of contexts.values()) {
@@ -1105,7 +1182,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
   ): GraphNode | undefined => {
     if (depth > 5) return undefined;
     if (original === "default") {
-      const inFile = nodes.filter((node) => node.range.file === file);
+      const inFile = nodesByFile.get(file) ?? [];
       return inFile.find((node) => node.defaultExport)
         ?? inFile.find((node) => node.kind === "component")
         ?? pickCandidate(
@@ -1113,7 +1190,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
           callLine);
     }
     const direct = pickCandidate(
-      nodesByFileAndName.get(`${file}#${original}`), callLine);
+      nodesByFileAndName.get(`${file}\u0000${original}`), callLine);
     if (direct) return direct;
     const reexport = reexportsByFile.get(file)?.get(original);
     if (reexport) {
@@ -1131,7 +1208,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     const imports = importsByFile.get(context.file.path) ?? new Map();
     for (const block of context.blocks) {
       for (const input of block.node.inputs) {
-        const bareName = input.typeText.trim().match(/^([A-Za-z_$][\w$]*)/)?.[1];
+        const bareName = input.typeText.trim().match(/^([\p{L}_$][\p{L}\p{N}_$]*)/u)?.[1];
         const preferred = [context.file.path];
         if (bareName && imports.has(bareName)) {
           preferred.push(imports.get(bareName)?.file as string);
@@ -1147,16 +1224,42 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
   const calledIds = new Set<string>();
   const externalTargetIds = new Set<string>();
 
-  // Smallest block in a file whose range contains a line.
-  const enclosingBlock = (context: FileContext, line: number): FoundBlock | undefined =>
-    context.blocks
-      .filter((block) =>
-        block.node.kind !== "component"
-        && line >= block.node.range.startLine && line <= block.node.range.endLine)
-      .sort((a, b) =>
-        (a.node.range.endLine - a.node.range.startLine)
-        - (b.node.range.endLine - b.node.range.startLine))[0]
-    ?? context.blocks.find((block) => block.node.kind === "component");
+  // Smallest block in a file whose range contains a line. Built
+  // once per file as a line -> block map (smallest ranges claim
+  // their lines first, union-find skips claimed lines), so 5k HTTP
+  // calls in one file do not each rescan 10k blocks.
+  const enclosingCache = new Map<FileContext, Array<FoundBlock | undefined>>();
+  const enclosingBlock = (context: FileContext, line: number): FoundBlock | undefined => {
+    let byLine = enclosingCache.get(context);
+    if (!byLine) {
+      const maxLine = context.offsets.length;
+      byLine = new Array<FoundBlock | undefined>(maxLine + 2);
+      const parent = Array.from({ length: maxLine + 3 }, (_unused, i) => i);
+      const find = (x: number): number => {
+        let root = x;
+        while (parent[root] !== root) root = parent[root];
+        while (parent[x] !== root) { const next = parent[x]; parent[x] = root; x = next; }
+        return root;
+      };
+      const sorted = context.blocks
+        .filter((block) => block.node.kind !== "component")
+        .sort((a, b) =>
+          (a.node.range.endLine - a.node.range.startLine)
+          - (b.node.range.endLine - b.node.range.startLine));
+      for (const block of sorted) {
+        const end = Math.min(block.node.range.endLine, maxLine);
+        let at = find(Math.max(1, block.node.range.startLine));
+        while (at <= end) {
+          byLine[at] = block;
+          parent[at] = at + 1; // claimed; skip next time
+          at = find(at);
+        }
+      }
+      enclosingCache.set(context, byLine);
+    }
+    return byLine[line]
+      ?? context.blocks.find((block) => block.node.kind === "component");
+  };
 
   const externalNode = (context: FileContext, line: number): GraphNode => {
     const externalId = `${context.file.path}#external:${line}`;
@@ -1180,7 +1283,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     // Resolve a plain name called in this file.
     const resolveName = (name: string, callLine?: number): GraphNode | undefined => {
       const local = pickCandidate(
-        nodesByFileAndName.get(`${file.path}#${name}`), callLine);
+        nodesByFileAndName.get(`${file.path}\u0000${name}`), callLine);
       if (local) return local;
       const imported = imports.get(name);
       if (imported && imported.original !== "*") {
@@ -1193,16 +1296,16 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     // auth.logout() and repo.get() resolve to real nodes.
     const storeVars = new Map<string, string>(); // var -> store file
     for (const assignment of masked.matchAll(
-      /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(use[A-Z][\w$]*Store)\s*\(/g)) {
+      /(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*(use[A-Z][\w$]*Store)\s*\(/gu)) {
       const storeImport = imports.get(assignment[2]);
       if (storeImport) storeVars.set(assignment[1], storeImport.file);
-      else if (nodesByFileAndName.has(`${file.path}#${assignment[2]}`)) {
+      else if (nodesByFileAndName.has(`${file.path}\u0000${assignment[2]}`)) {
         storeVars.set(assignment[1], file.path);
       }
     }
     const classVars = new Map<string, { className: string; file: string }>();
     for (const assignment of masked.matchAll(
-      /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*new\s+([A-Za-z_$][\w$]*)\s*\(/g)) {
+      /(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*(?::[^=]+)?=\s*new\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*\(/gu)) {
       const classImport = imports.get(assignment[2]);
       classVars.set(assignment[1], {
         className: assignment[2],
@@ -1222,10 +1325,10 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         return undefined;
       }
       const inFile = (targetFile: string) =>
-        pickCandidate(nodesByFileAndName.get(`${targetFile}#${method}`), callLine);
+        pickCandidate(nodesByFileAndName.get(`${targetFile}\u0000${method}`), callLine);
       if (root === "this") {
         const owner = block.node.ownerName;
-        const candidates = (nodesByFileAndName.get(`${file.path}#${method}`) ?? [])
+        const candidates = (nodesByFileAndName.get(`${file.path}\u0000${method}`) ?? [])
           .filter((node) => !owner || node.ownerName === owner);
         const node = pickCandidate(candidates, callLine);
         return node ? { node, confidence: "resolved" } : undefined;
@@ -1242,7 +1345,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       if (classVars.has(receiver)) {
         const { className, file: classFile } = classVars.get(receiver) as
           { className: string; file: string };
-        const candidates = (nodesByFileAndName.get(`${classFile}#${method}`) ?? [])
+        const candidates = (nodesByFileAndName.get(`${classFile}\u0000${method}`) ?? [])
           .filter((node) => node.ownerName === className
             || node.ownerName === imports.get(className)?.original);
         const node = pickCandidate(candidates, callLine);
@@ -1257,7 +1360,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         return undefined;
       }
       // Local object literal: const api = { list() {} }; api.list()
-      const localObject = (nodesByFileAndName.get(`${file.path}#${method}`) ?? [])
+      const localObject = (nodesByFileAndName.get(`${file.path}\u0000${method}`) ?? [])
         .filter((node) => node.ownerName === receiver);
       if (localObject.length > 0) {
         const node = pickCandidate(localObject, callLine);
@@ -1278,13 +1381,13 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       const lineOf = (at: number) => lineAtOffset(offsets, block.bodyOffset + at);
       // Names declared as plain variables in the body shadow imports.
       const localVars = new Set<string>();
-      for (const decl of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g)) {
+      for (const decl of body.matchAll(/\b(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu)) {
         localVars.add(decl[1]);
       }
 
       // Member calls first: a.b.c(), ns.helper(), this.save()
       const memberPattern =
-        /([A-Za-z_$][\w$]*|this)((?:\s*(?:\?\.)?\.\s*[A-Za-z_$][\w$]*)+)/g;
+        /(?<![\p{L}\p{N}_$])(?<!(?<!\.\.)\.)([\p{L}_$][\p{L}\p{N}_$]*|this)((?:\s*(?:\?\.)?\.\s*[\p{L}_$][\p{L}\p{N}_$]*)+)/gu;
       let memberMatch: RegExpExecArray | null;
       while ((memberMatch = memberPattern.exec(body)) !== null) {
         const parts = [memberMatch[1],
@@ -1304,7 +1407,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       }
 
       // Plain calls: helper(), helper<T>(), await helper()
-      const callPattern = /([A-Za-z_$][\w$]*)(?=\s*(?:\(|<))/g;
+      const callPattern = /(?<![\p{L}\p{N}_$])([\p{L}_$][\p{L}\p{N}_$]*)(?=\s*(?:\(|<))/gu;
       let callMatch: RegExpExecArray | null;
       while ((callMatch = callPattern.exec(body)) !== null) {
         const calleeName = callMatch[1];
@@ -1366,7 +1469,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
 
       // Callback references: items.map(helper), setInterval(tick, 50)
       const callbackPattern =
-        /(?:\.(?:map|filter|forEach|find|findIndex|some|every|reduce|sort|then|catch)|\b(?:setTimeout|setInterval|requestAnimationFrame|queueMicrotask|addEventListener))\s*\(\s*(?:'[^']*'|"[^"]*"\s*,\s*)?([A-Za-z_$][\w$]*)\s*[,)]/g;
+        /(?:\.(?:map|filter|forEach|find|findIndex|some|every|reduce|sort|then|catch)|\b(?:setTimeout|setInterval|requestAnimationFrame|queueMicrotask|addEventListener))\s*\(\s*(?:'[^']*'|"[^"]*"\s*,\s*)?([\p{L}_$][\p{L}\p{N}_$]*)\s*[,)]/gu;
       let callbackMatch: RegExpExecArray | null;
       const maskedBody = body;
       while ((callbackMatch = callbackPattern.exec(maskedBody)) !== null) {
@@ -1401,8 +1504,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
           }
         } else {
           target = resolveName(componentName, lineOf(jsxMatch.index))
-            ?? nodes.find((node) =>
-              node.kind === "component" && node.name === componentName);
+            ?? componentByName.get(componentName);
         }
         if (target && target.id !== block.node.id
           && (target.kind === "component" || target.kind === "function")) {
@@ -1419,15 +1521,14 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     while ((routeMatch = ROUTE_PATTERN.exec(script)) !== null) {
       if (insideSpans(spans, routeMatch.index)) continue;
       const name = `${routeMatch[1].toUpperCase()} ${normalizeRoutePath(routeMatch[2])}`;
-      const routeNode = nodes.find((node) =>
-        node.kind === "route" && node.range.file === file.path && node.name === name);
+      const routeNode = routeNodeByFileAndName.get(`${file.path}\u0000${name}`);
       if (!routeNode) continue;
       const rest = script.slice(
         routeMatch.index + routeMatch[0].length,
         routeMatch.index + routeMatch[0].length + 200);
       const handlerName = rest.match(
-        /^\s*,\s*(?:async\s*)?([A-Za-z_$][\w$]*)\s*[,)]/)?.[1]
-        ?? rest.match(/^\s*,\s*(?:async\s*)?([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\s*[,)]/)
+        /^\s*,\s*(?:async\s*)?([\p{L}_$][\p{L}\p{N}_$]*)\s*[,)]/u)?.[1]
+        ?? rest.match(/^\s*,\s*(?:async\s*)?([\p{L}_$][\p{L}\p{N}_$]*)\.([\p{L}_$][\p{L}\p{N}_$]*)\s*[,)]/u)
           ?.slice(1).join(".");
       if (!handlerName || ["req", "res", "next"].includes(handlerName)) continue;
       let handler: GraphNode | undefined;
@@ -1436,7 +1537,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         const rootImport = imports.get(root);
         if (rootImport) {
           handler = pickCandidate(
-            nodesByFileAndName.get(`${rootImport.file}#${method}`));
+            nodesByFileAndName.get(`${rootImport.file}\u0000${method}`));
         }
       } else {
         handler = resolveName(handlerName, lineAtOffset(offsets, routeMatch.index));
@@ -1485,16 +1586,30 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       if (!owner.node.sideEffects.includes("network")) {
         owner.node.sideEffects.push("network");
       }
-      const sameMethod = (route: RouteNode) =>
-        !call.method || route.method === call.method || route.method === "ALL";
-      const exact = routes.find((route) =>
-        route.path === call.path && sameMethod(route) && call.method);
-      const paramMatch = routes.find((route) =>
-        sameMethod(route) && routeKey(route.path) === routeKey(call.path));
-      const suffix = routes.find((route) =>
-        sameMethod(route)
-        && (pathSuffixMatch(route.path, call.path)
-          || pathSuffixMatch(routeKey(route.path), routeKey(call.path))));
+      const exact = call.method
+        ? pickRoute(routesByPath, call.path, call.method) : undefined;
+      const paramMatch = exact
+        ?? pickRoute(routesByKey, routeKey(call.path), call.method);
+      let suffix: RouteNode | undefined;
+      if (!paramMatch) {
+        // Route longer than the call (call path is its suffix), or
+        // call longer (a route path is the call's suffix); both
+        // for the raw path and the parameter-erased key. Earliest
+        // registered candidate wins, as the old linear scan did.
+        const candidates: RouteNode[] = [];
+        const addCandidate = (route: RouteNode | undefined) => {
+          if (route && !candidates.includes(route)) candidates.push(route);
+        };
+        addCandidate(pickRoute(routesByPathSuffix, call.path, call.method));
+        addCandidate(pickRoute(routesByKeySuffix, routeKey(call.path), call.method));
+        for (const part of suffixesOf(call.path)) {
+          addCandidate(pickRoute(routesByPath, part, call.method));
+        }
+        for (const part of suffixesOf(routeKey(call.path))) {
+          addCandidate(pickRoute(routesByKey, part, call.method));
+        }
+        suffix = candidates.sort((a, b) => a.order - b.order)[0];
+      }
       const target = exact ?? paramMatch ?? suffix;
       if (!target) continue;
       calledIds.add(target.node.id);
@@ -1539,11 +1654,11 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
             const storeFile = storeVars.get(objectName);
             if (storeFile) {
               target = pickCandidate(
-                nodesByFileAndName.get(`${storeFile}#${memberName}`));
+                nodesByFileAndName.get(`${storeFile}\u0000${memberName}`));
             }
           } else {
             target = pickCandidate(
-              nodesByFileAndName.get(`${file.path}#${expression}`));
+              nodesByFileAndName.get(`${file.path}\u0000${expression}`));
           }
           if (!target) continue;
           const line = lineAtOffset(
@@ -1562,7 +1677,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
           const imported = resolveName(name);
           const target = imported?.kind === "component"
             ? imported
-            : nodes.find((node) => node.kind === "component" && node.name === name);
+            : componentByName.get(name);
           if (!target) continue;
           calledIds.add(target.id);
           addWire(component.node.id, target.id,
@@ -1599,10 +1714,26 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
 function isCallAt(masked: string, at: number): boolean {
   if (masked[at] === "(") return true;
   if (masked[at] !== "<") return false;
-  const close = matchingBracketMasked(masked, at);
+  // Bounded scan: a<b<c<... comparison chains must not rescan to
+  // EOF for every identifier. Real generic argument lists fit.
+  let depth = 0;
+  let close = -1;
+  const limit = Math.min(masked.length, at + 4096);
+  for (let i = at; i < limit; i++) {
+    if (masked.startsWith("=>", i)) { i++; continue; }
+    if (masked[i] === "<") {
+      depth++;
+      if (depth > 32) return false; // comparison chain, not generics
+    }
+    else if (masked[i] === ">") {
+      depth--;
+      if (depth === 0) { close = i; break; }
+    }
+  }
+  if (close === -1) return false;
   const after = skipSpace(masked, close + 1);
   if (masked[after] !== "(") return false;
   const inner = masked.slice(at + 1, close);
-  return /^[A-Za-z_$'"{\[(\s]/.test(inner)
+  return /^[\p{L}_$'"{\[(\s]/u.test(inner)
     && !/[+\-*/%!?]/.test(inner.replace(/=>/g, ""));
 }

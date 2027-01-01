@@ -6,6 +6,7 @@
 import vm from "node:vm";
 import type { GraphIndex, NodeRunResult, ProbeResult } from "./types.js";
 import { scriptSourceOf, type SourceFile } from "./indexer.ts";
+import { transformJsx } from "./jsx.ts";
 import {
   consumeType, insideSpans, maskNonCode, matchingBracket,
   matchingOpenBracket, nonCodeSpans, skipQuotedAt, skipSpace, spanAt,
@@ -15,7 +16,25 @@ import {
 export { consumeType };
 
 // Turn a typed mock value from the form into a real value.
-export function parseMockValue(raw: string, typeText: string): unknown {
+export function parseMockValue(
+  raw: string, typeText: string, depth = 0,
+): unknown {
+  // Array<Array<Array<...>>> nested tens of thousands deep: stop
+  // unwrapping and hand back the raw text instead of recursing
+  // until the stack gives out.
+  if (depth > 100) return raw.trim();
+  // Absurd type text: bracket-matching it level by level is
+  // quadratic. JSON-shaped input still parses; anything else is
+  // the raw text, which is what the scalar fallthrough would do.
+  if (typeText.length > 10000) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      try { return JSON.parse(trimmed); } catch { return trimmed; }
+    }
+    const bare = trimmed.replace(/^['"]|['"]$/g, "");
+    return /^Array\s*</.test(typeText.trim()) || typeText.trim().endsWith("[]")
+      ? [bare] : bare;
+  }
   const text = raw.trim();
   const type = typeText.trim();
   // Union: a literal member wins, then a member whose kind matches
@@ -41,7 +60,7 @@ export function parseMockValue(raw: string, typeText: string): unknown {
     }
     const picked = union.find((part) => part !== "null" && part !== "undefined")
       ?? union[0];
-    return parseMockValue(raw, picked);
+    return parseMockValue(raw, picked, depth + 1);
   }
   if (type === "boolean") return text === "true";
   if (type === "Date") {
@@ -63,22 +82,22 @@ export function parseMockValue(raw: string, typeText: string): unknown {
     const open = type.indexOf("<");
     const inner = type.slice(open + 1, matchingBracket(type, open));
     const args = splitTopLevel(inner, ",").map((part) => part.trim());
-    const parsed = parseMockValue(raw, "unknown");
+    const parsed = parseMockValue(raw, "unknown", depth + 1);
     if (collection[1].includes("Set")) {
       const items = Array.isArray(parsed) ? parsed : [parsed];
       return new Set(items.map((item) =>
-        reviveValue(item, args[0] ?? "unknown")));
+        reviveValue(item, args[0] ?? "unknown", depth + 1)));
     }
     if (Array.isArray(parsed)) {
       return new Map(parsed.map((entry) => Array.isArray(entry)
-        ? [reviveValue(entry[0], args[0] ?? "unknown"),
-           reviveValue(entry[1], args[1] ?? "unknown")]
+        ? [reviveValue(entry[0], args[0] ?? "unknown", depth + 1),
+           reviveValue(entry[1], args[1] ?? "unknown", depth + 1)]
         : [entry, undefined]));
     }
     if (parsed && typeof parsed === "object") {
       return new Map(Object.entries(parsed).map(([key, value]) =>
-        [reviveValue(key, args[0] ?? "unknown"),
-         reviveValue(value, args[1] ?? "unknown")]));
+        [reviveValue(key, args[0] ?? "unknown", depth + 1),
+         reviveValue(value, args[1] ?? "unknown", depth + 1)]));
     }
     return new Map();
   }
@@ -90,7 +109,7 @@ export function parseMockValue(raw: string, typeText: string): unknown {
     }
     try {
       // Allow [red, teal] shorthand by quoting bare words.
-      const jsonish = text.replace(/([A-Za-z_$][\w$]*)/g, (word) =>
+      const jsonish = text.replace(/([\p{L}_$][\p{L}\p{N}_$]*)/gu, (word) =>
         ["true", "false", "null"].includes(word) ? word : `"${word}"`);
       return JSON.parse(jsonish);
     } catch {
@@ -101,34 +120,148 @@ export function parseMockValue(raw: string, typeText: string): unknown {
   // A bare value for an array type means a one-element array,
   // so typing cat! into a string[] field probes with ["cat!"].
   if (type.endsWith("[]")) {
-    return [parseMockValue(single, type.slice(0, -2))];
+    return [parseMockValue(single, type.slice(0, -2), depth + 1)];
   }
   const arrayOf = type.match(/^(?:Array|ReadonlyArray)\s*</);
   if (arrayOf) {
     const open = type.indexOf("<");
     const inner = type.slice(open + 1, matchingBracket(type, open)).trim();
-    return [parseMockValue(single, inner)];
+    return [parseMockValue(single, inner, depth + 1)];
   }
   return single;
 }
 
 // Revive one JSON value toward its declared type (Date strings in
 // a Map/Set, numbers typed as text, and so on).
-function reviveValue(value: unknown, typeText: string): unknown {
-  if (typeof value === "string") return parseMockValue(value, typeText);
+function reviveValue(
+  value: unknown, typeText: string, depth = 0,
+): unknown {
+  if (typeof value === "string") return parseMockValue(value, typeText, depth);
   return value;
 }
 
 // Short readable text for a value, capped so cards stay readable.
+// Bounded before any stringify: huge arrays/objects/strings are
+// sampled, never serialized whole, and hostile toString/toJSON/
+// getters/proxies cannot throw or balloon the result. (A getter
+// that loops forever is the worker's problem, not this function's.)
 export function valueText(value: unknown): string {
-  if (value === undefined) return "undefined";
   let text: string;
   try {
-    text = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
+    text = boundedText(value, 0, new Set());
   } catch {
-    text = String(value);
+    text = "[unreadable value]";
   }
   return text.length > 120 ? `${text.slice(0, 117)}...` : text;
+}
+
+const VALUE_TEXT = { maxDepth: 4, maxItems: 20, maxString: 200 };
+
+function boundedText(value: unknown, depth: number, seen: Set<unknown>): string {
+  if (value === undefined) return "undefined";
+  if (value === null) return "null";
+  const kind = typeof value;
+  if (kind === "string") {
+    const text = value as string;
+    return depth === 0
+      ? text.slice(0, VALUE_TEXT.maxString)
+      : JSON.stringify(text.slice(0, VALUE_TEXT.maxString));
+  }
+  if (kind === "number" || kind === "boolean" || kind === "bigint") {
+    return String(value);
+  }
+  if (kind === "symbol") return "[symbol]";
+  if (kind === "function") {
+    try {
+      const name = (value as { name?: unknown }).name;
+      return `[function ${typeof name === "string" && name ? name.slice(0, 60) : "anonymous"}]`;
+    } catch {
+      return "[function]";
+    }
+  }
+  if (seen.has(value)) return '"[circular]"';
+  if (depth >= VALUE_TEXT.maxDepth) return Array.isArray(value) ? "[...]" : "{...}";
+  seen.add(value);
+  try {
+    if (value instanceof Date) {
+      try { return JSON.stringify(value.toISOString()); }
+      catch { return '"[invalid date]"'; }
+    }
+    if (Array.isArray(value)) {
+      let length = 0;
+      try { length = value.length; } catch { return "[unreadable array]"; }
+      const parts: string[] = [];
+      const shown = Math.min(length, VALUE_TEXT.maxItems);
+      for (let i = 0; i < shown; i++) {
+        try { parts.push(boundedText(value[i], depth + 1, seen)); }
+        catch { parts.push('"[throws]"'); }
+      }
+      if (length > shown) parts.push(`... ${length - shown} more`);
+      return `[${parts.join(",")}]`;
+    }
+    if (value instanceof Map || value instanceof Set) {
+      const label = value instanceof Map ? "Map" : "Set";
+      const parts: string[] = [];
+      try {
+        for (const entry of value as Iterable<unknown>) {
+          if (parts.length >= VALUE_TEXT.maxItems) { parts.push("..."); break; }
+          parts.push(boundedText(entry, depth + 1, seen));
+        }
+        return `${label}(${value.size})[${parts.join(",")}]`;
+      } catch {
+        return `${label}[unreadable]`;
+      }
+    }
+    // Plain object: sample own enumerable keys without building a
+    // key array for a million-key object, and never call toJSON.
+    const parts: string[] = [];
+    let sampled = 0;
+    try {
+      for (const key in value as Record<string, unknown>) {
+        if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+        if (sampled >= VALUE_TEXT.maxItems) { parts.push("..."); break; }
+        sampled++;
+        let rendered: string;
+        try {
+          rendered = boundedText(
+            (value as Record<string, unknown>)[key], depth + 1, seen);
+        } catch {
+          rendered = '"[throws]"';
+        }
+        parts.push(`${JSON.stringify(key.slice(0, 80))}:${rendered}`);
+      }
+    } catch {
+      return "[unreadable object]";
+    }
+    return `{${parts.join(",")}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+// Error text that cannot throw: a thrown object with a hostile
+// toString/message getter still reports something honest.
+export function errorText(error: unknown): string {
+  try {
+    if (error instanceof Error
+      || (error !== null && typeof error === "object"
+        && "message" in error)) {
+      // vm-realm errors fail instanceof; read message/name safely.
+      const record = error as { message?: unknown; name?: unknown };
+      const message = record.message;
+      if (typeof message === "string" && message) {
+        const name = record.name;
+        return (typeof name === "string" && name && name !== "Error"
+          ? `${name}: ${message}` : message).slice(0, 500);
+      }
+      const name = record.name;
+      return typeof name === "string" && name ? name : "Error";
+    }
+    if (typeof error === "string") return error.slice(0, 500);
+    return valueText(error);
+  } catch {
+    return "[unreadable error]";
+  }
 }
 
 // Strip TypeScript types so vm can run the source.
@@ -166,7 +299,7 @@ function guardedReplace(
 // and heritage are skipped with bracket matching, not [^>]*.
 function stripTypeDeclarations(source: string): string {
   let code = removeSpans(source,
-    /(?:^|\n|;)[ \t]*(?:export\s+)?(?:declare\s+)?interface\s+[A-Za-z_$][\w$]*/g,
+    /(?:^|\n|;)[ \t]*(?:export\s+)?(?:declare\s+)?interface\s+[\p{L}_$][\p{L}\p{N}_$]*/gu,
     (text, match) => {
       let at = skipSpace(text, match.index + match[0].length);
       if (text[at] === "<") at = matchingBracket(text, at) + 1;
@@ -184,7 +317,7 @@ function stripTypeDeclarations(source: string): string {
       return match.index;
     });
   code = removeSpans(code,
-    /(?:^|\n|;)[ \t]*(?:export\s+)?(?:declare\s+)?type\s+[A-Za-z_$][\w$]*/g,
+    /(?:^|\n|;)[ \t]*(?:export\s+)?(?:declare\s+)?type\s+[\p{L}_$][\p{L}\p{N}_$]*/gu,
     (text, match) => {
       let at = skipSpace(text, match.index + match[0].length);
       if (text[at] === "<") at = skipSpace(text, matchingBracket(text, at) + 1);
@@ -264,7 +397,7 @@ function stripVariableAnnotations(source: string): string {
       if (source[at] === "{" || source[at] === "[") {
         at = matchingBracket(source, at) + 1;
       } else {
-        const ident = source.slice(at).match(/^[A-Za-z_$][\w$]*/);
+        const ident = source.slice(at).match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
         if (!ident) break;
         at += ident[0].length;
       }
@@ -360,7 +493,7 @@ function stripParameterAnnotations(rawSource: string): string {
   const tops = bracketStackTops(source);
   let result = "";
   let last = 0;
-  const pattern = /([(,]\s*(?:\.\.\.\s*)?(?:(?:private|public|protected|readonly|override)\s+)*[A-Za-z_$][\w$]*)\??\s*:/g;
+  const pattern = /([(,]\s*(?:\.\.\.\s*)?(?:(?:private|public|protected|readonly|override)\s+)*[\p{L}_$][\p{L}\p{N}_$]*)\??\s*:/gu;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(source)) !== null) {
     if (insideSpans(spans, match.index)) continue;
@@ -373,7 +506,7 @@ function stripParameterAnnotations(rawSource: string): string {
     // The token after the type must end a parameter.
     const after = skipSpace(source, typeEnd);
     if (!",)=".includes(source[after] ?? "")) continue;
-    const paramName = match[1].match(/([A-Za-z_$][\w$]*)$/)?.[1];
+    const paramName = match[1].match(/([\p{L}_$][\p{L}\p{N}_$]*)$/u)?.[1];
     if (paramName === "this") {
       // The this parameter is type-only: drop it and its comma.
       let end = after;
@@ -476,7 +609,7 @@ function isParameterListClose(
     while (nameEnd >= 0 && /\s/.test(masked[nameEnd])) nameEnd--;
   }
   const nameMatch = masked.slice(Math.max(0, nameEnd - 60), nameEnd + 1)
-    .match(/([A-Za-z_$][\w$]*|#[A-Za-z_$][\w$]*)$/);
+    .match(/([\p{L}_$][\p{L}\p{N}_$]*|#[\p{L}_$][\p{L}\p{N}_$]*)$/u);
   if (!nameMatch) {
     // Anonymous: export default function(): T {, get(): T handled
     // by name above; a bare (): T { is not valid code anyway.
@@ -488,7 +621,7 @@ function isParameterListClose(
   const prevChar = masked[prev] ?? "";
   if (prevChar === "" || "{,;}".includes(prevChar)) return true;
   const prevWord = masked.slice(Math.max(0, prev - 30), prev + 1)
-    .match(/([A-Za-z_$][\w$]*|\*)$/)?.[1];
+    .match(/([\p{L}_$][\p{L}\p{N}_$]*|\*)$/u)?.[1];
   return prevWord !== undefined && [
     "function", "async", "static", "get", "set", "public", "private",
     "protected", "abstract", "override", "export", "default", "*",
@@ -526,7 +659,7 @@ function stripGenericArguments(source: string): string {
   const spans = nonCodeSpans(source);
   let result = "";
   let last = 0;
-  const pattern = /([A-Za-z_$][\w$]*)\s*</g;
+  const pattern = /([\p{L}_$][\p{L}\p{N}_$]*)\s*</gu;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(source)) !== null) {
     if (insideSpans(spans, match.index)) continue;
@@ -569,7 +702,7 @@ function stripClassFields(source: string): string {
   const spans = nonCodeSpans(source);
   const masked = maskNonCode(source);
   const edits: Array<{ start: number; end: number }> = [];
-  const classPattern = /\bclass\s+(?:[A-Za-z_$][\w$]*)?/g;
+  const classPattern = /\bclass\s+(?:[\p{L}_$][\p{L}\p{N}_$]*)?/gu;
   let match: RegExpExecArray | null;
   while ((match = classPattern.exec(source)) !== null) {
     if (insideSpans(spans, match.index)) continue;
@@ -615,7 +748,7 @@ function stripClassFields(source: string): string {
           continue;
         }
       }
-      const name = source.slice(i).match(/^(#[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)/);
+      const name = source.slice(i).match(/^(#[\p{L}_$][\p{L}\p{N}_$]*|[\p{L}_$][\p{L}\p{N}_$]*)/u);
       if (!name) {
         i++;
         continue;
@@ -738,7 +871,7 @@ function stripParameterProperties(source: string): string {
     const properties: string[] = [];
     for (const part of splitTopLevel(paramText, ",")) {
       const property = part.trim().match(
-        /^(?:(?:private|public|protected|readonly|override)\s+)+([A-Za-z_$][\w$]*)/);
+        /^(?:(?:private|public|protected|readonly|override)\s+)+([\p{L}_$][\p{L}\p{N}_$]*)/u);
       if (property) properties.push(property[1]);
     }
     if (properties.length === 0) continue;
@@ -807,7 +940,7 @@ export function stripTypes(source: string): string {
   // after a computed member still increment correctly.
   code = replaceSpans(
     code,
-    /(?:^|\n|;)([ \t]*)(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)\s*\{/g,
+    /(?:^|\n|;)([ \t]*)(?:export\s+)?(?:const\s+)?enum\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*\{/gu,
     (text, match) => {
       const open = match.index + match[0].length - 1;
       const close = matchingBracket(text, open);
@@ -815,7 +948,7 @@ export function stripTypes(source: string): string {
       const members: Array<{ name: string; value?: string }> = [];
       for (const part of splitTopLevel(body, ",")) {
         const entry = part.trim().match(
-          /^['"]?([A-Za-z_$][\w$]*)['"]?\s*(?:=\s*([\s\S]+))?$/);
+          /^['"]?([\p{L}_$][\p{L}\p{N}_$]*)['"]?\s*(?:=\s*([\s\S]+))?$/u);
         if (entry) members.push({ name: entry[1], value: entry[2]?.trim() });
       }
       const lead = match[0].startsWith("\n") ? "\n" : "";
@@ -846,7 +979,7 @@ export function stripTypes(source: string): string {
         if (member.value !== undefined) {
           // Earlier members are in scope as bare names in TS enums.
           const value = member.value.replace(
-            /\b([A-Za-z_$][\w$]*)\b/g,
+            /\b([\p{L}_$][\p{L}\p{N}_$]*)\b/gu,
             (word) => members.slice(0, index).some((m) => m.name === word)
               ? `__enum.${word}` : word);
           return `__enum.${member.name} = (${value});`;
@@ -868,7 +1001,7 @@ export function stripTypes(source: string): string {
   // Overload signatures: function f(x); with the implementation
   // following. A declaration ending in ; has no body to run.
   code = replaceSpans(code,
-    /\b(?:export\s+)?(?:async\s+)?function\s*\*?\s*[A-Za-z_$][\w$]*\s*(?:<[^<>]*>)?\s*\(/g,
+    /\b(?:export\s+)?(?:async\s+)?function\s*\*?\s*[\p{L}_$][\p{L}\p{N}_$]*\s*(?:<[^<>]*>)?\s*\(/gu,
     (text, match) => {
       const openParen = match.index + match[0].length - 1;
       const closeParen = matchingBracket(text, openParen);
@@ -879,7 +1012,7 @@ export function stripTypes(source: string): string {
   code = stripCasts(code);
   code = stripGenericArguments(code);
   // Class heritage: class X<T> extends Y implements A, B {
-  code = guardedReplace(code, /\bclass\s+([A-Za-z_$][\w$]*)\s*<[^>]*>/g,
+  code = guardedReplace(code, /\bclass\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*<[^>]*>/gu,
     (match) => `class ${match[1]}`);
   code = guardedReplace(code, /\babstract\s+(?=class\b)/g, () => "");
   code = removeSpans(code, /\bimplements\s+/g, (text, match) => {
@@ -901,10 +1034,10 @@ export function stripTypes(source: string): string {
   code = stripClassFields(code);
   // Non-null assertions: x!.y, foo()!, x!;
   code = guardedReplace(code,
-    /([A-Za-z_$][\w$]*|\)|\])!(?=[.\[(;,)\]}?:]|\s*$)/gm,
+    /([\p{L}_$][\p{L}\p{N}_$]*|\)|\])!(?=[.\[(;,)\]}?:]|\s*$)/gmu,
     (match) => match[1]);
   // Angle-bracket casts in .ts files: const x = <Type>value;
-  code = guardedReplace(code, /(=\s*)<[A-Za-z_$][\w$<>\[\]|& ,.]*>/g,
+  code = guardedReplace(code, /(=\s*)<[\p{L}_$][\w$<>\[\]|& ,.]*>/gu,
     (match) => match[1]);
   return code;
 }
@@ -914,7 +1047,7 @@ export function stripTypes(source: string): string {
 function parseBinding(part: string): [string, string] | null {
   const text = part.trim();
   if (!text || text.startsWith("type ")) return null;
-  const match = text.match(/^([A-Za-z_$][\w$]*|'[^']+'|"[^"]+")(?:\s+as\s+([A-Za-z_$][\w$]*))?$/);
+  const match = text.match(/^([\p{L}_$][\p{L}\p{N}_$]*|'[^']+'|"[^"]+")(?:\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*))?$/u);
   if (!match) return null;
   const sourceName = match[1].replace(/^['"]|['"]$/g, "");
   return [sourceName, match[2] ?? sourceName];
@@ -953,7 +1086,7 @@ export function transformModuleSyntax(
       const from = match[3];
       // Type-only imports load nothing. A lone "type" clause is a
       // default binding named type, which is valid and kept.
-      if (/^type\s+(?:\{|\*|[A-Za-z_$])/.test(clause.trim())) return match[1];
+      if (/^type\s+(?:\{|\*|[\p{L}_$])/u.test(clause.trim())) return match[1];
       const moduleName = `__mod${moduleCounter++}`;
       const lines = [`const ${moduleName} = ${requireCall(from)};`];
       let rest = clause.trim();
@@ -969,12 +1102,12 @@ export function transformModuleSyntax(
         }
         rest = rest.replace(/\{[\s\S]*\}/, "").replace(/,\s*$/, "").trim();
       }
-      const namespaceMatch = rest.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/);
+      const namespaceMatch = rest.match(/\*\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*)/u);
       if (namespaceMatch) {
         lines.push(`const ${namespaceMatch[1]} = ${moduleName};`);
         rest = rest.replace(namespaceMatch[0], "").replace(/,\s*$/, "").trim();
       }
-      const defaultMatch = rest.match(/^([A-Za-z_$][\w$]*)$/);
+      const defaultMatch = rest.match(/^([\p{L}_$][\p{L}\p{N}_$]*)$/u);
       if (defaultMatch) {
         // Default binding falls back to the module itself (CommonJS shape).
         lines.push(
@@ -988,7 +1121,7 @@ export function transformModuleSyntax(
     (match) => match[1]);
   // Re-export everything: export * from "x"; / export * as ns from "x";
   code = guardedReplace(code,
-    /(^|\n|;)[ \t]*export\s+\*(?:\s+as\s+([A-Za-z_$][\w$]*))?\s+from\s+['"`]([^'"`]+)['"`](?:\s+(?:with|assert)\s*\{[^}]*\})?\s*;?/gm,
+    /(^|\n|;)[ \t]*export\s+\*(?:\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*))?\s+from\s+['"`]([^'"`]+)['"`](?:\s+(?:with|assert)\s*\{[^}]*\})?\s*;?/gmu,
     (match) => match[1] + (match[2]
       ? `__exports.${match[2]} = ${requireCall(match[3])};`
       : `Object.assign(__exports, ${requireCall(match[3])});`));
@@ -1029,7 +1162,7 @@ export function transformModuleSyntax(
   {
     const spans = nonCodeSpans(code);
     for (const match of code.matchAll(
-      /(?:^|\n|;)[ \t]*export\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/gm)) {
+      /(?:^|\n|;)[ \t]*export\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|const|let|var|class)\s+([\p{L}_$][\p{L}\p{N}_$]*)/gmu)) {
       if (match.index !== undefined && insideSpans(spans, match.index)) continue;
       exportLines.push(
         `__defineExport(__exports, ${JSON.stringify(match[1])}, () => ${match[1]});`);
@@ -1246,12 +1379,13 @@ async function runProbeInner(
       `${entry.name} is a ${entry.kind} node, structure rather than a runnable chain. ${hint}` };
   }
 
+  const entryNode = entry;
   const results = new Map<string, NodeRunResult>();
   // Node lookup by file and name; duplicate names keep the first,
   // matching what registration can see from a bare binding name.
   const nodeByFileAndName = new Map<string, GraphIndex["nodes"][number]>();
   for (const node of index.nodes) {
-    const key = `${node.range.file}#${node.name}`;
+    const key = `${node.range.file}\u0000${node.name}`;
     if (!nodeByFileAndName.has(key)) nodeByFileAndName.set(key, node);
   }
   const fileByPath = new Map(files.map((file) => [file.path, file]));
@@ -1328,6 +1462,18 @@ async function runProbeInner(
     defineModel: () => ({ value: undefined }),
     withDefaults: (_props: unknown, defaults: unknown) => defaults ?? {},
     process: { cwd: () => "/probe-sandbox", env: {} },
+    // JSX element factory: components return plain element objects.
+    __jsx: (type: unknown, props: Record<string, unknown> | null,
+      ...children: unknown[]) => ({
+      type: typeof type === "function"
+        ? ((type as { name?: string }).name || "Component") : type,
+      props: {
+        ...(props ?? {}),
+        ...(children.length
+          ? { children: children.length === 1 ? children[0] : children }
+          : {}),
+      },
+    }),
     __lazyBinding: lazyBinding,
     __lazyDefault: lazyDefault,
     __defineExport: defineExport,
@@ -1336,7 +1482,8 @@ async function runProbeInner(
 
   // Wrap a function so calls record count, time, value, and errors.
   function instrument(nodeId: string, fn: (...args: unknown[]) => unknown) {
-    return (...args: unknown[]) => {
+    if ((fn as { __codecelotWrapped?: boolean }).__codecelotWrapped) return fn;
+    const wrapped = function (this: unknown, ...args: unknown[]) {
       const started = performance.now();
       const existing = results.get(nodeId) ?? {
         nodeId, status: "ok" as const, callCount: 0, selfMillis: 0,
@@ -1352,11 +1499,11 @@ async function runProbeInner(
       const recordError = (error: unknown) => {
         existing.selfMillis += performance.now() - started;
         existing.status = "error";
-        existing.errorText = error instanceof Error ? error.message : String(error);
+        existing.errorText = errorText(error);
         throw error;
       };
       try {
-        const value = fn(...args);
+        const value = fn.apply(this, args);
         if (value && typeof (value as Promise<unknown>).then === "function") {
           return (value as Promise<unknown>).then(recordOk, recordError);
         }
@@ -1365,6 +1512,8 @@ async function runProbeInner(
         return recordError(error);
       }
     };
+    (wrapped as { __codecelotWrapped?: boolean }).__codecelotWrapped = true;
+    return wrapped;
   }
 
   // Resolve a relative import to an indexed file path, if one exists.
@@ -1409,6 +1558,41 @@ async function runProbeInner(
       }
     }
     stubbedImports.push(source);
+    if (source === "react" || source === "react/jsx-runtime"
+      || source === "react-dom" || source === "react-dom/client") {
+      const createElement = (type: unknown, props: unknown,
+        ...children: unknown[]) =>
+        (sandbox.__jsx as (...args: unknown[]) => unknown)(
+          type, props, ...children);
+      const react = {
+        createElement, jsx: createElement, jsxs: createElement,
+        Fragment: "__fragment",
+        useState: (init: unknown) => [
+          typeof init === "function" ? (init as () => unknown)() : init,
+          () => {},
+        ],
+        useMemo: (fn: () => unknown) => fn(),
+        useCallback: (fn: unknown) => fn,
+        useRef: (value: unknown) => ({ current: value }),
+        useEffect: () => {}, useLayoutEffect: () => {},
+        useContext: () => ({}),
+        useReducer: (_reducer: unknown, init: unknown) => [init, () => {}],
+        useId: () => "probe-id",
+        useTransition: () => [false, (fn: () => void) => fn()],
+        useDeferredValue: (value: unknown) => value,
+        useSyncExternalStore: (_subscribe: unknown, get: () => unknown) => get(),
+        memo: (fn: unknown) => fn,
+        forwardRef: (fn: unknown) => fn,
+        createContext: (value: unknown) => ({
+          Provider: "__provider", Consumer: "__consumer",
+          _currentValue: value,
+        }),
+        Children: { map: (children: unknown, fn: (child: unknown) => unknown) =>
+          Array.isArray(children) ? children.map(fn) : fn(children) },
+        createRoot: () => ({ render: () => {}, unmount: () => {} }),
+      };
+      return { ...react, default: react } as Record<string, unknown>;
+    }
     return makeStub() as Record<string, unknown>;
   }
 
@@ -1441,7 +1625,10 @@ async function runProbeInner(
     const promise = (async (): Promise<ModuleRecord> => {
       const file = fileByPath.get(path);
       if (!file) return record;
-      const transformed = transformModuleSyntax(scriptSourceOf(file), path);
+      const rawSource = scriptSourceOf(file);
+      const jsxSource = /\.(tsx|jsx)$/.test(path)
+        ? transformJsx(rawSource) : rawSource;
+      const transformed = transformModuleSyntax(jsxSource, path);
       const code = stripTypes(transformed.code);
       const { exportLines, importSources } = transformed;
       const nextStack = new Set([...stack, path]);
@@ -1456,15 +1643,44 @@ async function runProbeInner(
 
       const maskedCode = maskNonCode(code);
       const names = [...maskedCode.matchAll(
-        /(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/g)]
-        .map((match) => match[1] ?? match[2]);
+        /(?:async\s+)?function\s+([\p{L}_$][\p{L}\p{N}_$]*)|const\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*(?:async\s*)?\(|class\s+([\p{L}_$][\p{L}\p{N}_$]*)|const\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*class\b/gu)]
+        .map((match) => match[1] ?? match[2] ?? match[3] ?? match[4]);
       const registerLines = [...new Set(names)].map((name) =>
         `try { __register(${JSON.stringify(name)}, ${name}); } catch {}`).join("\n");
       const moduleObject: { exports: Record<string, unknown> } =
         { exports: record.exports };
       const register = (name: string, value: unknown) => {
         if (typeof value !== "function") return;
-        const node = nodeByFileAndName.get(`${path}#${name}`);
+        const isClass = /^class[\s{]/.test(
+          Function.prototype.toString.call(value));
+        if (isClass) {
+          // Wrap prototype/static methods so this.method() calls
+          // inside the class record too, preserving `this`.
+          const cls = value as unknown as Record<string, unknown> & {
+            prototype: Record<string, unknown>;
+          };
+          for (const node of index.nodes) {
+            if (node.kind !== "method" || node.ownerName !== name
+              || node.range.file !== path || node.name === "constructor") {
+              continue;
+            }
+            for (const holder of [cls.prototype, cls]) {
+              const descriptor = Object.getOwnPropertyDescriptor(
+                holder, node.name);
+              if (descriptor && typeof descriptor.value === "function"
+                && descriptor.writable && descriptor.configurable) {
+                holder[node.name] = instrument(
+                  node.id, descriptor.value as (...a: unknown[]) => unknown);
+              }
+            }
+          }
+          if (name in record.exports) record.exports[name] = value;
+          else if (entryNode.ownerName === name && path === entryNode.range.file) {
+            record.exports[name] = value;
+          }
+          return;
+        }
+        const node = nodeByFileAndName.get(`${path}\u0000${name}`);
         const wrapped = node
           ? instrument(node.id, value as (...args: unknown[]) => unknown)
           : value;
@@ -1518,22 +1734,143 @@ async function runProbeInner(
     return promise;
   }
 
+  let entryNoteOuter = "";
   try {
     const entryModule = await withTimeout(
       loadModule(entry.range.file, new Set()),
       `loading ${entry.range.file}`);
-    // Entry function: a direct export, a method on an exported
-    // object, or a private binding registration published for us.
-    let entryFn = entryModule.exports[entry.name] as
+    // Entry function: a direct export, a class method (static, or
+    // instance on a freshly constructed object), a method on an
+    // exported object, or a private binding published for us.
+    // Own-property lookup only: an entry named constructor or
+    // toString must never resolve through Object.prototype.
+    let entryFn = (Object.prototype.hasOwnProperty.call(
+      entryModule.exports, entry.name)
+      ? entryModule.exports[entry.name] : undefined) as
       ((...args: unknown[]) => unknown) | undefined;
     let entryThis: unknown;
+    let entryNote = entryNoteOuter;
+    // Member lookup that stops before Object/Function.prototype,
+    // so inherited builtins never pose as the probed method.
+    const lookupMember = (holder: unknown, name: string):
+      { value?: unknown; getter?: boolean } | undefined => {
+      let current: unknown = holder;
+      while (current !== null && current !== undefined
+        && current !== Object.prototype
+        && current !== Function.prototype) {
+        const descriptor = Object.getOwnPropertyDescriptor(current, name);
+        if (descriptor) {
+          return descriptor.get
+            ? { getter: true }
+            : { value: descriptor.value };
+        }
+        current = Object.getPrototypeOf(current);
+      }
+      return undefined;
+    };
+    const entryFileText = fileByPath.get(entry.range.file)?.text ?? "";
+    const entryLineText = entryFileText
+      .split(/\r\n|\r|\n/)[entry.range.startLine - 1] ?? "";
+    const isPrivateMethod = entry.kind === "method"
+      && entryLineText.includes(`#${entry.name}`);
+    if (isPrivateMethod) {
+      return { entryNodeId, results: [...results.values()],
+        errorText: `${entry.name} is a #private method of ` +
+          `${entry.ownerName ?? "its class"}; #private members cannot ` +
+          "be called from outside the class. Probe a public method " +
+          "that uses it instead." };
+    }
+    if (typeof entryFn !== "function" && entry.kind === "method"
+      && entry.ownerName) {
+      const ownerExport = Object.prototype.hasOwnProperty.call(
+        entryModule.exports, entry.ownerName)
+        ? entryModule.exports[entry.ownerName] : undefined;
+      const defaultExport = entryModule.exports.default;
+      const cls = (typeof ownerExport === "function" ? ownerExport
+        : typeof defaultExport === "function"
+          && (entry.ownerName === "anonymous"
+            || (defaultExport as { name?: string }).name === entry.ownerName)
+          ? defaultExport : undefined) as
+        (new (...args: unknown[]) => Record<string, unknown>) | undefined;
+      if (cls) {
+        const staticMember = entry.name === "constructor"
+          ? undefined : lookupMember(cls, entry.name);
+        if (staticMember && typeof staticMember.value === "function") {
+          entryFn = instrument(
+            entry.id, staticMember.value as (...a: unknown[]) => unknown);
+          entryThis = cls;
+        } else if (staticMember?.getter) {
+          entryFn = instrument(entry.id,
+            () => (cls as unknown as Record<string, unknown>)[entry.name]);
+          entryThis = cls;
+        } else {
+          // Instance method (or the constructor node itself):
+          // construct with mocked constructor arguments from the
+          // constructor node's inputs, and say so in the result.
+          const ctorNode = index.nodes.find((node) =>
+            node.kind === "method" && node.name === "constructor"
+            && node.ownerName === entry.ownerName
+            && node.range.file === entry.range.file);
+          const mockedNames: string[] = [];
+          const ctorArgs = (ctorNode?.inputs ?? []).map((input) => {
+            if (input.hasDefault || input.optional) return undefined;
+            mockedNames.push(input.name);
+            if (input.mockTemplate !== undefined) {
+              return parseMockValue(input.mockTemplate, input.typeText);
+            }
+            const type = input.typeText.trim();
+            if (type === "number" || type === "bigint") return 1;
+            if (type === "string") return "";
+            if (type === "boolean") return false;
+            if (type.endsWith("[]") || type.startsWith("Array<")) return [];
+            if (type === "Date") return new Date(0);
+            return {};
+          });
+          let instance: Record<string, unknown>;
+          try {
+            instance = new cls(...ctorArgs);
+          } catch (error) {
+            return { entryNodeId, results: [...results.values()],
+              errorText: `Could not construct ${entry.ownerName} with ` +
+                `mocked constructor arguments` +
+                `${mockedNames.length ? ` (${mockedNames.join(", ")})` : ""}: ` +
+                `${errorText(error)}. Probe a function that creates ` +
+                "the instance instead." };
+          }
+          entryNoteOuter = entryNote = mockedNames.length
+            ? ` Instance of ${entry.ownerName} created with mocked ` +
+              `constructor arguments (${mockedNames.join(", ")}).`
+            : ` Instance of ${entry.ownerName} created for the probe.`;
+          if (entry.name === "constructor") {
+            entryFn = instrument(entry.id, () => instance);
+            entryThis = instance;
+          } else {
+            const member = lookupMember(instance, entry.name);
+            if (member && typeof member.value === "function") {
+              entryFn = instrument(
+                entry.id, member.value as (...a: unknown[]) => unknown);
+              entryThis = instance;
+            } else if (member?.getter) {
+              entryFn = instrument(entry.id, () => instance[entry.name]);
+              entryThis = instance;
+            }
+          }
+        }
+      }
+    }
     if (typeof entryFn !== "function" && entry.kind === "method") {
       for (const value of Object.values(entryModule.exports)) {
         if (value && typeof value === "object") {
-          const candidate = (value as Record<string, unknown>)[entry.name];
-          if (typeof candidate === "function") {
+          const member = lookupMember(value, entry.name);
+          if (member && typeof member.value === "function") {
             entryFn = instrument(
-              entry.id, candidate as (...args: unknown[]) => unknown);
+              entry.id, member.value as (...args: unknown[]) => unknown);
+            entryThis = value;
+            break;
+          }
+          if (member?.getter) {
+            const holder = value as Record<string, unknown>;
+            entryFn = instrument(entry.id, () => holder[entry.name]);
             entryThis = value;
             break;
           }
@@ -1542,7 +1879,8 @@ async function runProbeInner(
     }
     if (typeof entryFn !== "function") {
       const hint = entry.kind === "method"
-        ? " Methods on a class need an instance; probe a function that creates one, or export the object holding the method."
+        ? " The class or object holding it could not be loaded; " +
+          "export it, or probe a function that creates it."
         : "";
       return { entryNodeId, results: [...results.values()],
         errorText: `Could not load ${entry.name} from ${entry.range.file} in the probe sandbox.${hint}` };
@@ -1551,7 +1889,10 @@ async function runProbeInner(
     // optionals keep their declared behaviour instead of receiving
     // an empty string or a guessed zero.
     const args = entry.inputs.map((input) => {
-      const raw = rawInputs[input.name];
+      // Own property only: a parameter named constructor or
+      // __proto__ must not read Object.prototype members as input.
+      const raw = Object.prototype.hasOwnProperty.call(rawInputs, input.name)
+        ? rawInputs[input.name] : undefined;
       if (raw === undefined || raw.trim() === "") return undefined;
       return parseMockValue(raw, input.typeText);
     });
@@ -1580,22 +1921,22 @@ async function runProbeInner(
     }
     returned = await withTimeout(
       Promise.resolve(returned), `running ${entry.name}`);
-    const note = stubbedImports.length
+    const note = entryNote + (stubbedImports.length
       ? ` Stubbed imports: ${[...new Set(stubbedImports)].join(", ")}.`
-      : "";
+      : "");
     return {
       entryNodeId,
       results: [...results.values()],
       returnText: valueText(returned) + note,
     };
   } catch (error) {
-    const note = stubbedImports.length
+    const note = entryNoteOuter + (stubbedImports.length
       ? ` Stubbed imports: ${[...new Set(stubbedImports)].join(", ")}.`
-      : "";
+      : "");
     return {
       entryNodeId,
       results: [...results.values()],
-      errorText: (error instanceof Error ? error.message : String(error)) + note,
+      errorText: errorText(error) + note,
     };
   } finally {
     probeDone = true;
