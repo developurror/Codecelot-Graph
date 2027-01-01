@@ -75,12 +75,38 @@
             "type": "string"
           },
           "description": "Container path prefix to workspace path prefix for attach mode, for example {\"/app\": \"server\"}. Suffix matching covers most layouts without this."
+        },
+        "codecelotGraph.liveRunSource": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "package",
+            "compose",
+            "command"
+          ],
+          "default": "auto",
+          "description": "Where Start live gets the app: auto asks (compose file first, then package.json scripts, then liveCommand) and remembers the choice. package/compose/command use that source directly."
+        },
+        "codecelotGraph.livePackageScript": {
+          "type": "string",
+          "default": "",
+          "description": "package.json script Start live runs in package mode, for example dev. Empty picks dev/start/server when present."
+        },
+        "codecelotGraph.liveComposeFile": {
+          "type": "string",
+          "default": "",
+          "description": "Compose file for Docker live mode, relative to the workspace. Empty auto-detects docker-compose.yml, docker-compose.yaml, compose.yml, or compose.yaml."
+        },
+        "codecelotGraph.liveComposeService": {
+          "type": "string",
+          "default": "",
+          "description": "Compose service Start live runs with a temporary inspector override. Empty asks when there are several services."
         }
       }
     }
   },
   "scripts": {
-    "build:host": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js && cp node_modules/@vscode/codicons/dist/codicon.css dist/codicon.css && cp node_modules/@vscode/codicons/dist/codicon.ttf dist/codicon.ttf",
+    "build:host": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js && esbuild src/probeWorker.ts --bundle --platform=node --format=cjs --outfile=dist/probeWorker.js && cp node_modules/@vscode/codicons/dist/codicon.css dist/codicon.css && cp node_modules/@vscode/codicons/dist/codicon.ttf dist/codicon.ttf",
     "build:webview": "npm --prefix webview run build",
     "build": "npm run build:host && npm run build:webview",
     "typecheck": "tsc --noEmit -p tsconfig.json",

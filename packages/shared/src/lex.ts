@@ -104,7 +104,11 @@ export function nonCodeSpans(text: string): NonCodeSpan[] {
       }
       if (closed) {
         j++;
-        while (j < text.length && /[a-z]/i.test(text[j])) j++; // flags
+        while (j < text.length) { // flags
+          const c = text.charCodeAt(j);
+          if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) j++;
+          else break;
+        }
         spans.push({ start: i, end: j, kind: "regex" });
         i = j;
         regexAllowed = false;
@@ -114,24 +118,33 @@ export function nonCodeSpans(text: string): NonCodeSpan[] {
     }
     const code = text.charCodeAt(i);
     if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-      || ch === "_" || ch === "$") {
+      || ch === "_" || ch === "$"
+      || (code > 127 && /[\p{L}_$]/u.test(ch))) {
       // Scan the word in place; slicing the rest of the file for a
       // regex match on every identifier is quadratic on big files.
       let end = i + 1;
       while (end < text.length) {
         const c = text.charCodeAt(end);
         if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)
-          || (c >= 48 && c <= 57) || text[end] === "_" || text[end] === "$") {
+          || (c >= 48 && c <= 57) || text[end] === "_" || text[end] === "$"
+          || (c > 127 && /[\p{L}\p{N}_$]/u.test(text[end]))) {
           end++;
         } else break;
       }
-      regexAllowed = REGEX_ALLOWED_AFTER_KEYWORD.has(text.slice(i, end));
+      const wordLength = end - i;
+      regexAllowed = wordLength >= 2 && wordLength <= 10
+        && REGEX_ALLOWED_AFTER_KEYWORD.has(text.slice(i, end));
       i = end;
       continue;
     }
     if (code >= 48 && code <= 57) {
       let end = i + 1;
-      while (end < text.length && /[\w.]/.test(text[end])) end++;
+      while (end < text.length) {
+        const c = text.charCodeAt(end);
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+          || (c >= 48 && c <= 57) || c === 95 || c === 46) end++;
+        else break;
+      }
       i = end;
       regexAllowed = false;
       continue;
@@ -154,9 +167,10 @@ export function nonCodeSpans(text: string): NonCodeSpan[] {
       // start a regex. ++ and -- end an operand, so / divides.
       // After < a / is a JSX closing tag far more often than a
       // regex operand, so it never starts a regex here.
-      regexAllowed = !")]}<".includes(ch)
-        && !(text.startsWith("++", i) || text.startsWith("--", i));
-      if (text.startsWith("++", i) || text.startsWith("--", i)) i++;
+      const doubled = (ch === "+" || ch === "-") && text[i + 1] === ch;
+      regexAllowed = ch !== ")" && ch !== "]" && ch !== "}" && ch !== "<"
+        && !doubled;
+      if (doubled) i++;
     }
     i++;
   }
@@ -207,7 +221,10 @@ export function maskAndSpans(
   let last = 0;
   for (const span of spans) {
     parts.push(text.slice(last, span.start));
-    parts.push(text.slice(span.start, span.end).replace(/[^\n]/g, " "));
+    const slice = text.slice(span.start, span.end);
+    parts.push(slice.includes("\n")
+      ? slice.replace(/[^\n]/g, " ")
+      : " ".repeat(slice.length));
     last = span.end;
   }
   parts.push(text.slice(last));
@@ -216,12 +233,25 @@ export function maskAndSpans(
 
 // Seed the mask cache when a caller already masked this text, so
 // bracket matching on the original does not rescan the file.
-export function primeMaskCache(text: string, masked: string): void {
-  if (maskCache.size >= 8 && !maskCache.has(text)) {
-    const oldest = maskCache.keys().next().value;
-    if (oldest !== undefined) maskCache.delete(oldest);
-  }
+const MASK_CACHE_MIN_CHARS = 1024;
+const MASK_CACHE_MAX_CHARS = 32_000_000;
+let maskCacheChars = 0;
+function cacheMask(text: string, masked: string): void {
+  if (text.length < MASK_CACHE_MIN_CHARS) return;
+  const existing = maskCache.get(text);
+  if (existing !== undefined) maskCacheChars -= existing.length;
+  maskCache.delete(text);
   maskCache.set(text, masked);
+  maskCacheChars += masked.length;
+  while (maskCacheChars > MASK_CACHE_MAX_CHARS && maskCache.size > 1) {
+    const oldest = maskCache.keys().next().value;
+    if (oldest === undefined) break;
+    maskCacheChars -= maskCache.get(oldest)?.length ?? 0;
+    maskCache.delete(oldest);
+  }
+}
+export function primeMaskCache(text: string, masked: string): void {
+  cacheMask(text, masked);
 }
 
 // Offsets of the first character of each line (line 1 at index 0).
@@ -258,12 +288,11 @@ const maskCache = new Map<string, string>();
 export function maskedCached(text: string): string {
   let masked = maskCache.get(text);
   if (masked === undefined) {
-    masked = maskNonCode(text);
-    if (maskCache.size >= 8) {
-      const oldest = maskCache.keys().next().value;
-      if (oldest !== undefined) maskCache.delete(oldest);
-    }
-    maskCache.set(text, masked);
+    // No quote, backtick, or slash: nothing can be non-code.
+    masked = (text.includes("'") || text.includes('"')
+      || text.includes("`") || text.includes("/"))
+      ? maskNonCode(text) : text;
+    cacheMask(text, masked);
   }
   return masked;
 }
@@ -428,7 +457,7 @@ function consumePrimaryType(text: string, i: number): number {
     const match = text.slice(i).match(/^\d+(\.\d+)?/);
     return i + (match?.[0].length ?? 1);
   }
-  const ident = text.slice(i).match(/^[A-Za-z_$][\w$]*/);
+  const ident = text.slice(i).match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
   if (!ident) return i;
   let end = i + ident[0].length;
   if (TYPE_KEYWORDS.has(ident[0])) {
@@ -438,7 +467,7 @@ function consumePrimaryType(text: string, i: number): number {
   }
   // Dotted names: ns.Type, typeof posts.$inferSelect
   for (;;) {
-    const dot = text.slice(end).match(/^\s*\.\s*[A-Za-z_$][\w$]*/);
+    const dot = text.slice(end).match(/^\s*\.\s*[\p{L}_$][\p{L}\p{N}_$]*/u);
     if (!dot) break;
     end += dot[0].length;
   }
@@ -457,7 +486,7 @@ function consumeTypeSuffixes(text: string, i: number): number {
       // Indexed access type: MapObject["objectType"], T[K]
       i = matchingBracket(text, at) + 1;
     } else if (text[at] === ".") {
-      const dot = text.slice(at).match(/^\.\s*[A-Za-z_$][\w$]*/);
+      const dot = text.slice(at).match(/^\.\s*[\p{L}_$][\p{L}\p{N}_$]*/u);
       if (!dot) return i;
       i = at + dot[0].length;
     } else {
@@ -510,11 +539,11 @@ export function consumeType(text: string, i: number): number {
       if (text[colon] !== ":") return end;
       end = consumeType(text, colon + 1);
     } else if (ch === "?") {
-      // Mapped/conditional remnants; only continue past a full ? A : B.
-      const whenTrue = consumeType(text, at + 1);
-      const colon = skipSpace(text, whenTrue);
-      if (text[colon] !== ":") return end;
-      end = consumeType(text, colon + 1);
+      // A bare ? after a type is a ternary in value position
+      // (x as string ? 1 : 2), never a type continuation.
+      // Conditional types reach ? only through the extends branch
+      // above; mapped types consume ? inside their { ... } primary.
+      return end;
     } else {
       return end;
     }

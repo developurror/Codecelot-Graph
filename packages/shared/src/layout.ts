@@ -10,7 +10,11 @@ export const GRID_SIZE = 22;
 
 // Nearest grid coordinate, for snap-while-dragging.
 export function snapToGrid(value: number, grid: number = GRID_SIZE): number {
-  return Math.round(value / grid) * grid;
+  // NaN/Infinity (or a broken grid) snap to the origin instead of
+  // poisoning every saved position downstream.
+  if (!Number.isFinite(value) || !Number.isFinite(grid) || grid === 0) return 0;
+  const snapped = Math.round(value / grid) * grid;
+  return Number.isFinite(snapped) ? snapped : 0;
 }
 const GAP_X = 44;
 const GAP_Y = 64;

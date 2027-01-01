@@ -49,13 +49,13 @@ export function parseTypeFields(body: string): TypeField[] {
   parts.push(body.slice(start));
   for (const part of parts) {
     const indexSig = part.trim().match(
-      /^\[[A-Za-z_$][\w$]*\s*:\s*string\]\s*:\s*([\s\S]+)$/);
+      /^\[[\p{L}_$][\p{L}\p{N}_$]*\s*:\s*string\]\s*:\s*([\s\S]+)$/u);
     if (indexSig) {
       fields.push({ name: "key", optional: false, typeText: indexSig[1].trim() });
       continue;
     }
     const match = part.trim().match(
-      /^(?:readonly\s+)?['"]?([A-Za-z_$][\w$]*)['"]?(\?)?\s*:\s*([\s\S]+)$/);
+      /^(?:readonly\s+)?['"]?([\p{L}_$][\p{L}\p{N}_$]*)['"]?(\?)?\s*:\s*([\s\S]+)$/u);
     if (!match) continue;
     fields.push({
       name: match[1],
@@ -67,15 +67,15 @@ export function parseTypeFields(body: string): TypeField[] {
 }
 
 const INTERFACE_PATTERN =
-  /(?:^|\n|;)\s*(?:export\s+)?(?:declare\s+)?interface\s+([A-Za-z_$][\w$]*)/g;
+  /(?:^|\n|;)\s*(?:export\s+)?(?:declare\s+)?interface\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu;
 const TYPE_ALIAS_PATTERN =
-  /(?:^|\n|;)\s*(?:export\s+)?(?:declare\s+)?type\s+([A-Za-z_$][\w$]*)/g;
+  /(?:^|\n|;)\s*(?:export\s+)?(?:declare\s+)?type\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu;
 
 // Generic parameter names inside <...>: T, U extends string, V = number.
 function typeParamNames(text: string, open: number): string[] {
   const close = matchingBracket(text, open);
   return splitTopLevel(text.slice(open + 1, close), ",")
-    .map((part) => part.trim().match(/^(?:in\s+|out\s+)?([A-Za-z_$][\w$]*)/)?.[1] ?? "")
+    .map((part) => part.trim().match(/^(?:in\s+|out\s+)?([\p{L}_$][\p{L}\p{N}_$]*)/u)?.[1] ?? "")
     .filter(Boolean);
 }
 
@@ -111,7 +111,7 @@ export function collectTypeDeclarations(
       const extendsMatch = heritage.match(/extends\s+([\s\S]+)$/);
       const extendsNames = extendsMatch
         ? splitTopLevel(extendsMatch[1], ",")
-            .map((part) => part.trim().match(/^([A-Za-z_$][\w$]*)/)?.[1] ?? "")
+            .map((part) => part.trim().match(/^([\p{L}_$][\p{L}\p{N}_$]*)/u)?.[1] ?? "")
             .filter(Boolean)
         : [];
       const closeBrace = matchingBracketMasked(masked, openBrace);
@@ -180,7 +180,7 @@ export interface DrizzleTable {
 }
 
 const TABLE_PATTERN =
-  /(?:^|\n)\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:sqliteTable|pgTable|mysqlTable)\s*\(/g;
+  /(?:^|\n)\s*(?:export\s+)?(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*(?::[^=]+)?=\s*(?:sqliteTable|pgTable|mysqlTable)\s*\(/gu;
 
 const COLUMN_GUESSES: Record<string, unknown> = {
   integer: 0, real: 0, numeric: 0, serial: 0, bigserial: 0,
@@ -207,7 +207,7 @@ function columnGuess(expression: string): unknown {
   // Builder is the last name before the call: integer(...), or the
   // callback form t.integer(...) / table.varchar(...).
   const builder = expression.trim()
-    .match(/([A-Za-z_$][\w$]*)\s*\(/)?.[1] ?? "";
+    .match(/([\p{L}_$][\p{L}\p{N}_$]*)\s*\(/u)?.[1] ?? "";
   const guess = COLUMN_GUESSES[builder];
   // Clone objects so fields never share one {} instance.
   return guess && typeof guess === "object" ? { ...guess } : guess ?? "";
@@ -256,7 +256,7 @@ export function collectDrizzleTables(
       const fields: TypeField[] = [];
       for (const part of splitTopLevel(body, ",")) {
         const entry = part.trim().match(
-          /^['"]?([A-Za-z_$][\w$]*)['"]?\s*:\s*([\s\S]+)$/);
+          /^['"]?([\p{L}_$][\p{L}\p{N}_$]*)['"]?\s*:\s*([\s\S]+)$/u);
         if (!entry) continue;
         fields.push({
           name: entry[1],
@@ -297,7 +297,14 @@ export interface MockTemplate {
   note?: string;
 }
 
+// Template budgets: a DAG of types (A holds two B, B holds two C...)
+// or a 20k-deep alias chain must not build an exponential or
+// stack-deep template. Past the budget the template is capped and
+// the note says so, instead of hanging the indexer.
+const MOCK_BUDGET = { maxNodes: 2000, maxChars: 100_000, maxDepth: 12 };
+
 interface ResolveContext {
+  budget: { nodes: number; chars: number; truncated: boolean };
   declarations: Map<string, TypeDeclaration[]>;
   tables: Map<string, DrizzleTable[]>;
   // Set when a drizzle table supplied the fields, for the panel note.
@@ -327,7 +334,16 @@ function guessValue(
   typeText: string,
   context: ResolveContext,
   seen: Set<string>,
+  depth = 0,
 ): unknown {
+  context.budget.nodes++;
+  context.budget.chars += typeText.length;
+  if (depth > MOCK_BUDGET.maxDepth
+    || context.budget.nodes > MOCK_BUDGET.maxNodes
+    || context.budget.chars > MOCK_BUDGET.maxChars) {
+    context.budget.truncated = true;
+    return null;
+  }
   let text = typeText.trim().replace(/^readonly\s+/, "");
   // Promise<T> probes as T; the probe awaits the chain either way.
   const promise = text.match(/^Promise\s*</);
@@ -337,7 +353,7 @@ function guessValue(
   }
   // Drizzle inferred row type: typeof posts.$inferSelect / $inferInsert.
   const inferred = text.match(
-    /^typeof\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.\$(?:inferSelect|inferInsert)$/);
+    /^typeof\s+([\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)*)\.\$(?:inferSelect|inferInsert)$/u);
   if (inferred) {
     const tableName = inferred[1].split(".").pop() as string;
     const candidates = context.tables.get(tableName) ?? [];
@@ -349,21 +365,22 @@ function guessValue(
       return {};
     }
     context.tableNote = `${tableName} table in ${table.file}`;
-    return fieldsToValue(table.fields, context, seen);
+    return fieldsToValue(table.fields, context, seen, depth);
   }
   // Union: first member that is not null/undefined.
   const union = splitTopLevel(text, "|").map((part) => part.trim());
   if (union.length > 1) {
     const picked = union.find((part) => part !== "null" && part !== "undefined")
       ?? union[0];
-    return guessValue(picked, context, seen);
+    return guessValue(picked, context, seen, depth + 1);
   }
   // Intersection of object types: merge the fields.
   const intersection = splitTopLevel(text, "&").map((part) => part.trim());
   if (intersection.length > 1) {
     const merged: Record<string, unknown> = {};
     for (const part of intersection) {
-      const value = guessValue(part, context, seen);
+      if (context.budget.truncated) break;
+      const value = guessValue(part, context, seen, depth + 1);
       if (value && typeof value === "object" && !Array.isArray(value)) {
         Object.assign(merged, value);
       }
@@ -380,22 +397,23 @@ function guessValue(
   if (arrayOf) {
     const open = text.indexOf("<");
     const inner = text.slice(open + 1, matchingBracket(text, open)).trim();
-    return isStructured(inner, context) ? [guessValue(inner, context, seen)] : [];
+    return isStructured(inner, context) ? [guessValue(inner, context, seen, depth + 1)] : [];
   }
   if (text.endsWith("[]")) {
     const inner = text.slice(0, -2).trim().replace(/^\((.*)\)$/, "$1");
-    return isStructured(inner, context) ? [guessValue(inner, context, seen)] : [];
+    return isStructured(inner, context) ? [guessValue(inner, context, seen, depth + 1)] : [];
   }
   // Tuple: guess each position.
   if (text.startsWith("[") && text.endsWith("]")) {
     return splitTopLevel(text.slice(1, -1), ",")
       .filter((part) => part.trim())
-      .map((part) => guessValue(part, context, seen));
+      .slice(0, Math.max(0, MOCK_BUDGET.maxNodes - context.budget.nodes))
+      .map((part) => guessValue(part, context, seen, depth + 1));
   }
   // Inline object type.
   if (text.startsWith("{")) {
     const close = matchingBracket(text, 0);
-    return fieldsToValue(parseTypeFields(text.slice(1, close)), context, seen);
+    return fieldsToValue(parseTypeFields(text.slice(1, close)), context, seen, depth);
   }
   // Utility types: unwrap, pick/omit fields, or show one example
   // entry so the shape is editable instead of an empty object.
@@ -408,10 +426,10 @@ function guessValue(
     const kind = utility[1];
     if (kind === "Partial" || kind === "Required" || kind === "Readonly"
       || kind === "NonNullable" || kind === "Awaited") {
-      return guessValue(args[0], context, seen);
+      return guessValue(args[0], context, seen, depth + 1);
     }
     if (kind === "Set") {
-      return args[0] ? [guessValue(args[0], context, seen)] : [];
+      return args[0] ? [guessValue(args[0], context, seen, depth + 1)] : [];
     }
     if (kind === "Record" || kind === "Map") {
       // One example entry: literal key types name their keys,
@@ -421,13 +439,14 @@ function guessValue(
         .map((part) => part.trim().replace(/^['"]|['"]$/g, ""))
         .filter((part) => part && part !== "string" && part !== "number");
       const value: Record<string, unknown> = {};
-      for (const key of keys.length ? keys : ["key"]) {
-        value[key] = guessValue(args[1] ?? "unknown", context, seen);
+      for (const key of (keys.length ? keys : ["key"])
+        .slice(0, Math.max(0, MOCK_BUDGET.maxNodes - context.budget.nodes))) {
+        value[key] = guessValue(args[1] ?? "unknown", context, seen, depth + 1);
       }
       return value;
     }
     // Pick<T, 'a' | 'b'> keeps named fields; Omit drops them.
-    const base = guessValue(args[0], context, seen);
+    const base = guessValue(args[0], context, seen, depth + 1);
     if (!base || typeof base !== "object" || Array.isArray(base)) return {};
     const named = splitTopLevel(args[1] ?? "", "|")
       .map((part) => part.trim().replace(/^['"]|['"]$/g, ""))
@@ -440,7 +459,7 @@ function guessValue(
     }
     return picked;
   }
-  const bare = text.match(/^([A-Za-z_$][\w$]*)(?:<([\s\S]*)>)?$/);
+  const bare = text.match(/^([\p{L}_$][\p{L}\p{N}_$]*)(?:<([\s\S]*)>)?$/u);
   if (bare) {
     const name = bare[1];
     if (name in SCALAR_GUESSES) return SCALAR_GUESSES[name];
@@ -469,17 +488,17 @@ function guessValue(
       return result;
     };
     if (declaration.aliasOf) {
-      return guessValue(substitute(declaration.aliasOf), context, nextSeen);
+      return guessValue(substitute(declaration.aliasOf), context, nextSeen, depth + 1);
     }
     const value: Record<string, unknown> = {};
     for (const parentName of declaration.extendsNames ?? []) {
-      const parent = guessValue(substitute(parentName), context, nextSeen);
+      const parent = guessValue(substitute(parentName), context, nextSeen, depth + 1);
       if (parent && typeof parent === "object") Object.assign(value, parent);
     }
     const fields = (declaration.fields ?? []).map((field) => ({
       ...field, typeText: substitute(field.typeText),
     }));
-    Object.assign(value, fieldsToValue(fields, context, nextSeen));
+    Object.assign(value, fieldsToValue(fields, context, nextSeen, depth));
     return value;
   }
   // Anything else (function types, typeof, conditional types):
@@ -492,10 +511,21 @@ function fieldsToValue(
   fields: TypeField[],
   context: ResolveContext,
   seen: Set<string>,
+  depth = 0,
 ): Record<string, unknown> {
   const value: Record<string, unknown> = {};
   for (const field of fields) {
-    value[field.name] = guessValue(field.typeText, context, seen);
+    if (context.budget.nodes > MOCK_BUDGET.maxNodes
+      || context.budget.chars > MOCK_BUDGET.maxChars) {
+      context.budget.truncated = true;
+      break;
+    }
+    // __proto__ as a field name must become an own property, not
+    // silently retarget the template object's prototype.
+    Object.defineProperty(value, field.name, {
+      value: guessValue(field.typeText, context, seen, depth + 1),
+      enumerable: true, writable: true, configurable: true,
+    });
   }
   return value;
 }
@@ -505,24 +535,31 @@ function fieldsToValue(
 export function isStructured(
   typeText: string,
   context?: ResolveContext,
+  depth = 0,
 ): boolean {
+  // string[][][][]... nested 50k deep is structured; say so without
+  // recursing to the bottom of it.
+  if (depth > 100) return true;
+  // Absurdly long type text (Array<Array<... 20k deep) is
+  // structured; do not bracket-scan it level by level.
+  if (typeText.length > 5000) return true;
   const text = typeText.trim().replace(/^readonly\s+/, "");
   if (/^typeof\s+[\w$.]+\.\$(?:inferSelect|inferInsert)$/.test(text)) return true;
   if (text.startsWith("{") || text.startsWith("[")) return true;
   if (/^(Record|Map|Set|Partial|Required|Readonly|Pick|Omit)\s*</.test(text)) return true;
-  if (text.endsWith("[]")) return isStructured(text.slice(0, -2), context);
+  if (text.endsWith("[]")) return isStructured(text.slice(0, -2), context, depth + 1);
   const arrayOf = text.match(/^(?:Array|ReadonlyArray|Promise)\s*</);
   if (arrayOf) {
     const open = text.indexOf("<");
-    return isStructured(text.slice(open + 1, matchingBracket(text, open)), context);
+    return isStructured(text.slice(open + 1, matchingBracket(text, open)), context, depth + 1);
   }
   const union = splitTopLevel(text, "|").map((part) => part.trim());
   if (union.length > 1) {
     const picked = union.find((part) => part !== "null" && part !== "undefined");
-    return picked ? isStructured(picked, context) : false;
+    return picked ? isStructured(picked, context, depth + 1) : false;
   }
   if (splitTopLevel(text, "&").length > 1) return true;
-  const bare = text.match(/^([A-Za-z_$][\w$]*)(?:<[\s\S]*>)?$/);
+  const bare = text.match(/^([\p{L}_$][\p{L}\p{N}_$]*)(?:<[\s\S]*>)?$/u);
   if (!bare) return false;
   if (bare[1] in SCALAR_GUESSES) return false;
   if (/^'[^']*'$/.test(text) || /^"[^"]*"$/.test(text)) return false;
@@ -540,10 +577,11 @@ export function mockTemplateForType(
   if (!isStructured(typeText)) return {};
   const context: ResolveContext = {
     declarations, tables, preferredFiles, unresolved: [],
+    budget: { nodes: 0, chars: 0, truncated: false },
   };
   const value = guessValue(typeText, context, new Set());
   const template = JSON.stringify(value, null, 2);
-  const bare = typeText.trim().match(/^([A-Za-z_$][\w$]*)/);
+  const bare = typeText.trim().match(/^([\p{L}_$][\p{L}\p{N}_$]*)/u);
   let note: string | undefined;
   if (context.unresolved.length > 0) {
     note = `Type ${[...new Set(context.unresolved)].join(", ")} not found in the workspace. Edit the JSON by hand.`;
@@ -552,6 +590,13 @@ export function mockTemplateForType(
   } else if (bare) {
     const declaration = findDeclaration(bare[1], context);
     if (declaration) note = `${bare[1]} from ${declaration.file}`;
+  }
+  if (context.budget.truncated) {
+    const capped =
+      `Template capped (depth ${MOCK_BUDGET.maxDepth}, ` +
+      `${MOCK_BUDGET.maxNodes} values): the type is deeper or wider ` +
+      "than a readable mock. Edit the JSON by hand.";
+    note = note ? `${note} ${capped}` : capped;
   }
   return { template, note };
 }

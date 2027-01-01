@@ -1,0 +1,191 @@
+// Pure logic for the live runner: finding a compose file, reading
+// its services with a minimal indentation parser, generating a
+// temporary inspector override, detecting package.json scripts,
+// and building NODE_OPTIONS. No docker, fs, or vscode here, so
+// tests cover it without a daemon. The extension host does the
+// actual spawning; the user's compose file is never modified.
+
+export const COMPOSE_FILENAMES = [
+  "docker-compose.yml",
+  "docker-compose.yaml",
+  "compose.yml",
+  "compose.yaml",
+];
+
+// First compose filename present in a directory listing.
+export function findComposeFile(names: string[]): string | undefined {
+  return COMPOSE_FILENAMES.find((name) => names.includes(name));
+}
+
+export interface ComposeService {
+  name: string;
+  image?: string;
+  command?: string;
+  // Existing NODE_OPTIONS from the service environment, if any.
+  nodeOptions?: string;
+}
+
+// Minimal compose reader: service names under the top-level
+// `services:` key, plus each service's image, command (string or
+// list form), and NODE_OPTIONS environment entry (list or map
+// form). Enough to decide node-ness and build an override; it is
+// not a YAML parser and does not try to be one.
+export function parseComposeServices(text: string): ComposeService[] {
+  const services: ComposeService[] = [];
+  let inServices = false;
+  let current: ComposeService | undefined;
+  let serviceIndent = -1;
+  let inEnvironment = false;
+  let inCommandList = false;
+  for (const rawLine of text.split(/\r\n|\r|\n/)) {
+    const line = rawLine.replace(/\t/g, "  ");
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    const content = line.trim();
+    if (indent === 0) {
+      inServices = content === "services:";
+      current = undefined;
+      serviceIndent = -1;
+      continue;
+    }
+    if (!inServices) continue;
+    if (serviceIndent === -1) serviceIndent = indent;
+    if (indent === serviceIndent) {
+      const name = content.match(/^['"]?([^'":]+)['"]?:\s*$/)?.[1]?.trim();
+      current = name ? { name } : undefined;
+      if (current) services.push(current);
+      inEnvironment = false;
+      inCommandList = false;
+      continue;
+    }
+    if (!current) continue;
+    if (indent === serviceIndent + 2) {
+      inEnvironment = content === "environment:";
+      inCommandList = content === "command:";
+      const image = content.match(/^image:\s*(.+)$/)?.[1];
+      if (image) current.image = unquote(image.trim());
+      const command = content.match(/^command:\s*(.+)$/)?.[1];
+      if (command) current.command = unquote(command.trim());
+      continue;
+    }
+    if (inCommandList && content.startsWith("- ")) {
+      const part = unquote(content.slice(2).trim());
+      current.command = current.command
+        ? `${current.command} ${part}` : part;
+      continue;
+    }
+    if (inEnvironment) {
+      const listForm = content.match(/^-\s*NODE_OPTIONS=(.*)$/)?.[1];
+      const mapForm = content.match(/^NODE_OPTIONS:\s*(.*)$/)?.[1];
+      const value = listForm ?? mapForm;
+      if (value !== undefined) current.nodeOptions = unquote(value.trim());
+    }
+  }
+  return services;
+}
+
+function unquote(text: string): string {
+  if ((text.startsWith('"') && text.endsWith('"'))
+    || (text.startsWith("'") && text.endsWith("'"))) {
+    return text.slice(1, -1);
+  }
+  return text;
+}
+
+// True when a service looks node-based: a node image, or a command
+// running node directly or through a script runner/watcher. The
+// inspector override only helps those; anything else aborts plainly.
+export function isNodeService(service: ComposeService): boolean {
+  const image = (service.image ?? "").toLowerCase();
+  if (/(^|\/)node(js)?[:@-]/.test(image) || image === "node") return true;
+  const command = (service.command ?? "").trim().toLowerCase();
+  if (!command) return false;
+  return /^(node|nodemon|tsx|ts-node|npm|yarn|pnpm|npx)\b/.test(command)
+    || /\bnode\s+\S+\.(mjs|cjs|js|ts)\b/.test(command);
+}
+
+// Append an inspector flag to NODE_OPTIONS, preserving whatever
+// the user already set and never duplicating --inspect.
+export function appendNodeOptions(
+  existing: string | undefined, inspectFlag: string,
+): string {
+  const base = (existing ?? "").trim();
+  if (base.includes("--inspect")) return base;
+  return base ? `${base} ${inspectFlag}` : inspectFlag;
+}
+
+// Temporary override compose content: publish the inspector on
+// localhost and inject it through NODE_OPTIONS, so the service
+// command (watch mode included) runs exactly as written.
+export function composeOverrideYaml(
+  service: ComposeService, port = 9229,
+): string {
+  const name = /^[A-Za-z0-9_-]+$/.test(service.name)
+    ? service.name : JSON.stringify(service.name);
+  const nodeOptions = appendNodeOptions(
+    service.nodeOptions, `--inspect=0.0.0.0:${port}`);
+  return [
+    "# Generated by Codecelot Graph for live lighting.",
+    "# Temporary override; your compose file is not modified.",
+    "services:",
+    `  ${name}:`,
+    "    ports:",
+    `      - "127.0.0.1:${port}:${port}"`,
+    "    environment:",
+    `      NODE_OPTIONS: ${JSON.stringify(nodeOptions)}`,
+    "",
+  ].join("\n");
+}
+
+export interface PackageScript {
+  name: string;
+  command: string;
+}
+
+const PREFERRED_SCRIPTS = ["dev", "start", "server", "serve", "watch"];
+
+// Scripts from package.json text, preferred live candidates first
+// (dev/start/server/serve/watch), then the rest in file order.
+export function detectPackageScripts(
+  packageJsonText: string,
+): PackageScript[] {
+  let parsed: { scripts?: Record<string, unknown> };
+  try {
+    parsed = JSON.parse(packageJsonText) as typeof parsed;
+  } catch {
+    return [];
+  }
+  const scripts = Object.entries(parsed.scripts ?? {})
+    .filter((entry): entry is [string, string] =>
+      typeof entry[1] === "string")
+    .map(([name, command]) => ({ name, command }));
+  return scripts.sort((a, b) => {
+    const rank = (script: PackageScript) => {
+      const at = PREFERRED_SCRIPTS.indexOf(script.name);
+      return at === -1 ? PREFERRED_SCRIPTS.length : at;
+    };
+    return rank(a) - rank(b);
+  });
+}
+
+export type LiveRunSource = "auto" | "package" | "compose" | "command";
+
+// Order the picker offers starting points in. Auto-detect puts a
+// compose file first, then package scripts, then the plain
+// command; an explicit source setting puts that source first and
+// the host uses it directly when it can.
+export function liveRunSourceOrder(options: {
+  configured: string;
+  hasCompose: boolean;
+  hasPackageScripts: boolean;
+}): Array<"compose" | "package" | "command"> {
+  const available: Array<"compose" | "package" | "command"> = [];
+  if (options.hasCompose) available.push("compose");
+  if (options.hasPackageScripts) available.push("package");
+  available.push("command");
+  const configured = options.configured as LiveRunSource;
+  if (configured !== "auto" && available.includes(configured)) {
+    return [configured, ...available.filter((s) => s !== configured)];
+  }
+  return available;
+}

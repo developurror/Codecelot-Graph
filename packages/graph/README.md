@@ -33,8 +33,14 @@ interface or type alias in your workspace and open as an editable
 JSON mock with the real field names and guessed values.
 Edit the mock values, run the probe, and see values, call counts, and
 time per node in the chain.
-Probe code runs in a sandbox with no file, network, or process access.
+Probe code runs in a sandbox with no file, network, or process access,
+inside a one-shot worker thread with a memory limit and a hard
+deadline, so a looping or allocating chain cannot freeze the editor.
 Imports it cannot load are stubbed and named in the result.
+JSX components (`.tsx`/`.jsx`) return a plain element object, with
+React hooks stubbed to their initial values. Class methods probe
+directly: static methods as-is, instance methods on a fresh instance
+built with mocked constructor arguments (the result says so).
 
 ## Vue client
 
@@ -55,18 +61,62 @@ probe a function inside it instead.
 ## Live lighting
 
 **Start live** lights nodes in the order they run while you use
-the app. Two modes, picked by the `codecelotGraph.liveMode` setting:
+the app. The first time, it asks for a starting point and remembers
+the choice for the workspace. Auto-detection offers, in order:
 
-- `spawn` (default) runs your app command
-  (`codecelotGraph.liveCommand`) with the Node inspector attached.
-- `attach` connects to an already-running Node process, for
-  example in Docker. **Stop live** detaches; the process keeps
-  running.
+- **Docker: run with inspector (temporary override)** — when a
+  compose file (`docker-compose.yml`, `docker-compose.yaml`,
+  `compose.yml`, `compose.yaml`) is in the workspace root. Pick a
+  Node service (several services are listed individually). The
+  extension writes a temporary override compose file in its own
+  storage — your compose file is never modified — adding
+  `127.0.0.1:9229:9229` port publishing and
+  `NODE_OPTIONS=--inspect=0.0.0.0:9229` (appended to any existing
+  `NODE_OPTIONS`), runs `docker compose -f <yours> -f <override>
+  up -d <service>`, waits for the inspector, and attaches. The
+  service command, watch mode included, runs exactly as written.
+  **Stop live** detaches and stops the service; `docker compose up`
+  restores the plain service. A service that does not look
+  node-based, a missing Docker/compose, or port 9229 already in
+  use each stop with a plain explanation.
+- **Package script: npm run dev** — `dev`/`start`/`server` scripts
+  from `package.json`, run exactly as written (tsx watch, nodemon,
+  vite) with the inspector injected through
+  `NODE_OPTIONS=--inspect=127.0.0.1:9229`.
+- **Spawn command** — runs `codecelotGraph.liveCommand` here with
+  the Node inspector attached.
+- **Attach to running app on 9229** — connects to an
+  already-running Node process. When an inspector already answers
+  on 9229, this is suggested first. **Stop live** detaches; the
+  process keeps running.
 
-### Attach to Docker
+Settings, when you want to skip the picker:
 
-Run Node in the container with the inspector on all interfaces and
-publish the port on localhost only:
+```json
+{
+  "codecelotGraph.liveRunSource": "auto",
+  "codecelotGraph.livePackageScript": "dev",
+  "codecelotGraph.liveComposeFile": "docker-compose.yml",
+  "codecelotGraph.liveComposeService": "server",
+  "codecelotGraph.liveCommand": "node src/server.ts",
+  "codecelotGraph.liveMode": "attach",
+  "codecelotGraph.liveAttachUrl": "http://127.0.0.1:9229"
+}
+```
+
+`liveRunSource` is `auto` (picker, remembered), `package`,
+`compose`, or `command` (that source directly).
+`livePackageScript`, `liveComposeFile`, and `liveComposeService`
+pin the script/file/service; empty means auto-detect or ask.
+The older `liveMode` (`spawn`/`attach`) still wins when set:
+`spawn` is the plain command, `attach` connects to
+`liveAttachUrl`.
+
+### Attach to Docker by hand
+
+If you prefer managing the container yourself, run Node in the
+container with the inspector on all interfaces and publish the
+port on localhost only:
 
 ```yaml
 services:
@@ -76,15 +126,7 @@ services:
       - "127.0.0.1:9229:9229"
 ```
 
-Then set:
-
-```json
-{
-  "codecelotGraph.liveMode": "attach",
-  "codecelotGraph.liveAttachUrl": "http://127.0.0.1:9229"
-}
-```
-
+Then choose **Attach**, or set `liveMode` to `"attach"`.
 Container paths are matched to workspace files by suffix, so
 `/app/server/src/db.ts` finds `server/src/db.ts` with no config.
 When your layout needs it, `codecelotGraph.livePathMap` maps a
