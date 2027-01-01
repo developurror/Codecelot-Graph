@@ -20,9 +20,162 @@ function defaultValue(typeText: string): string {
   return "";
 }
 
+// Recursive editor for a structured mock value: one row per key,
+// typed inputs for scalars, nested objects collapsible, arrays
+// repeatable. Editing here rewrites the JSON text, and the JSON
+// view edits the same value, so both views stay in sync.
+function ValueEditor({ label, value, onChange }: {
+  label?: string;
+  value: unknown;
+  onChange: (next: unknown) => void;
+}) {
+  if (Array.isArray(value)) {
+    const addItem = () => {
+      const seed = value.length > 0
+        ? JSON.parse(JSON.stringify(value[value.length - 1]))
+        : "";
+      onChange([...value, seed]);
+    };
+    return (
+      <div className="mock-group">
+        {label && <span className="mock-key">{label} <span className="probe-field-type">array</span></span>}
+        {value.map((item, index) => (
+          <div key={index} className="mock-array-item">
+            <ValueEditor
+              label={`[${index}]`}
+              value={item}
+              onChange={(next) =>
+                onChange(value.map((old, at) => (at === index ? next : old)))}
+            />
+            <button
+              className="icon-button"
+              title="Remove item"
+              aria-label="Remove item"
+              onClick={() => onChange(value.filter((_, at) => at !== index))}
+            >
+              <span className="codicon codicon-trash" aria-hidden="true" />
+            </button>
+          </div>
+        ))}
+        <button className="mock-add" title="Add item" onClick={addItem}>
+          <span className="codicon codicon-add" aria-hidden="true" /> Add item
+        </button>
+      </div>
+    );
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    const rows = entries.map(([key, fieldValue]) => (
+      <ValueEditor
+        key={key}
+        label={key}
+        value={fieldValue}
+        onChange={(next) =>
+          onChange({ ...(value as Record<string, unknown>), [key]: next })}
+      />
+    ));
+    if (!label) return <div className="mock-group">{rows}</div>;
+    return (
+      <details className="mock-group" open>
+        <summary className="mock-key">{label}</summary>
+        {rows}
+      </details>
+    );
+  }
+  const typeName = value === null ? "null" : typeof value;
+  return (
+    <label className="mock-row">
+      <span className="mock-key">
+        {label} <span className="probe-field-type">{typeName}</span>
+      </span>
+      {typeof value === "boolean" ? (
+        <input
+          type="checkbox"
+          checked={value}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+      ) : (
+        <input
+          type={typeof value === "number" ? "number" : "text"}
+          value={value === null ? "" : String(value)}
+          placeholder={value === null ? "null" : undefined}
+          onChange={(event) =>
+            onChange(typeof value === "number"
+              ? Number(event.target.value)
+              : event.target.value)}
+        />
+      )}
+    </label>
+  );
+}
+
+// One structured mock input with a Form / JSON toggle. The form is
+// generated from the resolved type shape; JSON is the same value as
+// text for pasting or bulk edits.
+function StructuredMock({ text, note, viewMode, onViewMode, onText }: {
+  text: string;
+  note?: string;
+  viewMode: "form" | "json";
+  onViewMode: (mode: "form" | "json") => void;
+  onText: (text: string) => void;
+}) {
+  let parsed: unknown;
+  let parseError = "";
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    parseError = error instanceof Error ? error.message : String(error);
+  }
+  const hasFields = parsed !== null && typeof parsed === "object"
+    && Object.keys(parsed as object).length > 0;
+  const showForm = viewMode === "form" && hasFields && !parseError;
+  return (
+    <>
+      <span className="mock-toggle" role="group" aria-label="Mock editor view">
+        <button
+          className={showForm ? "mock-toggle-active" : ""}
+          title="Edit as form fields"
+          aria-pressed={showForm}
+          onClick={() => onViewMode("form")}
+        >
+          <span className="codicon codicon-list-unordered" aria-hidden="true" /> Form
+        </button>
+        <button
+          className={!showForm ? "mock-toggle-active" : ""}
+          title="Edit as JSON"
+          aria-pressed={!showForm}
+          onClick={() => onViewMode("json")}
+        >
+          <span className="codicon codicon-json" aria-hidden="true" /> JSON
+        </button>
+      </span>
+      {showForm ? (
+        <ValueEditor
+          value={parsed}
+          onChange={(next) => onText(JSON.stringify(next, null, 2))}
+        />
+      ) : (
+        <textarea
+          className="probe-json"
+          rows={Math.min(16, text.split("\n").length + 1)}
+          value={text}
+          spellCheck={false}
+          title="Structured mock as JSON. Edit the values, keep the field names."
+          onChange={(event) => onText(event.target.value)}
+        />
+      )}
+      {parseError && viewMode === "form" && (
+        <span className="probe-field-note">JSON is not valid: {parseError}</span>
+      )}
+      {note && <span className="probe-field-note">{note}</span>}
+    </>
+  );
+}
+
 export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState("");
+  const [viewModes, setViewModes] = useState<Record<string, "form" | "json">>({});
 
   // Reset the form when another node is selected. Structured types
   // start from the resolved JSON template for that type.
@@ -33,6 +186,7 @@ export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }:
     }
     setValues(next);
     setFormError("");
+    setViewModes({});
   }, [node]);
 
   // Structured fields must hold valid JSON before the probe runs.
@@ -75,26 +229,20 @@ export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }:
       <div className="probe-section">Probe inputs</div>
       {node.inputs.length === 0 && <div className="node-muted">No inputs.</div>}
       {node.inputs.map((input) => (
-        <label key={input.name} className="probe-field">
+        <div key={input.name} className="probe-field">
           <span className="probe-field-name">
             {input.name} <span className="probe-field-type">{input.typeText}</span>
           </span>
           {input.mockTemplate !== undefined ? (
-            <>
-              <textarea
-                className="probe-json"
-                rows={Math.min(16, (values[input.name] ?? "").split("\n").length + 1)}
-                value={values[input.name] ?? ""}
-                spellCheck={false}
-                title="Structured mock as JSON. Edit the values, keep the field names."
-                onChange={(event) =>
-                  setValues((old) => ({ ...old, [input.name]: event.target.value }))
-                }
-              />
-              {input.mockNote && (
-                <span className="probe-field-note">{input.mockNote}</span>
-              )}
-            </>
+            <StructuredMock
+              text={values[input.name] ?? ""}
+              note={input.mockNote}
+              viewMode={viewModes[input.name] ?? "form"}
+              onViewMode={(mode) =>
+                setViewModes((old) => ({ ...old, [input.name]: mode }))}
+              onText={(text) =>
+                setValues((old) => ({ ...old, [input.name]: text }))}
+            />
           ) : input.typeText === "boolean" ? (
             <select
               value={values[input.name] ?? "false"}
@@ -115,7 +263,7 @@ export function ProbePanel({ node, result, nodeName, onRun, onSelect, onClose }:
               }
             />
           )}
-        </label>
+        </div>
       ))}
       {formError && (
         <div className="probe-error" role="alert">

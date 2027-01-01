@@ -3,7 +3,8 @@
 
 import type { BlockInput, GraphIndex, GraphNode, GraphWire } from "./types.js";
 import {
-  collectTypeDeclarations, matchingBracket, mockTemplateForType, splitTopLevel,
+  collectDrizzleTables, collectTypeDeclarations, matchingBracket,
+  mockTemplateForType, splitTopLevel,
 } from "./mock.ts";
 
 export interface SourceFile {
@@ -194,6 +195,7 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
   // interface/type declarations, preferring the node's own file and
   // the file the type was imported from.
   const declarations = collectTypeDeclarations(files);
+  const tables = collectDrizzleTables(files);
   for (const file of files) {
     const imports = importMap(file, knownPaths);
     for (const block of blocksByFile.get(file.path) ?? []) {
@@ -204,7 +206,7 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
           preferred.push(imports.get(bareName) as string);
         }
         const { template, note } = mockTemplateForType(
-          input.typeText, declarations, preferred);
+          input.typeText, declarations, preferred, tables);
         if (template !== undefined) input.mockTemplate = template;
         if (note !== undefined) input.mockNote = note;
       }
