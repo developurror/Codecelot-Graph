@@ -2,22 +2,27 @@
 // Heuristic parser: honest confidence labels say what was resolved or guessed.
 
 import type { BlockInput, GraphIndex, GraphNode, GraphWire } from "./types.js";
+import {
+  collectTypeDeclarations, matchingBracket, mockTemplateForType, splitTopLevel,
+} from "./mock.ts";
 
 export interface SourceFile {
   path: string; // workspace-relative
   text: string;
 }
 
+// Prefix patterns only; the parameter list is read with bracket
+// matching so object types and function types inside it survive.
 const FUNCTION_PATTERNS = [
-  // export async function name(inputs) { / function name(inputs) {
-  /(?:^|\n)\s*(export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::[^{]+)?\{/g,
-  // export const name = async (inputs) => { / const name = (inputs) => {
-  /(?:^|\n)\s*(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?\(([^)]*)\)\s*(?::[^=>]+)?=>\s*\{/g,
+  // export async function name( / function name(
+  /(?:^|\n)\s*(export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/g,
+  // export const name = async ( / const name = (
+  /(?:^|\n)\s*(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?\(/g,
 ];
 
 const ROUTE_PATTERN = /\b(?:app|router|server)\.(get|post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]/g;
 const CALL_PATTERN = /\b([A-Za-z_$][\w$]*)\s*\(/g;
-const IMPORT_PATTERN = /import\s+(?:\{([^}]+)\}|([A-Za-z_$][\w$]*))\s+from\s+['"`]([^'"`]+)['"`]/g;
+const IMPORT_PATTERN = /import\s+(?:type\s+)?(?:\{([^}]+)\}|([A-Za-z_$][\w$]*)(?:\s*,\s*\{([^}]+)\})?)\s+from\s+['"`]([^'"`]+)['"`]/g;
 const JSX_HANDLER_PATTERN = /on[A-Z][A-Za-z]*=\{\s*(?:\([^)]*\)\s*=>\s*)?([A-Za-z_$][\w$]*)\s*(?:\(|\})/g;
 
 const NOT_CALLS = new Set([
@@ -55,14 +60,35 @@ function closingBrace(text: string, openIndex: number): number {
 }
 
 // Parse a parameter list into name and type text pairs.
+// Splits respect brackets, so Record<string, number> stays one type.
 export function parseInputs(paramText: string): BlockInput[] {
   if (!paramText.trim()) return [];
-  return paramText.split(",").filter((part) => part.trim()).map((part) => {
-    const [namePart, ...typeParts] = part.split(":");
-    const name = namePart.trim().replace(/^\.\.\./, "").split("=")[0].trim();
-    const typeText = typeParts.join(":").trim().split("=")[0].trim();
-    return { name: name || "input", typeText: typeText || "unknown" };
-  }).filter((input) => input.name.length > 0);
+  return splitTopLevel(paramText, ",")
+    .filter((part) => part.trim())
+    .map((part) => {
+      const colonParts = splitTopLevel(part, ":");
+      const rawName = (colonParts[0] ?? "").trim()
+        .replace(/^\.\.\./, "")
+        .replace(/^(?:private|public|protected|readonly)\s+/, "");
+      const name = rawName.startsWith("{") || rawName.startsWith("[")
+        ? "input"
+        : rawName.split("=")[0].trim().replace(/\?$/, "");
+      let typeText = colonParts.slice(1).join(":").trim();
+      // Drop a default value: post: DbPost = fallback. A lone "=" at
+      // depth zero, not the "=>" of a function type.
+      let depth = 0;
+      for (let i = 0; i < typeText.length; i++) {
+        const ch = typeText[i];
+        if ("([{<".includes(ch)) depth++;
+        else if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
+        else if (ch === "=" && depth === 0 && typeText[i + 1] !== ">") {
+          typeText = typeText.slice(0, i).trim();
+          break;
+        }
+      }
+      return { name: name || "input", typeText: typeText || "unknown" };
+    })
+    .filter((input) => input.name.length > 0);
 }
 
 interface FoundBlock {
@@ -80,7 +106,10 @@ function findBlocks(file: SourceFile): FoundBlock[] {
     while ((match = pattern.exec(file.text)) !== null) {
       const exported = Boolean(match[1]);
       const name = match[2];
-      const openBrace = file.text.indexOf("{", match.index + match[0].length - 1);
+      const openParen = match.index + match[0].length - 1;
+      const closeParen = matchingBracket(file.text, openParen);
+      const paramText = file.text.slice(openParen + 1, closeParen);
+      const openBrace = file.text.indexOf("{", closeParen);
       const closeBrace = closingBrace(file.text, openBrace);
       const bodyText = file.text.slice(openBrace, closeBrace + 1);
       const sideEffects = SIDE_EFFECT_HINTS
@@ -99,7 +128,7 @@ function findBlocks(file: SourceFile): FoundBlock[] {
             endLine: lineAt(file.text, closeBrace),
           },
           entryPoint: false,
-          inputs: parseInputs(match[3] ?? ""),
+          inputs: parseInputs(paramText),
           sideEffects,
           confidence: "resolved",
         },
@@ -115,7 +144,7 @@ function importMap(file: SourceFile, knownPaths: Set<string>): Map<string, strin
   IMPORT_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = IMPORT_PATTERN.exec(file.text)) !== null) {
-    const source = match[3];
+    const source = match[4];
     if (!source.startsWith(".")) continue;
     const dir = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "";
     const base = normalizePath(`${dir}/${source}`);
@@ -123,9 +152,14 @@ function importMap(file: SourceFile, knownPaths: Set<string>): Map<string, strin
       base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx")]
       .find((candidate) => knownPaths.has(candidate));
     if (!target) continue;
-    const names = match[1]
-      ? match[1].split(",").map((part) => part.trim().split(/\s+as\s+/).pop() ?? "")
-      : [match[2]];
+    const namedList = match[1] ?? match[3];
+    const names = [
+      ...(match[2] ? [match[2]] : []),
+      ...(namedList
+        ? namedList.split(",").map((part) =>
+            part.trim().replace(/^type\s+/, "").split(/\s+as\s+/).pop() ?? "")
+        : []),
+    ];
     for (const name of names) if (name) map.set(name, target);
   }
   return map;
@@ -154,6 +188,27 @@ export function indexFiles(files: SourceFile[]): GraphIndex {
     const blocks = findBlocks(file);
     blocksByFile.set(file.path, blocks);
     nodes.push(...blocks.map((block) => block.node));
+  }
+
+  // Structured probe mocks: resolve each input's named type against
+  // interface/type declarations, preferring the node's own file and
+  // the file the type was imported from.
+  const declarations = collectTypeDeclarations(files);
+  for (const file of files) {
+    const imports = importMap(file, knownPaths);
+    for (const block of blocksByFile.get(file.path) ?? []) {
+      for (const input of block.node.inputs) {
+        const bareName = input.typeText.trim().match(/^([A-Za-z_$][\w$]*)/)?.[1];
+        const preferred = [file.path];
+        if (bareName && imports.has(bareName)) {
+          preferred.push(imports.get(bareName) as string);
+        }
+        const { template, note } = mockTemplateForType(
+          input.typeText, declarations, preferred);
+        if (template !== undefined) input.mockTemplate = template;
+        if (note !== undefined) input.mockNote = note;
+      }
+    }
   }
 
   const nodeByFileAndName = new Map(nodes.map((node) => [node.id, node]));

@@ -2,6 +2,7 @@
 // Talks to the extension host with postMessage; demo data outside VS Code.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  DiffState,
   GraphIndex,
   GraphMode,
   HostMessage,
@@ -9,8 +10,9 @@ import type {
   ProbeResult,
 } from "../../../shared/src/types";
 import { NodeCard } from "./components/NodeCard";
+import { DiffPanel } from "./components/DiffPanel";
 import { ProbePanel } from "./components/ProbePanel";
-import { demoBudgets, demoIndex, demoProbeResult } from "./demo";
+import { demoBudgets, demoDiff, demoIndex, demoProbeResult } from "./demo";
 import { NODE_HEIGHT, NODE_WIDTH, callOrder, chainOf, layoutGraph } from "./layout";
 import { getVsCodeApi, postToHost } from "./vscode";
 
@@ -35,6 +37,8 @@ export default function App() {
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [probeResult, setProbeResult] = useState<ProbeResult | undefined>(undefined);
+  const [diffState, setDiffState] = useState<DiffState | undefined>(
+    isDemo ? demoDiff : undefined);
   const [liveRunning, setLiveRunning] = useState(false);
   const [liveNote, setLiveNote] = useState("");
   const [error, setError] = useState("");
@@ -103,6 +107,9 @@ export default function App() {
           break;
         case "error":
           setError(message.message);
+          break;
+        case "diff":
+          setDiffState(message.diff);
           break;
       }
     };
@@ -189,7 +196,17 @@ export default function App() {
 
   const selectNode = (nodeId: string) => {
     setSelectedId(nodeId);
-    postToHost({ type: "revealNode", nodeId });
+    // Diff mode opens the diff editor; other modes reveal the code.
+    if (mode === "diff") {
+      if (!isDemo) postToHost({ type: "openDiff", nodeId });
+    } else {
+      postToHost({ type: "revealNode", nodeId });
+    }
+  };
+
+  const changeMode = (next: GraphMode) => {
+    setMode(next);
+    if (next === "diff" && !isDemo) postToHost({ type: "requestDiff" });
   };
 
   const toggleFocus = (nodeId: string) =>
@@ -264,7 +281,7 @@ export default function App() {
               key={entry.id}
               className={mode === entry.id ? "mode-button mode-button-active" : "mode-button"}
               title={`${entry.label} mode`}
-              onClick={() => setMode(entry.id)}
+              onClick={() => changeMode(entry.id)}
             >
               <span className={`codicon ${entry.icon}`} aria-hidden="true" /> {entry.label}
             </button>
@@ -448,6 +465,7 @@ export default function App() {
                   mode={mode}
                   calleeNames={calleeNames.get(node.id) ?? []}
                   run={runById.get(node.id)}
+                  diff={diffState?.nodes[node.id]}
                   budgetMillis={budgets[node.id]}
                   selected={selectedId === node.id}
                   highlighted={highlightedId === node.id}
@@ -462,7 +480,17 @@ export default function App() {
           )}
         </div>
 
-        {selectedNode && (
+        {selectedNode && mode === "diff" && (
+          <DiffPanel
+            node={selectedNode}
+            diff={diffState}
+            onOpenDiff={(nodeId) => {
+              if (!isDemo) postToHost({ type: "openDiff", nodeId });
+            }}
+            onClose={() => setSelectedId(null)}
+          />
+        )}
+        {selectedNode && mode !== "diff" && (
           <ProbePanel
             node={selectedNode}
             result={probeResult}

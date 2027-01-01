@@ -6,11 +6,16 @@
 import vm from "node:vm";
 import type { GraphIndex, NodeRunResult, ProbeResult } from "./types.js";
 import type { SourceFile } from "./indexer.js";
+import { matchingBracket } from "./mock.ts";
 
 // Turn a typed mock value from the form into a real value.
 export function parseMockValue(raw: string, typeText: string): unknown {
   const text = raw.trim();
   if (typeText === "boolean") return text === "true";
+  if (typeText === "Date") {
+    const date = new Date(text);
+    return Number.isNaN(date.getTime()) ? text : date;
+  }
   if (typeText === "number" || typeText === "int" || typeText === "float") {
     const value = Number(text);
     return Number.isNaN(value) ? text : value;
@@ -51,18 +56,605 @@ export function valueText(value: unknown): string {
   return text.length > 120 ? `${text.slice(0, 117)}...` : text;
 }
 
-// Strip simple TypeScript types so vm can run the source.
-// Handles annotations on params/returns/vars and interface/type blocks.
+// Strip TypeScript types so vm can run the source.
+// This is a small scanner, not regex character classes: type
+// annotations are skipped with bracket matching, so forms like
+// const x: Record<'a', number> = ..., const { a }: T = ...,
+// let x!: T, db.select<T>(...), and x as { a: string } all strip
+// cleanly. (The old regex left those annotations in place, and V8
+// reported them as "Missing initializer in const declaration".)
+
+const TYPE_KEYWORDS = new Set([
+  "keyof", "typeof", "infer", "readonly", "unique", "abstract",
+  "asserts", "new", "is", "extends", "in", "out",
+]);
+
+// Skip whitespace and comments starting at i.
+function skipSpace(text: string, i: number): number {
+  while (i < text.length) {
+    if (/\s/.test(text[i])) i++;
+    else if (text.startsWith("//", i)) {
+      const end = text.indexOf("\n", i);
+      i = end === -1 ? text.length : end;
+    } else if (text.startsWith("/*", i)) {
+      const end = text.indexOf("*/", i + 2);
+      i = end === -1 ? text.length : end + 2;
+    } else break;
+  }
+  return i;
+}
+
+// Index just past a quoted string or template literal at i.
+// Template ${...} expressions are skipped with bracket matching.
+function skipQuotedAt(text: string, i: number): number {
+  const quote = text[i];
+  i++;
+  while (i < text.length) {
+    if (text[i] === "\\") i += 2;
+    else if (quote === "`" && text.startsWith("${", i)) {
+      i = matchingBracket(text, i + 1) + 1;
+    } else if (text[i] === quote) return i + 1;
+    else i++;
+  }
+  return text.length;
+}
+
+// Consume one primary type at i; returns the index just past it,
+// or i itself when no type starts there.
+function consumePrimaryType(text: string, i: number): number {
+  i = skipSpace(text, i);
+  const ch = text[i];
+  if (ch === undefined) return i;
+  if (ch === "'" || ch === '"' || ch === "`") return skipQuotedAt(text, i);
+  if (ch === "{" || ch === "(" || ch === "[") {
+    return matchingBracket(text, i) + 1;
+  }
+  if (ch === "-" && /\d/.test(text[i + 1] ?? "")) {
+    const match = text.slice(i).match(/^-\d+(\.\d+)?/);
+    return i + (match?.[0].length ?? 1);
+  }
+  if (/\d/.test(ch)) {
+    const match = text.slice(i).match(/^\d+(\.\d+)?/);
+    return i + (match?.[0].length ?? 1);
+  }
+  const ident = text.slice(i).match(/^[A-Za-z_$][\w$]*/);
+  if (!ident) return i;
+  let end = i + ident[0].length;
+  if (TYPE_KEYWORDS.has(ident[0])) {
+    // keyof T, typeof x.y, infer U, readonly T[], new (...) => T
+    const next = consumePrimaryType(text, end);
+    return next > end ? consumeTypeSuffixes(text, next) : end;
+  }
+  // Dotted names: ns.Type, typeof posts.$inferSelect
+  for (;;) {
+    const dot = text.slice(end).match(/^\s*\.\s*[A-Za-z_$][\w$]*/);
+    if (!dot) break;
+    end += dot[0].length;
+  }
+  return consumeTypeSuffixes(text, end);
+}
+
+// Consume <args>, [], and .name suffixes after a primary type.
+function consumeTypeSuffixes(text: string, i: number): number {
+  for (;;) {
+    const at = skipSpace(text, i);
+    if (text[at] === "<") {
+      i = matchingBracket(text, at) + 1;
+    } else if (text.startsWith("[]", at)) {
+      i = at + 2;
+    } else if (text[at] === ".") {
+      const dot = text.slice(at).match(/^\.\s*[A-Za-z_$][\w$]*/);
+      if (!dot) return i;
+      i = at + dot[0].length;
+    } else {
+      return i;
+    }
+  }
+}
+
+// Consume a full type expression at i: unions, intersections,
+// conditionals, and function types included. Stops before the
+// first token that cannot continue a type (=, ;, ,, ), ...).
+export function consumeType(text: string, i: number): number {
+  let end = consumePrimaryType(text, i);
+  if (end === skipSpace(text, i)) return i;
+  // "=>" continues a type only after a parenthesized parameter list:
+  // (): string => body is an arrow function, (): () => string {}
+  // returns a function type.
+  let arrowAllowed = text[skipSpace(text, i)] === "(";
+  for (;;) {
+    const at = skipSpace(text, end);
+    const ch = text[at];
+    if (ch === "|" || ch === "&") {
+      const next = consumePrimaryType(text, at + 1);
+      if (next === skipSpace(text, at + 1)) return end;
+      end = next;
+      arrowAllowed = text[skipSpace(text, at + 1)] === "(";
+    } else if (text.startsWith("=>", at) && arrowAllowed) {
+      const next = consumeType(text, at + 2);
+      if (next === at + 2) return end;
+      end = next;
+      arrowAllowed = false;
+    } else if (text.slice(at).match(/^extends\b/)) {
+      // Conditional type: T extends U ? A : B
+      const condition = consumeType(text, at + "extends".length);
+      const question = skipSpace(text, condition);
+      if (text[question] !== "?") return end;
+      const whenTrue = consumeType(text, question + 1);
+      const colon = skipSpace(text, whenTrue);
+      if (text[colon] !== ":") return end;
+      end = consumeType(text, colon + 1);
+    } else if (ch === "?") {
+      // Mapped/conditional remnants; only continue past a full ? A : B.
+      const whenTrue = consumeType(text, at + 1);
+      const colon = skipSpace(text, whenTrue);
+      if (text[colon] !== ":") return end;
+      end = consumeType(text, colon + 1);
+    } else {
+      return end;
+    }
+  }
+}
+
+// Remove interface and type alias declarations (balanced bodies).
+function stripTypeDeclarations(source: string): string {
+  let code = removeSpans(source, /(?:^|\n)[ \t]*(?:export\s+)?(?:declare\s+)?interface\s+[A-Za-z_$][\w$]*(?:<[^>]*>)?(?:\s+extends\s+[^{]+)?\s*\{/g,
+    (text, match) => matchingBracket(text, match.index + match[0].length - 1) + 1);
+  code = removeSpans(code, /(?:^|\n)[ \t]*(?:export\s+)?(?:declare\s+)?type\s+[A-Za-z_$][\w$]*(?:<[^>]*>)?\s*=\s*/g,
+    (text, match) => {
+      let i = match.index + match[0].length;
+      // Object and intersection aliases can span lines; consume the
+      // type expression, then an optional semicolon.
+      i = consumeType(text, i);
+      i = skipSpace(text, i);
+      if (text[i] === ";") i++;
+      return i;
+    });
+  return code;
+}
+
+// Remove every span matched by pattern, extended by endOf(text, match).
+// The leading newline in patterns is kept so line numbers roughly hold.
+function removeSpans(
+  source: string,
+  pattern: RegExp,
+  endOf: (text: string, match: RegExpExecArray) => number,
+): string {
+  let result = "";
+  let last = 0;
+  pattern.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const end = endOf(source, match);
+    if (end <= match.index) continue;
+    const keep = match[0].startsWith("\n") ? "\n" : "";
+    result += source.slice(last, match.index) + keep;
+    last = end;
+    pattern.lastIndex = end;
+  }
+  return result + source.slice(last);
+}
+
+// Replace every span matched by pattern; fn returns the span end
+// and the replacement text.
+function replaceSpans(
+  source: string,
+  pattern: RegExp,
+  fn: (text: string, match: RegExpExecArray) =>
+    { end: number; replacement: string } | null,
+): string {
+  let result = "";
+  let last = 0;
+  pattern.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const outcome = fn(source, match);
+    if (!outcome || outcome.end <= match.index) continue;
+    result += source.slice(last, match.index) + outcome.replacement;
+    last = outcome.end;
+    pattern.lastIndex = outcome.end;
+  }
+  return result + source.slice(last);
+}
+
+// Remove annotations after variable bindings:
+// const x: T = ..., const { a }: T = ..., let x!: T, let x: T;
+function stripVariableAnnotations(source: string): string {
+  let result = "";
+  let i = 0;
+  const pattern = /\b(const|let|var)\s+/g;
+  let match: RegExpExecArray | null;
+  let last = 0;
+  while ((match = pattern.exec(source)) !== null) {
+    let at = match.index + match[0].length;
+    // One declaration can hold several declarators: let a: T, b: U;
+    for (;;) {
+      at = skipSpace(source, at);
+      if (source[at] === "{" || source[at] === "[") {
+        at = matchingBracket(source, at) + 1;
+      } else {
+        const ident = source.slice(at).match(/^[A-Za-z_$][\w$]*/);
+        if (!ident) break;
+        at += ident[0].length;
+      }
+      at = skipSpace(source, at);
+      if (source[at] === "!" && source[at + 1] !== "=") at++; // definite assignment
+      at = skipSpace(source, at);
+      if (source[at] === ":") {
+        const typeEnd = consumeType(source, at + 1);
+        if (typeEnd > at + 1) {
+          result += source.slice(last, at);
+          last = typeEnd;
+          at = typeEnd;
+        }
+      }
+      // Skip the initializer to find a possible next declarator.
+      at = skipSpace(source, at);
+      if (source[at] === ",") {
+        at++;
+        continue;
+      }
+      if (source[at] !== "=" || source[at + 1] === "=" || source[at + 1] === ">") break;
+      at = skipInitializer(source, at + 1);
+      at = skipSpace(source, at);
+      if (source[at] !== ",") break;
+      at++;
+    }
+    pattern.lastIndex = Math.max(pattern.lastIndex, at);
+  }
+  return result + source.slice(last);
+}
+
+// Skip an initializer expression up to a top-level , or ; or the
+// closing bracket of an enclosing for-loop header.
+function skipInitializer(text: string, i: number): number {
+  let depth = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i = skipQuotedAt(text, i);
+      continue;
+    }
+    if (text.startsWith("//", i)) {
+      const end = text.indexOf("\n", i);
+      i = end === -1 ? text.length : end;
+      continue;
+    }
+    if ("([{".includes(ch)) depth++;
+    else if (")]}".includes(ch)) {
+      if (depth === 0) return i;
+      depth--;
+    } else if (depth === 0 && (ch === "," || ch === ";")) {
+      return i;
+    }
+    i++;
+  }
+  return i;
+}
+
+// Bracket stack top at a position: "(", "{", "[", or "" at top level.
+// Strings and comments are skipped. Used to tell parameter lists
+// apart from object literals: f({ a: 1, b: 2 }) is not annotated.
+function bracketStackTop(text: string, upto: number): string {
+  const stack: string[] = [];
+  for (let i = 0; i < upto; i++) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i = skipQuotedAt(text, i) - 1;
+      continue;
+    }
+    if (text.startsWith("//", i)) {
+      const end = text.indexOf("\n", i);
+      i = end === -1 ? upto : Math.min(end, upto);
+      continue;
+    }
+    if ("([{".includes(ch)) stack.push(ch);
+    else if (")]}".includes(ch)) stack.pop();
+  }
+  return stack[stack.length - 1] ?? "";
+}
+
+// Remove parameter annotations: (post: DbPost, count?: number = 1)
+// and parameter properties: constructor(private db: Db).
+function stripParameterAnnotations(source: string): string {
+  let result = "";
+  let last = 0;
+  const pattern = /([(,]\s*(?:\.\.\.\s*)?(?:(?:private|public|protected|readonly|override)\s+)*[A-Za-z_$][\w$]*)\??\s*:/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const colon = match.index + match[0].length - 1;
+    // Inside { } or [ ] this colon belongs to an object entry or a
+    // destructuring rename, not a parameter annotation.
+    if (bracketStackTop(source, colon) !== "(") continue;
+    const typeEnd = consumeType(source, colon + 1);
+    if (typeEnd <= colon + 1) continue;
+    // The token after the type must end a parameter.
+    const after = skipSpace(source, typeEnd);
+    if (!",)=".includes(source[after] ?? "")) continue;
+    const keep = match[1].replace(
+      /\b(?:private|public|protected|readonly|override)\s+/g, "");
+    result += source.slice(last, match.index) + keep;
+    last = typeEnd;
+    pattern.lastIndex = typeEnd;
+  }
+  return result + source.slice(last);
+}
+
+// Remove return type annotations: function f(): T {, () : T =>,
+// method(): asserts x is T {, and overload signatures ending in ;
+function stripReturnAnnotations(source: string): string {
+  let result = "";
+  let last = 0;
+  const pattern = /\)\s*:/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const colon = match.index + match[0].length - 1;
+    const typeEnd = consumeType(source, colon + 1);
+    if (typeEnd <= colon + 1) continue;
+    const after = skipSpace(source, typeEnd);
+    const follows = source[after];
+    if (follows !== "{" && follows !== ";" && !source.startsWith("=>", after)) {
+      continue;
+    }
+    result += source.slice(last, match.index + 1);
+    last = typeEnd;
+    pattern.lastIndex = typeEnd;
+  }
+  return result + source.slice(last);
+}
+
+// Remove "as T" / "satisfies T" casts with full type expressions.
+function stripCasts(source: string): string {
+  let result = "";
+  let last = 0;
+  const pattern = /\b(as|satisfies)\s+/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const before = source.slice(Math.max(0, match.index - 24), match.index);
+    // obj.as, const as = ... are identifiers, not casts.
+    if (/\.\s*$/.test(before) || /\b(?:const|let|var|function|class)\s+$/.test(before)) {
+      continue;
+    }
+    const typeStart = match.index + match[0].length;
+    const typeEnd = consumeType(source, typeStart);
+    if (typeEnd <= typeStart) continue;
+    result += source.slice(last, match.index).replace(/\s+$/, "");
+    last = typeEnd;
+    pattern.lastIndex = typeEnd;
+  }
+  return result + source.slice(last);
+}
+
+// Remove generic type arguments on calls and declarations:
+// db.select<T>(...), function foo<T>(...), new Map<K, V>().
+function stripGenericArguments(source: string): string {
+  let result = "";
+  let last = 0;
+  const pattern = /([A-Za-z_$][\w$]*)\s*</g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const open = match.index + match[0].length - 1;
+    const close = matchingBracket(source, open);
+    const after = skipSpace(source, close + 1);
+    const inner = source.slice(open + 1, close);
+    // Only when a call, template tag, or parameter list follows, and
+    // the inside reads as types rather than a comparison chain.
+    const callFollows = source[after] === "(" || source[after] === "`";
+    const typeLike = /^[A-Za-z_$'"{\[(\s]/.test(inner)
+      && !/[+\-*/%!?]/.test(inner.replace(/=>/g, ""));
+    if (!callFollows || !typeLike) continue;
+    result += source.slice(last, match.index) + match[1];
+    last = close + 1;
+    pattern.lastIndex = close + 1;
+  }
+  return result + source.slice(last);
+}
+
+
+// Remove typed field annotations inside class bodies:
+// class Repo { db: Db; count: number = 0; #cache: Map<K, V>; }
+// Abstract method signatures and index signatures go entirely.
+function stripClassFields(source: string): string {
+  const edits: Array<{ start: number; end: number }> = [];
+  const classPattern = /\bclass\s+(?:[A-Za-z_$][\w$]*)?\s*(?:<[^>]*>)?[^{]*\{/g;
+  let match: RegExpExecArray | null;
+  while ((match = classPattern.exec(source)) !== null) {
+    const open = match.index + match[0].length - 1;
+    const close = matchingBracket(source, open);
+    // Walk members at depth 1 of the class body.
+    let i = open + 1;
+    while (i < close) {
+      i = skipSpace(source, i);
+      if (i >= close) break;
+      const memberStart = i;
+      // Modifiers, in any order.
+      let isAbstract = false;
+      for (;;) {
+        const modifier = source.slice(i).match(
+          /^(private|public|protected|readonly|abstract|override|static|accessor|async|declare)\s+/);
+        if (!modifier) break;
+        if (modifier[1] === "abstract" || modifier[1] === "declare") {
+          isAbstract = true;
+        }
+        i += modifier[0].length;
+      }
+      // Index signature: [key: string]: T;
+      if (source[i] === "[") {
+        const bracketClose = matchingBracket(source, i);
+        const colon = skipSpace(source, bracketClose + 1);
+        if (source[colon] === ":") {
+          const typeEnd = consumeType(source, colon + 1);
+          const after = skipSpace(source, typeEnd);
+          edits.push({ start: memberStart, end: source[after] === ";" ? after + 1 : typeEnd });
+          i = after + 1;
+          continue;
+        }
+      }
+      const name = source.slice(i).match(/^(#[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)/);
+      if (!name) {
+        i++;
+        continue;
+      }
+      i += name[0].length;
+      // Generic method: name<T>(...)
+      const genericAt = skipSpace(source, i);
+      if (source[genericAt] === "<") {
+        const genericClose = matchingBracket(source, genericAt);
+        if (source[skipSpace(source, genericClose + 1)] === "(") {
+          edits.push({ start: genericAt, end: genericClose + 1 });
+          i = genericClose + 1;
+        }
+      }
+      i = skipSpace(source, i);
+      if (source[i] === "?" || source[i] === "!") i++;
+      i = skipSpace(source, i);
+      if (source[i] === ":") {
+        const typeEnd = consumeType(source, i + 1);
+        if (typeEnd > i + 1) {
+          edits.push({ start: i, end: typeEnd });
+          i = typeEnd;
+        }
+      }
+      // Skip the rest of the member: initializer, method body, or ;
+      i = skipClassMember(source, i, close);
+      if (isAbstract) {
+        // Abstract/declare members have no body; drop the signature.
+        edits.push({ start: memberStart, end: i });
+      }
+    }
+    // Nested classes are found by continuing the scan inside.
+    classPattern.lastIndex = open + 1;
+  }
+  let result = source;
+  const sorted = edits
+    .filter((edit, index) => edits.findIndex(
+      (other) => other.start === edit.start && other.end === edit.end) === index)
+    .sort((a, b) => b.start - a.start);
+  for (const edit of sorted) {
+    result = result.slice(0, edit.start) + result.slice(edit.end);
+  }
+  return result;
+}
+
+// Skip one class member from just after its name/annotation:
+// returns the index just past its ; or its method body.
+function skipClassMember(text: string, i: number, limit: number): number {
+  let depth = 0;
+  while (i < limit) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i = skipQuotedAt(text, i);
+      continue;
+    }
+    if ("([{".includes(ch)) {
+      if (ch === "{" && depth === 0) {
+        // Method body or object initializer; either way it ends
+        // the member when followed by the next member or }.
+        const close = matchingBracket(text, i);
+        const after = skipSpace(text, close + 1);
+        if (text[after] === ";" ) return after + 1;
+        // An initializer can continue: = { ... }.method()
+        if (text[after] === "." || text[after] === "(" || text[after] === "[") {
+          i = close + 1;
+          continue;
+        }
+        return close + 1;
+      }
+      depth++;
+    } else if (")]}".includes(ch)) {
+      if (depth === 0) return i;
+      depth--;
+    } else if (ch === ";" && depth === 0) {
+      return i + 1;
+    }
+    i++;
+  }
+  return i;
+}
+
 export function stripTypes(source: string): string {
-  return source
-    .replace(/^\s*import\s+type\s+[^;]+;/gm, "")
-    .replace(/^\s*export\s+type\s+\{[^}]+\}\s*(?:from\s+['"][^'"]+['"])?;?/gm, "")
-    .replace(/^\s*(export\s+)?(interface|type)\s+[A-Za-z_$][\w$]*[^{=]*(\{[^}]*\}|=[^;]+;)/gm, "")
-    .replace(/\)\s*:\s*[A-Za-z_$][\w$<>\[\]|&'\",. ]*?(?=\s*(?:\{|=>))/g, ")")
-    .replace(/([(,]\s*[A-Za-z_$][\w$]*)\??\s*:\s*[A-Za-z_$'\"][\w$<>\[\]|&'\" ,.]*?(?=[,)])/g, "$1")
-    .replace(/(\b(?:const|let|var)\s+[A-Za-z_$][\w$]*)\s*:\s*[A-Za-z_$][\w$<>\[\]|& ,.]*?(?=\s*=)/g, "$1")
-    .replace(/\s+(?:as|satisfies)\s+[A-Za-z_$][\w$<>\[\]]*/g, "")
-    .replace(/\b(?:private|public|protected|readonly|abstract|declare)\s+(?=[A-Za-z_$#][\w$]*\s*[:=(])/g, "");
+  let code = source;
+  code = code.replace(/^\s*import\s+type\s+[^;]+;/gm, "");
+  code = code.replace(/^\s*export\s+type\s+\{[^}]+\}\s*(?:from\s+['"][^'"]+['"])?;?/gm, "");
+  // declare statements carry no runtime code.
+  code = removeSpans(code, /(?:^|\n)[ \t]*declare\s+(?:const|let|var|function|class|module|namespace|global)\b/g,
+    (text, match) => {
+      let i = match.index + match[0].length;
+      // A declare block ends at its balanced body or its semicolon.
+      let depth = 0;
+      while (i < text.length) {
+        const ch = text[i];
+        if (ch === "'" || ch === '"' || ch === "`") {
+          i = skipQuotedAt(text, i);
+          continue;
+        }
+        if (ch === "{" && depth === 0 && /module|namespace|global|class/.test(match[0])) {
+          return matchingBracket(text, i) + 1;
+        }
+        if ("([{".includes(ch)) depth++;
+        else if (")]}".includes(ch)) depth = Math.max(0, depth - 1);
+        else if (ch === ";" && depth === 0) return i + 1;
+        else if (ch === "\n" && depth === 0 && !/function|class/.test(match[0])) return i;
+        i++;
+      }
+      return i;
+    });
+  code = stripTypeDeclarations(code);
+  // Enums become plain objects with auto-incremented values.
+  code = replaceSpans(
+    code,
+    /(?:^|\n)([ \t]*)(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)\s*\{/g,
+    (text, match) => {
+      const open = match.index + match[0].length - 1;
+      const close = matchingBracket(text, open);
+      const body = text.slice(open + 1, close);
+      const entries: string[] = [];
+      let nextValue = 0;
+      for (const part of body.split(",")) {
+        const entry = part.trim().match(
+          /^['"]?([A-Za-z_$][\w$]*)['"]?\s*(?:=\s*('[^']*'|"[^"]*"|-?\d+))?$/);
+        if (!entry) continue;
+        if (entry[2] === undefined) {
+          entries.push(`${entry[1]}: ${nextValue}`);
+          nextValue++;
+        } else {
+          entries.push(`${entry[1]}: ${entry[2]}`);
+          if (/^-?\d+$/.test(entry[2])) nextValue = Number(entry[2]) + 1;
+        }
+      }
+      const lead = match[0].startsWith("\n") ? "\n" : "";
+      return {
+        end: close + 1,
+        replacement: `${lead}${match[1]}const ${match[2]} = { ${entries.join(", ")} };`,
+      };
+    });
+  code = stripVariableAnnotations(code);
+  code = stripParameterAnnotations(code);
+  code = stripReturnAnnotations(code);
+  code = stripCasts(code);
+  code = stripGenericArguments(code);
+  // Class heritage: class X<T> extends Y implements A, B {
+  code = code.replace(/\bclass\s+([A-Za-z_$][\w$]*)\s*<[^>]*>/g, "class $1");
+  code = removeSpans(code, /\bimplements\s+/g, (text, match) => {
+    let i = match.index + match[0].length;
+    for (;;) {
+      i = consumeType(text, i);
+      i = skipSpace(text, i);
+      if (text[i] !== ",") return i;
+      i++;
+    }
+  });
+  // Modifiers with no runtime meaning.
+  code = code.replace(
+    /\b(?:private|public|protected|readonly|abstract|override|accessor)\s+(?=[A-Za-z_$#][\w$]*\s*[?!]?\s*[:=(])/g,
+    "");
+  code = stripClassFields(code);
+  // Non-null assertions: x!.y, foo()!, x!;
+  code = code.replace(
+    /([A-Za-z_$][\w$]*|\)|\])!(?=[.\[(;,)\]}?:]|\s*$)/gm, "$1");
+  // Angle-bracket casts in .ts files: const x = <Type>value;
+  code = code.replace(/(=\s*)<[A-Za-z_$][\w$<>\[\]|& ,.]*>/g, "$1");
+  return code;
 }
 
 // One named binding from an import/export list: "a", "a as b", "type A".
