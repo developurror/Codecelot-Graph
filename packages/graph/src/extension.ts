@@ -19,7 +19,7 @@ import { startLive, type LiveSession } from "./live.js";
 
 const CONFIG = {
   maxFiles: 400,
-  includeGlob: "**/*.{ts,tsx,js,jsx,mjs}",
+  includeGlob: "**/*.{ts,tsx,js,jsx,mjs,vue}",
   excludeGlob: "**/{node_modules,dist,out,.git}/**",
 };
 

@@ -5,7 +5,7 @@
 
 import vm from "node:vm";
 import type { GraphIndex, NodeRunResult, ProbeResult } from "./types.js";
-import type { SourceFile } from "./indexer.js";
+import { scriptSourceOf, type SourceFile } from "./indexer.ts";
 import { matchingBracket } from "./mock.ts";
 
 // Turn a typed mock value from the form into a real value.
@@ -838,6 +838,11 @@ export async function runProbe(
 ): Promise<ProbeResult> {
   const entry = index.nodes.find((node) => node.id === entryNodeId);
   if (!entry) return { entryNodeId, results: [], errorText: "Entry node not found in index." };
+  if (entry.kind === "component" || entry.kind === "store") {
+    return { entryNodeId, results: [], errorText:
+      `${entry.name} is a ${entry.kind} node, structure rather than a runnable chain. ` +
+      `Probe one of the functions inside ${entry.range.file} instead.` };
+  }
 
   const results = new Map<string, NodeRunResult>();
   const nodeByFileAndName = new Map(index.nodes.map((node) => [node.id, node]));
@@ -890,13 +895,29 @@ export async function runProbe(
     }
     const base = parts.join("/").replace(/\?.*$/, "");
     return [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`,
-      base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx"),
-      `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.js`]
+      `${base}.vue`, base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx"),
+      `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.js`,
+      `${base}/index.vue`]
       .find((candidate) => fileByPath.has(candidate));
+  }
+
+  // Vite @/ alias for the client src folder; match by path suffix.
+  function resolveAlias(source: string): string | undefined {
+    const rest = source.slice(2);
+    return [...fileByPath.keys()].find((candidate) =>
+      [rest, `${rest}.ts`, `${rest}.js`, `${rest}.vue`, `${rest}/index.ts`]
+        .some((suffix) => candidate === suffix || candidate.endsWith(`/${suffix}`)));
   }
 
   // Resolve an import: relative files load, everything else is a stub.
   function requireFrom(source: string, fromPath: string): Record<string, unknown> {
+    if (source.startsWith("@/")) {
+      const target = resolveAlias(source);
+      if (target) {
+        if (!moduleCache.has(target)) void loadModule(target, new Set([fromPath]));
+        return moduleCache.get(target)?.exports ?? {};
+      }
+    }
     if (source.startsWith(".")) {
       const target = resolveRelative(source, fromPath);
       if (target) {
@@ -922,13 +943,15 @@ export async function runProbe(
     const promise = (async (): Promise<ModuleRecord> => {
       const file = fileByPath.get(path);
       if (!file) return record;
-      const transformed = transformModuleSyntax(file.text, path);
+      const transformed = transformModuleSyntax(scriptSourceOf(file), path);
       const code = stripTypes(transformed.code);
       const { exportLines, importSources } = transformed;
       const nextStack = new Set([...stack, path]);
       await Promise.all(importSources
-        .filter((source) => source.startsWith("."))
-        .map((source) => resolveRelative(source, path))
+        .filter((source) => source.startsWith(".") || source.startsWith("@/"))
+        .map((source) => source.startsWith("@/")
+          ? resolveAlias(source)
+          : resolveRelative(source, path))
         .filter((target): target is string =>
           target !== undefined && !nextStack.has(target))
         .map((target) => loadModule(target, nextStack)));
@@ -961,6 +984,14 @@ export async function runProbe(
             : value;
         },
         setTimeout, clearTimeout, Promise, JSON, Math, Date,
+        // Vue <script setup> compiler macros have no runtime import;
+        // give them inert shapes so component scripts load in probe.
+        defineProps: () => ({}),
+        defineEmits: () => () => {},
+        defineExpose: () => {},
+        defineOptions: () => {},
+        defineModel: () => ({ value: undefined }),
+        withDefaults: (_props: unknown, defaults: unknown) => defaults ?? {},
         process: { cwd: () => "/probe-sandbox", env: {} },
       });
       const script = new vm.Script(

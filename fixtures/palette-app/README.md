@@ -18,6 +18,13 @@ the performance readout. It has no dependencies.
 - `src/PaletteCard.tsx` — a card with an Export button whose `onClick`
   calls `exportPalette`. Another external caller.
 - `src/palette.test.ts` — specs written with `node:test`.
+- `client/src/` — Vue client material: `components/PostCard.vue`
+  (props, emits, template handlers), `views/FeedView.vue` (child
+  component usage), `stores/auth.ts` (Pinia store), `api.ts`
+  (fetch calls). Indexing material like the React card; running it
+  needs a Vue setup, left out on purpose.
+- `server/src/routes/posts.ts` — route registrations the client
+  fetch calls wire to.
 - `scripts/demo.ts` — a small script that imports `exportPalette` and
   prints one export.
 

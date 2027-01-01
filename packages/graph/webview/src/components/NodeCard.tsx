@@ -28,6 +28,8 @@ const KIND_ICONS: Record<GraphNode["kind"], string> = {
   method: "codicon-symbol-method",
   route: "codicon-globe",
   external: "codicon-link-external",
+  component: "codicon-symbol-class",
+  store: "codicon-database",
 };
 
 export function NodeCard(props: Props) {
@@ -115,6 +117,12 @@ function EditionBody({ calleeNames, node }: Props) {
           ? "calls nothing"
           : `calls ${calleeNames.slice(0, 2).join(", ")}${calleeNames.length > 2 ? ` +${calleeNames.length - 2}` : ""}`}
       </div>
+      {(node.emits?.length ?? 0) > 0 && (
+        <div className="node-line" title={`Emits: ${node.emits?.join(", ")}`}>
+          emits {node.emits?.slice(0, 2).join(", ")}
+          {(node.emits?.length ?? 0) > 2 ? ` +${(node.emits?.length ?? 0) - 2}` : ""}
+        </div>
+      )}
       {node.sideEffects.length > 0 && (
         <div className="tag-row">
           {node.sideEffects.map((effect) => (

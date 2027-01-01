@@ -27,11 +27,12 @@ export interface BlockInput {
 export interface GraphNode {
   id: string;
   name: string;
-  kind: "function" | "method" | "route" | "external";
+  kind: "function" | "method" | "route" | "external" | "component" | "store";
   range: SourceRange;
   entryPoint: boolean;
   inputs: BlockInput[];
   sideEffects: string[]; // e.g. ["file"], ["network"]
+  emits?: string[]; // Vue component events from defineEmits
   confidence: Confidence;
 }
 

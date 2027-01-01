@@ -36,6 +36,22 @@ time per node in the chain.
 Probe code runs in a sandbox with no file, network, or process access.
 Imports it cannot load are stubbed and named in the result.
 
+## Vue client
+
+`.vue` single-file components are indexed alongside the server:
+component nodes (props as inputs, emits listed), functions inside
+`<script setup>`, template `@click` handlers as user-action callers,
+child component usage, and Pinia `defineStore` nodes wired from
+`useXStore()` calls.
+Client `fetch` / `api.get(...)` calls with literal paths wire to the
+matching server route node, and routes wire to their handler, so a
+click can be followed from template to handler to route to server.
+Exact method+path matches are labelled resolved; a path prefix
+difference (client `/api/posts`, route `/posts`) is labelled guessed.
+Functions inside a component script can be probed like any function.
+Probing the component or store node itself is refused with a note;
+probe a function inside it instead.
+
 ## Live lighting
 
 **Start live** runs your app command (`codecelotGraph.liveCommand`
@@ -51,11 +67,15 @@ Double-click a node to focus its chain.
 
 ## Honest limits
 
-- JavaScript and TypeScript workspaces only, for now.
+- JavaScript, TypeScript, and Vue single-file components, for now.
+  Options API `methods:` blocks are not indexed yet; `<script setup>`
+  and plain `<script>` functions are.
 - Indexing is heuristic. Wires are labelled resolved, guessed, or
   unresolved, so you can see what the graph actually knows.
 - Live lighting attaches to Node apps only. Browser apps are not
-  attached yet, and each hit pauses the app briefly.
+  attached yet (browser CDP attach is future work), and each hit
+  pauses the app briefly. Vue client nodes light through their
+  server routes for now, not from the browser.
 - The sidebar is narrow; the beside-editor panel gives the graph and
   probe panel more room.
 

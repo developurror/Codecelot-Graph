@@ -464,3 +464,122 @@ test("mockEditorKey separates node and input names", () => {
   assert.notEqual(mockEditorKey("a:b", "c"), mockEditorKey("a", "b:c"));
   assert.equal(mockEditorKey("n1", "post"), mockEditorKey("n1", "post"));
 });
+
+// --- Vue client: SFC components, template wiring, stores, fetch routes ---
+
+import { readFileSync } from "node:fs";
+
+function fixtureFile(path: string) {
+  const url = new URL(`../../../fixtures/palette-app/${path}`, import.meta.url);
+  return { path, text: readFileSync(url, "utf8") };
+}
+
+const vueFiles = [
+  fixtureFile("client/src/components/PostCard.vue"),
+  fixtureFile("client/src/views/FeedView.vue"),
+  fixtureFile("client/src/stores/auth.ts"),
+  fixtureFile("client/src/api.ts"),
+  fixtureFile("server/src/routes/posts.ts"),
+];
+
+test("vue component indexed with props, emits, handlers, child usage", () => {
+  const index = indexFiles(vueFiles);
+  const card = index.nodes.find((node) => node.name === "PostCard");
+  assert.equal(card?.kind, "component");
+  assert.deepEqual(card?.inputs.map((input) => input.name),
+    ["postId", "title", "authorName"]);
+  assert.equal(card?.inputs[0].typeText, "number");
+  assert.deepEqual(card?.emits, ["deleted", "opened"]);
+  // Script functions inside the SFC are nodes with true line numbers.
+  const remove = index.nodes.find((node) => node.name === "removePost");
+  assert.ok(remove);
+  assert.equal(remove.range.file, "client/src/components/PostCard.vue");
+  assert.ok(remove.range.startLine > 10, `line ${remove.range.startLine}`);
+  // Template @click handlers are external callers; handler is entry.
+  const userWire = index.wires.find((wire) =>
+    wire.fromId.includes("#external:") && wire.toId === remove.id);
+  assert.ok(userWire, "User action -> removePost wire");
+  assert.equal(remove.entryPoint, true);
+  // Dotted store handler @click="auth.logout" reaches the store action.
+  const logout = index.nodes.find((node) => node.name === "logout");
+  assert.ok(index.wires.some((wire) =>
+    wire.fromId.includes("#external:") && wire.toId === logout?.id));
+  // FeedView uses <PostCard> and is an entry point view.
+  const feed = index.nodes.find((node) => node.name === "FeedView");
+  assert.equal(feed?.kind, "component");
+  assert.equal(feed?.entryPoint, true);
+  const usage = index.wires.find((wire) =>
+    wire.fromId === feed?.id && wire.toId === card?.id);
+  assert.equal(usage?.confidence, "resolved");
+});
+
+test("pinia store node wired from component and actions indexed", () => {
+  const index = indexFiles(vueFiles);
+  const store = index.nodes.find((node) => node.name === "useAuthStore");
+  assert.equal(store?.kind, "store");
+  const card = index.nodes.find((node) => node.name === "PostCard");
+  assert.ok(index.wires.some((wire) =>
+    wire.fromId === card?.id && wire.toId === store?.id),
+    "PostCard -> useAuthStore");
+  assert.ok(index.nodes.some((node) => node.name === "login"));
+});
+
+test("client fetch calls wire to matching route nodes and handlers", () => {
+  const index = indexFiles(vueFiles);
+  const wireTo = (fromName: string, routeName: string) => {
+    const from = index.nodes.find((node) => node.name === fromName);
+    const route = index.nodes.find((node) => node.name === routeName);
+    return index.wires.find((wire) =>
+      wire.fromId === from?.id && wire.toId === route?.id);
+  };
+  assert.equal(wireTo("fetchPosts", "GET /api/posts")?.confidence, "resolved");
+  // Template literal ${postId} normalizes to :id.
+  assert.equal(wireTo("deletePost", "DELETE /api/posts/:id")?.confidence, "resolved");
+  assert.equal(wireTo("login", "POST /api/login")?.confidence, "resolved");
+  // Route registration wires to its handler function.
+  const route = index.nodes.find((node) => node.name === "GET /api/posts");
+  const handler = index.nodes.find((node) => node.name === "listPosts");
+  assert.ok(index.wires.some((wire) =>
+    wire.fromId === route?.id && wire.toId === handler?.id));
+});
+
+test("fetch with /api prefix split only guesses the route", () => {
+  const index = indexFiles([
+    { path: "client/src/api.ts", text:
+      "export async function load() { return fetch('/api/posts'); }" },
+    { path: "server/src/routes.ts", text:
+      "declare const router: any;\nrouter.get('/posts', () => []);" },
+  ]);
+  const load = index.nodes.find((node) => node.name === "load");
+  const route = index.nodes.find((node) => node.name === "GET /posts");
+  const wire = index.wires.find((candidate) =>
+    candidate.fromId === load?.id && candidate.toId === route?.id);
+  assert.equal(wire?.confidence, "guessed");
+});
+
+test("probe runs a function inside a .vue script setup", async () => {
+  const files = [{
+    path: "client/src/components/Counter.vue",
+    text: `<script setup lang="ts">
+import { ref } from "vue";
+const props = defineProps<{ start: number }>();
+const emit = defineEmits<{ (event: "changed", value: number): void }>();
+const count = ref(props.start);
+function addToCount(amount: number) {
+  return amount * 2 + 1;
+}
+</script>
+<template><button @click="addToCount(1)">{{ count }}</button></template>`,
+  }];
+  const index = indexFiles(files);
+  const add = index.nodes.find((node) => node.name === "addToCount");
+  assert.ok(add);
+  const result = await runProbe(files, index, add.id, { amount: "20" });
+  assert.equal(result.errorText, undefined, result.errorText);
+  assert.ok(result.returnText?.startsWith("41"), result.returnText);
+  // The component node itself honestly refuses to probe.
+  const component = index.nodes.find((node) => node.kind === "component");
+  assert.ok(component);
+  const refused = await runProbe(files, index, component.id, {});
+  assert.ok(refused.errorText?.includes("component node"), refused.errorText);
+});
