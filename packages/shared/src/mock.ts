@@ -31,6 +31,7 @@ export function splitTopLevel(text: string, separator: string): string[] {
       i = skipQuoted(text, i) - 1;
       continue;
     }
+    if (text.startsWith("=>", i)) { i++; continue; }
     if ("([{<".includes(ch)) depth++;
     else if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
     else if (ch === separator && depth === 0) {
@@ -64,6 +65,7 @@ export function matchingBracket(text: string, openIndex: number): number {
       i = skipQuoted(text, i) - 1;
       continue;
     }
+    if (open === "<" && text.startsWith("=>", i)) { i++; continue; }
     if (ch === open) depth++;
     else if (ch === close) {
       depth--;
@@ -88,6 +90,7 @@ export function parseTypeFields(body: string): TypeField[] {
       i = skipQuoted(body, i) - 1;
       continue;
     }
+    if (body.startsWith("=>", i)) { i++; continue; }
     if ("([{<".includes(ch)) depth++;
     else if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
     else if ((ch === ";" || ch === "," || ch === "\n") && depth === 0) {
@@ -178,6 +181,82 @@ export function collectTypeDeclarations(
   return byName;
 }
 
+// --- Drizzle tables: typeof posts.$inferSelect resolves to columns ---
+
+export interface DrizzleTable {
+  name: string; // variable name, e.g. posts
+  file: string;
+  fields: TypeField[]; // typeText holds the guessed JSON kind
+}
+
+const TABLE_PATTERN =
+  /(?:^|\n)\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:sqliteTable|pgTable|mysqlTable)\s*\(/g;
+
+const COLUMN_GUESSES: Record<string, unknown> = {
+  integer: 0, real: 0, numeric: 0, serial: 0, bigserial: 0,
+  smallint: 0, bigint: 0, doublePrecision: 0, decimal: 0,
+  text: "", varchar: "", char: "", uuid: "", time: "", interval: "",
+  boolean: false,
+  timestamp: "2027-01-01T00:00:00.000Z",
+  date: "2027-01-01T00:00:00.000Z",
+  datetime: "2027-01-01T00:00:00.000Z",
+  json: {}, jsonb: {},
+  blob: "", bytea: "",
+};
+
+// Guessed mock value for one column definition expression:
+// integer('created_at', { mode: 'timestamp' }).notNull().$defaultFn(...)
+function columnGuess(expression: string): unknown {
+  if (/\.array\s*\(/.test(expression)) return [];
+  const mode = expression.match(/mode\s*:\s*['"](\w+)['"]/)?.[1];
+  if (mode === "timestamp" || mode === "date" || mode === "timestamp_ms") {
+    return "2027-01-01T00:00:00.000Z";
+  }
+  if (mode === "json") return {};
+  if (mode === "boolean") return false;
+  const builder = expression.trim().match(/^([A-Za-z_$][\w$]*)/)?.[1] ?? "";
+  const guess = COLUMN_GUESSES[builder];
+  // Clone objects so fields never share one {} instance.
+  return guess && typeof guess === "object" ? { ...guess } : guess ?? "";
+}
+
+// Collect drizzle table definitions from every file. The columns
+// object is the second argument; field names are its keys.
+export function collectDrizzleTables(
+  files: SourceFile[],
+): Map<string, DrizzleTable[]> {
+  const byName = new Map<string, DrizzleTable[]>();
+  for (const file of files) {
+    TABLE_PATTERN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TABLE_PATTERN.exec(file.text)) !== null) {
+      const openParen = match.index + match[0].length - 1;
+      const closeParen = matchingBracket(file.text, openParen);
+      const args = splitTopLevel(
+        file.text.slice(openParen + 1, closeParen), ",");
+      const columnsArg = args.find((arg) => arg.trim().startsWith("{"));
+      if (!columnsArg) continue;
+      const body = columnsArg.trim().slice(1, -1);
+      const fields: TypeField[] = [];
+      for (const part of splitTopLevel(body, ",")) {
+        const entry = part.trim().match(
+          /^['"]?([A-Za-z_$][\w$]*)['"]?\s*:\s*([\s\S]+)$/);
+        if (!entry) continue;
+        fields.push({
+          name: entry[1],
+          optional: false,
+          typeText: JSON.stringify(columnGuess(entry[2])),
+        });
+      }
+      if (fields.length === 0) continue;
+      const list = byName.get(match[1]) ?? [];
+      list.push({ name: match[1], file: file.path, fields });
+      byName.set(match[1], list);
+    }
+  }
+  return byName;
+}
+
 const SCALAR_GUESSES: Record<string, unknown> = {
   string: "",
   number: 0,
@@ -204,6 +283,9 @@ export interface MockTemplate {
 
 interface ResolveContext {
   declarations: Map<string, TypeDeclaration[]>;
+  tables: Map<string, DrizzleTable[]>;
+  // Set when a drizzle table supplied the fields, for the panel note.
+  tableNote?: string;
   // Preferred files in order: the node's own file, then files it
   // imports the type from. Any other file is the last resort.
   preferredFiles: string[];
@@ -236,6 +318,22 @@ function guessValue(
   if (promise) {
     const open = text.indexOf("<");
     text = text.slice(open + 1, matchingBracket(text, open)).trim();
+  }
+  // Drizzle inferred row type: typeof posts.$inferSelect / $inferInsert.
+  const inferred = text.match(
+    /^typeof\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.\$(?:inferSelect|inferInsert)$/);
+  if (inferred) {
+    const tableName = inferred[1].split(".").pop() as string;
+    const candidates = context.tables.get(tableName) ?? [];
+    const table = candidates.find(
+      (candidate) => context.preferredFiles.includes(candidate.file))
+      ?? candidates[0];
+    if (!table) {
+      context.unresolved.push(text);
+      return {};
+    }
+    context.tableNote = `${tableName} table in ${table.file}`;
+    return fieldsToValue(table.fields, context, seen);
   }
   // Union: first member that is not null/undefined.
   const union = splitTopLevel(text, "|").map((part) => part.trim());
@@ -338,6 +436,7 @@ export function isStructured(
   context?: ResolveContext,
 ): boolean {
   const text = typeText.trim().replace(/^readonly\s+/, "");
+  if (/^typeof\s+[\w$.]+\.\$(?:inferSelect|inferInsert)$/.test(text)) return true;
   if (text.startsWith("{") || text.startsWith("[")) return true;
   if (/^(Record|Map|Partial|Required|Readonly)\s*</.test(text)) return true;
   if (text.endsWith("[]")) return isStructured(text.slice(0, -2), context);
@@ -365,15 +464,20 @@ export function mockTemplateForType(
   typeText: string,
   declarations: Map<string, TypeDeclaration[]>,
   preferredFiles: string[],
+  tables: Map<string, DrizzleTable[]> = new Map(),
 ): MockTemplate {
   if (!isStructured(typeText)) return {};
-  const context: ResolveContext = { declarations, preferredFiles, unresolved: [] };
+  const context: ResolveContext = {
+    declarations, tables, preferredFiles, unresolved: [],
+  };
   const value = guessValue(typeText, context, new Set());
   const template = JSON.stringify(value, null, 2);
   const bare = typeText.trim().match(/^([A-Za-z_$][\w$]*)/);
   let note: string | undefined;
   if (context.unresolved.length > 0) {
     note = `Type ${[...new Set(context.unresolved)].join(", ")} not found in the workspace. Edit the JSON by hand.`;
+  } else if (bare && context.tableNote) {
+    note = `${bare[1]} from ${context.tableNote}`;
   } else if (bare) {
     const declaration = findDeclaration(bare[1], context);
     if (declaration) note = `${bare[1]} from ${declaration.file}`;

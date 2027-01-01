@@ -605,3 +605,72 @@ select:focus {
 .diff-file-summary {
   margin: 8px 0;
 }
+
+/* Generated mock form */
+.mock-toggle {
+  display: inline-flex;
+  gap: 2px;
+  margin-bottom: 5px;
+}
+.mock-toggle button {
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-size: 11px;
+}
+.mock-toggle button:hover {
+  background: var(--vscode-list-hoverBackground, #2a2d2e);
+}
+.mock-toggle-active {
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #ffffff);
+}
+.mock-group {
+  display: block;
+  margin: 2px 0 2px 8px;
+  padding-left: 6px;
+  border-left: 1px solid var(--vscode-panel-border, #3c3c3c);
+}
+.mock-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.mock-row .mock-key {
+  flex: 0 1 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mock-row input[type="text"],
+.mock-row input[type="number"] {
+  flex: 1;
+  min-width: 0;
+}
+.mock-key {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 12px;
+  cursor: default;
+}
+summary.mock-key {
+  cursor: pointer;
+  margin-bottom: 4px;
+}
+.mock-array-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+.mock-array-item > .mock-group,
+.mock-array-item > .mock-row {
+  flex: 1;
+  min-width: 0;
+}
+.mock-add {
+  padding: 2px 6px;
+  font-size: 11px;
+  border-radius: 3px;
+}
+.mock-add:hover {
+  background: var(--vscode-list-hoverBackground, #2a2d2e);
+}

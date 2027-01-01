@@ -149,7 +149,8 @@ export interface DbPost {
   },
   {
     path: "server/src/db.ts",
-    text: `import type { DbPost } from "./schema.ts";
+    text: `import { db, notifications, users } from "./schema.ts";
+import type { DbPost } from "./schema.ts";
 export function toPostCard(post: DbPost) {
   return { id: post.id, title: post.title, author: post.author.username,
     tags: post.tags.join(","), created: post.createdAt };
@@ -342,4 +343,108 @@ test("diff maps onto nodes with clipped ranges and counts", () => {
   const noRepo = buildDiffState(index, [], false, "Not a git repository.");
   assert.equal(noRepo.isGitRepo, false);
   assert.ok(Object.values(noRepo.nodes).every((entry) => !entry.changed));
+});
+
+// --- Drizzle $inferSelect mocks and destructured typed parameters ---
+
+const drizzleFiles = [
+  {
+    path: "server/src/schema.ts",
+    text: `import { sqliteTable, integer, text, blob } from "drizzle-orm/sqlite-core";
+export const posts = sqliteTable('posts', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  title: text('title').notNull(),
+  imagePath: text('image_path'),
+  commentsAllowed: integer('comments_allowed', { mode: 'boolean' }).notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
+  meta: text('meta', { mode: 'json' }),
+  labels: text('labels').array(),
+  cover: blob('cover'),
+});
+export type DbPost = typeof posts.$inferSelect;
+export type NewPost = typeof posts.$inferInsert;
+export const users = { id: "id", violationCount: "violation_count" };
+export const notifications = { id: "id" };
+export const db = {
+  transaction: (fn) => fn(db),
+  update: () => db, set: () => db, where: () => db, run: () => {},
+  insert: () => db, values: () => db,
+};`,
+  },
+  {
+    path: "server/src/db.ts",
+    text: `import { eq, sql } from "drizzle-orm";
+import { db, notifications, users } from "./schema.ts";
+import type { DbPost } from "./schema.ts";
+export function toPostCard(post: DbPost) {
+  return { id: post.id, title: post.title, created: post.createdAt };
+}
+export function toPostCards(postRows: DbPost[]) {
+  return postRows.map((post) => toPostCard(post));
+}
+export function addNotification(userId: number, type: string, message: string) {
+  return db.insert(notifications).values({ userId, type, message }).run();
+}
+export function recordModerationStrike(userId: number, kind: 'post' | 'comment', reason: string) {
+  return db.transaction((tx) => {
+    tx.update(users)
+      .set({ violationCount: sql\`\${users.violationCount} + 1\` })
+      .where(eq(users.id, userId))
+      .run();
+    return kind + ":" + reason;
+  });
+}
+export function summarize({ id, title }: DbPost) {
+  return id + ":" + title;
+}
+`,
+  },
+];
+
+test("drizzle $inferSelect expands table columns into the mock", () => {
+  const index = indexFiles(drizzleFiles);
+  const node = index.nodes.find((candidate) => candidate.name === "toPostCard");
+  const input = node?.inputs[0];
+  assert.ok(input?.mockTemplate);
+  assert.deepEqual(JSON.parse(input.mockTemplate), {
+    id: 0,
+    title: "",
+    imagePath: "",
+    commentsAllowed: false,
+    createdAt: "2027-01-01T00:00:00.000Z",
+    meta: {},
+    labels: [],
+    cover: "",
+  });
+  assert.equal(input?.mockNote, "DbPost from posts table in server/src/schema.ts");
+  const rows = index.nodes.find((candidate) => candidate.name === "toPostCards");
+  const rowsTemplate = JSON.parse(rows?.inputs[0].mockTemplate ?? "null");
+  assert.equal(rowsTemplate[0].title, "");
+});
+
+test("probe runs db.ts-shaped code: union params, sql template, transaction", async () => {
+  const index = indexFiles(drizzleFiles);
+  const strike = index.nodes.find(
+    (candidate) => candidate.name === "recordModerationStrike");
+  assert.ok(strike);
+  const result = await runProbe(drizzleFiles, index, strike.id, {
+    userId: "1", kind: "post", reason: "spam",
+  });
+  assert.equal(result.errorText, undefined, result.errorText);
+  assert.ok(result.returnText?.startsWith("post:spam"), result.returnText);
+});
+
+test("stripTypes removes destructured parameter annotations", () => {
+  assert.equal(
+    stripTypes("function f({ id, title }: DbPost) { return title; }").trim(),
+    "function f({ id, title }) { return title; }");
+  assert.equal(
+    stripTypes("const f = ({ id }: DbPost = fallback) => id;").trim(),
+    "const f = ({ id } = fallback) => id;");
+  assert.equal(
+    stripTypes("function f([a, b]: [number, string]) { return a; }").trim(),
+    "function f([a, b]) { return a; }");
+  assert.equal(
+    stripTypes("const x = f({ a: 1, b: 2 });").trim(),
+    "const x = f({ a: 1, b: 2 });");
 });

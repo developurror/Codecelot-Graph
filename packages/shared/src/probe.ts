@@ -348,6 +348,11 @@ function bracketStackTop(text: string, upto: number): string {
       i = end === -1 ? upto : Math.min(end, upto);
       continue;
     }
+    if (text.startsWith("/*", i)) {
+      const end = text.indexOf("*/", i + 2);
+      i = end === -1 ? upto : Math.min(end + 2, upto);
+      continue;
+    }
     if ("([{".includes(ch)) stack.push(ch);
     else if (")]}".includes(ch)) stack.pop();
   }
@@ -377,7 +382,28 @@ function stripParameterAnnotations(source: string): string {
     last = typeEnd;
     pattern.lastIndex = typeEnd;
   }
-  return result + source.slice(last);
+  result += source.slice(last);
+  // Destructured parameters: ({ id, title }: DbPost), ([a, b]: Pair).
+  // The colon sits after the closing bracket of the pattern.
+  let destructured = "";
+  let copied = 0;
+  const destructurePattern = /([(,]\s*)(\{|\[)/g;
+  while ((match = destructurePattern.exec(result)) !== null) {
+    const open = match.index + match[0].length - 1;
+    const close = matchingBracket(result, open);
+    let colon = skipSpace(result, close + 1);
+    if (result[colon] === "?") colon = skipSpace(result, colon + 1);
+    if (result[colon] !== ":") continue;
+    if (bracketStackTop(result, colon) !== "(") continue;
+    const typeEnd = consumeType(result, colon + 1);
+    if (typeEnd <= colon + 1) continue;
+    const after = skipSpace(result, typeEnd);
+    if (!",)=".includes(result[after] ?? "")) continue;
+    destructured += result.slice(copied, close + 1);
+    copied = typeEnd;
+    destructurePattern.lastIndex = typeEnd;
+  }
+  return destructured + result.slice(copied);
 }
 
 // Remove return type annotations: function f(): T {, () : T =>,
@@ -761,8 +787,14 @@ export function transformModuleSyntax(
     },
   );
   code = code.replace(/export\s+default\s+/g, "__exports.default = ");
+  // Exported declarations publish their binding after the body runs,
+  // so importing modules see const/class values, not only functions.
+  for (const match of code.matchAll(
+    /^\s*export\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/gm)) {
+    exportLines.push(`__exports.${match[1]} = ${match[1]};`);
+  }
   code = code.replace(
-    /export\s+(?=(?:async\s+)?function|const|let|var|class)/g, "");
+    /export\s+(?=(?:async\s+)?function|const|let|var|class|abstract\s+class)/g, "");
   // Dynamic import and import.meta, common in app entry files.
   code = code.replace(/\bimport\s*\(/g, "__dynamicImport(");
   code = code.replace(
