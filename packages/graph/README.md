@@ -1,1 +1,59 @@
-# @codecelot/graph
+# Codecelot Graph
+
+A visual graph of your code logic, inside VS Code and its forks.
+Blocks are functions, wires are calls, entry points are badged.
+Click a node and the editor jumps to its definition.
+Move the cursor in code and the matching node highlights.
+
+## Open it
+
+- Click the ocelot icon in the activity bar (left icon bar), or
+- Run **Codecelot Graph: Open Graph** from the command palette to open
+  the graph in a panel beside your editor.
+
+Both surfaces show the same graph and stay in sync.
+
+## Modes
+
+- **Edition** — logic map: what calls what.
+- **Debug** — state and errors; a failing node and its editor lines
+  highlight red.
+- **Performance** — call count and self time per node, with a budget
+  you set per node. Over-budget nodes are flagged.
+- **Diff** — card labels for now; full visual diff is planned.
+
+## Probe
+
+Select a node to open the probe panel.
+Inputs come from the function signature, with types shown.
+Edit the mock values, run the probe, and see values, call counts, and
+time per node in the chain.
+Probe code runs in a sandbox with no file, network, or process access.
+Imports it cannot load are stubbed and named in the result.
+
+## Live lighting
+
+**Start live** runs your app command (`codecelotGraph.liveCommand`
+setting) with the Node inspector attached.
+Nodes light in the order they run while you use the app.
+
+## Filter
+
+Type in the filter box to narrow the graph.
+The **Hide filtered** switch hides non-matching nodes;
+turn it off to keep them visible, dimmed.
+Double-click a node to focus its chain.
+
+## Honest limits
+
+- JavaScript and TypeScript workspaces only, for now.
+- Indexing is heuristic. Wires are labelled resolved, guessed, or
+  unresolved, so you can see what the graph actually knows.
+- Live lighting attaches to Node apps only. Browser apps are not
+  attached yet, and each hit pauses the app briefly.
+- The sidebar is narrow; the beside-editor panel gives the graph and
+  probe panel more room.
+
+## Licence
+
+AGPL-3.0-or-later. Copyright (C) 2027 the developurror.

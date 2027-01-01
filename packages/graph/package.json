@@ -4,6 +4,7 @@
   "description": "Visual graph of your code logic: navigate, debug, probe, and watch live performance.",
   "version": "0.1.0",
   "publisher": "developurror",
+  "icon": "media/icon.png",
   "license": "AGPL-3.0-or-later",
   "engines": {
     "vscode": "^1.85.0"
@@ -15,6 +16,24 @@
   "activationEvents": [],
   "main": "./dist/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codecelotGraph",
+          "title": "Codecelot Graph",
+          "icon": "media/ocelot.svg"
+        }
+      ]
+    },
+    "views": {
+      "codecelotGraph": [
+        {
+          "id": "codecelotGraph.graph",
+          "name": "Graph",
+          "type": "webview"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "codecelotGraph.open",
