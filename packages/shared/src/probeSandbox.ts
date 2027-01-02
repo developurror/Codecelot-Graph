@@ -48,6 +48,12 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
   var allocated = 0;
   function charge(bytes) {
     var amount = Number(bytes);
+    if (amount === Infinity) {
+      throw new RangeError(
+        'Probe sandbox allocation budget exceeded (' +
+        Math.round(BUDGET / 1048576) + ' MB of ArrayBuffer/' +
+        'typed-array/Wasm memory); refusing the allocation.');
+    }
     if (!isFinite(amount) || amount <= 0) return;
     if (allocated + amount > BUDGET) {
       throw new RangeError(
@@ -106,7 +112,9 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
           0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
       }
     }
-    return new OriginalUint8Array(bytes);
+    var encoded = new OriginalUint8Array(bytes.length);
+    encoded.set(bytes);
+    return encoded;
   }
   function utf8Decode(bytes) {
     var out = '';
@@ -173,7 +181,9 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
         bytes.push((buffer >> bits) & 0xff);
       }
     }
-    return new OriginalUint8Array(bytes);
+    var encoded = new OriginalUint8Array(bytes.length);
+    encoded.set(bytes);
+    return encoded;
   }
   function hexEncode(bytes) {
     var out = '';
@@ -251,13 +261,91 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
   }
 
   // --- Capped ArrayBuffer / typed arrays / Wasm memory -------
+  // Intrinsic size getters, captured now: probed code can
+  // redefine ArrayBuffer.prototype.byteLength (it is
+  // configurable), and a patched getter must not shrink what
+  // the budget charges for a buffer that really is large.
+  var objectGetOwnPropertyDescriptor =
+    Object.getOwnPropertyDescriptor;
+  function intrinsicGetter(proto, key) {
+    var descriptor = objectGetOwnPropertyDescriptor(proto, key);
+    return descriptor && descriptor.get ? descriptor.get : null;
+  }
+  var arrayBufferByteLengthGetter =
+    intrinsicGetter(OriginalArrayBuffer.prototype, 'byteLength');
+  var sharedBufferByteLengthGetter = OriginalSharedArrayBuffer
+    ? intrinsicGetter(
+      OriginalSharedArrayBuffer.prototype, 'byteLength')
+    : null;
+  var typedArrayProto =
+    Object.getPrototypeOf(OriginalUint8Array.prototype);
+  var typedByteLengthGetter =
+    intrinsicGetter(typedArrayProto, 'byteLength');
+  var typedLengthGetter = intrinsicGetter(typedArrayProto, 'length');
+  var typedBufferGetter = intrinsicGetter(typedArrayProto, 'buffer');
+  var typedByteOffsetGetter =
+    intrinsicGetter(typedArrayProto, 'byteOffset');
+  var OriginalDataView = DataView;
+  var dataViewByteLengthGetter =
+    intrinsicGetter(OriginalDataView.prototype, 'byteLength');
+  var dataViewBufferGetter =
+    intrinsicGetter(OriginalDataView.prototype, 'buffer');
+  var dataViewByteOffsetGetter =
+    intrinsicGetter(OriginalDataView.prototype, 'byteOffset');
+  function bufferByteLength(buffer) {
+    var getter = OriginalSharedArrayBuffer
+      && buffer instanceof OriginalSharedArrayBuffer
+      ? sharedBufferByteLengthGetter : arrayBufferByteLengthGetter;
+    return getter ? reflectApply(getter, buffer, [])
+      : buffer.byteLength;
+  }
+  function viewByteLength(view) {
+    var getter = view instanceof OriginalDataView
+      ? dataViewByteLengthGetter : typedByteLengthGetter;
+    return getter ? reflectApply(getter, view, []) : view.byteLength;
+  }
+  function viewLength(view) {
+    return typedLengthGetter
+      ? reflectApply(typedLengthGetter, view, []) : view.length;
+  }
+  function viewBuffer(view) {
+    var getter = view instanceof OriginalDataView
+      ? dataViewBufferGetter : typedBufferGetter;
+    return getter ? reflectApply(getter, view, []) : view.buffer;
+  }
+  function viewByteOffset(view) {
+    var getter = view instanceof OriginalDataView
+      ? dataViewByteOffsetGetter : typedByteOffsetGetter;
+    return getter ? reflectApply(getter, view, []) : view.byteOffset;
+  }
+  function isBufferValue(value) {
+    return value instanceof OriginalArrayBuffer
+      || (OriginalSharedArrayBuffer
+        && value instanceof OriginalSharedArrayBuffer);
+  }
+
   function cappedBufferConstructor(Original, name) {
     function Capped(length, options) {
+      // Coerce once and pass primitives on: a valueOf/getter
+      // that answers small for the charge and huge for the
+      // original constructor must not flip the allocation.
+      // BigInt/symbol lengths pass through so the original
+      // throws its own TypeError.
+      if (typeof length === 'bigint' || typeof length === 'symbol') {
+        return reflectConstruct(Original, [length], Capped);
+      }
       var wanted = length === undefined ? 0 : Number(length);
-      var max = options && options.maxByteLength !== undefined
-        ? Number(options.maxByteLength) : wanted;
+      var maxRaw = options ? options.maxByteLength : undefined;
+      if (typeof maxRaw === 'bigint' || typeof maxRaw === 'symbol') {
+        return reflectConstruct(
+          Original, [wanted, { maxByteLength: maxRaw }], Capped);
+      }
+      var max = maxRaw !== undefined ? Number(maxRaw) : undefined;
       charge(Math.max(wanted || 0, max || 0));
-      return reflectConstruct(Original, [length, options], Capped);
+      return reflectConstruct(Original, [
+        wanted,
+        max === undefined ? undefined : { maxByteLength: max },
+      ], Capped);
     }
     Capped.prototype = Object.create(Original.prototype);
     objectDefineProperty(Capped.prototype, 'constructor',
@@ -294,12 +382,12 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
   // slice() copies and resize() grows the same way.
   (function patchBufferAllocation() {
     var proto = OriginalArrayBuffer.prototype;
-    var patch = function (name, chargeFor) {
+    var patch = function (name, prepare) {
       var original = proto[name];
       if (typeof original !== 'function') return;
       var capped = function () {
-        var args = Array.prototype.slice.call(arguments);
-        chargeFor(this, args);
+        var args = prepare(
+          this, Array.prototype.slice.call(arguments));
         return reflectApply(original, this, args);
       };
       try {
@@ -313,26 +401,28 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
         });
       } catch (ignored) {}
     };
-    var transferCharge = function (self, args) {
+    var transferPrepare = function (self, args) {
       var wanted = args[0] === undefined
-        ? self.byteLength : Number(args[0]);
-      if (isFinite(wanted) && wanted > 0) charge(wanted);
+        ? bufferByteLength(self) : Number(args[0]);
+      if (wanted > 0) charge(wanted);
+      return [wanted];
     };
-    patch('transfer', transferCharge);
-    patch('transferToFixedLength', transferCharge);
+    patch('transfer', transferPrepare);
+    patch('transferToFixedLength', transferPrepare);
     patch('resize', function (self, args) {
-      var wanted = Number(args[0]);
-      if (isFinite(wanted) && wanted > self.byteLength) {
-        charge(wanted - self.byteLength);
-      }
+      var wanted = args[0] === undefined ? 0 : Number(args[0]);
+      var current = bufferByteLength(self);
+      if (wanted > current) charge(wanted - current);
+      return [wanted];
     });
     patch('slice', function (self, args) {
-      var length = self.byteLength;
+      var length = bufferByteLength(self);
       var begin = args[0] === undefined ? 0 : Number(args[0]);
       var end = args[1] === undefined ? length : Number(args[1]);
-      if (begin < 0) begin = Math.max(0, length + begin);
-      if (end < 0) end = Math.max(0, length + end);
-      charge(Math.max(0, Math.min(end, length) - begin));
+      var from = begin < 0 ? Math.max(0, length + begin) : begin;
+      var to = end < 0 ? Math.max(0, length + end) : end;
+      charge(Math.max(0, Math.min(to, length) - from));
+      return [begin, end];
     });
     if (OriginalSharedArrayBuffer
       && typeof OriginalSharedArrayBuffer.prototype.grow
@@ -341,10 +431,9 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
         OriginalSharedArrayBuffer.prototype.grow;
       var cappedGrowShared = function (newLength) {
         var wanted = Number(newLength);
-        if (isFinite(wanted) && wanted > this.byteLength) {
-          charge(wanted - this.byteLength);
-        }
-        return reflectApply(originalGrowShared, this, [newLength]);
+        var current = bufferByteLength(this);
+        if (wanted > current) charge(wanted - current);
+        return reflectApply(originalGrowShared, this, [wanted]);
       };
       try {
         objectDefineProperty(
@@ -365,37 +454,134 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     }
   })();
 
-  function typedEstimate(args, bytesPerElement) {
+  // Normalize typed-array constructor arguments before any
+  // allocation, charging the budget exactly once. The original
+  // constructor re-reads length getters, re-coerces valueOf,
+  // and walks iterators, so handing it the caller's object
+  // lets a flip (small for the estimate, huge for the
+  // allocation) walk past the budget. Here every size is read
+  // or coerced once, elements are materialized into a plain
+  // array whose length cannot change, and the instance is
+  // built from a primitive length and filled with set().
+  function normalizeTypedArgs(args, bytesPerElement) {
+    if (args.length === 0) return { length: 0, charged: 0 };
     var first = args[0];
-    if (typeof first === 'number') return first * bytesPerElement;
-    if (first && typeof first === 'object') {
-      if (typeof args[2] === 'number') {
-        return args[2] * bytesPerElement;
-      }
-      if (typeof first.byteLength === 'number'
-        && (first instanceof OriginalArrayBuffer
-          || (OriginalSharedArrayBuffer
-            && first instanceof OriginalSharedArrayBuffer)
-          || OriginalArrayBuffer.isView(first))) {
-        return first.byteLength;
-      }
-      if (typeof first.length === 'number') {
-        return first.length * bytesPerElement;
-      }
+    if (first === undefined) return { length: 0, charged: 0 };
+    if (typeof first === 'bigint' || typeof first === 'symbol') {
+      // The original throws its own TypeError; nothing allocates.
+      return { passthrough: [first], charged: 0 };
     }
-    return 0;
+    if (first === null
+      || (typeof first !== 'object' && typeof first !== 'function')) {
+      var wanted = Number(first);
+      var charged = 0;
+      if (wanted > 0) {
+        charge(wanted * bytesPerElement);
+        charged = wanted * bytesPerElement;
+      }
+      return { length: wanted, charged: charged };
+    }
+    if (isBufferValue(first)) {
+      var offset = args[1] === undefined ? 0 : Number(args[1]);
+      var viewCount = args[2] === undefined
+        ? undefined : Number(args[2]);
+      var viewBytes = viewCount !== undefined
+        ? Math.max(0, viewCount) * bytesPerElement
+        : Math.max(0, bufferByteLength(first) - Math.max(0, offset));
+      charge(viewBytes);
+      return {
+        view: [first, offset, viewCount], charged: viewBytes,
+      };
+    }
+    if (OriginalArrayBuffer.isView(first)) {
+      if (first instanceof OriginalDataView) {
+        return { length: 0, charged: 0 };
+      }
+      var count = viewLength(first);
+      charge(count * bytesPerElement);
+      var copied = [];
+      for (var i = 0; i < count; i++) copied.push(first[i]);
+      return { values: copied, charged: count * bytesPerElement };
+    }
+    var iteratorMethod = first[Symbol.iterator];
+    if (typeof iteratorMethod === 'function'
+      && !Array.isArray(first)) {
+      var iterator = reflectApply(iteratorMethod, first, []);
+      var values = [];
+      var chargedBytes = 0;
+      var chunk = 0;
+      try {
+        for (;;) {
+          var step = iterator.next();
+          if (step.done) break;
+          values.push(step.value);
+          chunk++;
+          if (chunk >= 8192) {
+            charge(chunk * bytesPerElement);
+            chargedBytes += chunk * bytesPerElement;
+            chunk = 0;
+          }
+        }
+      } catch (error) {
+        try {
+          if (iterator.return) iterator.return();
+        } catch (ignored) {}
+        throw error;
+      }
+      if (chunk > 0) {
+        charge(chunk * bytesPerElement);
+        chargedBytes += chunk * bytesPerElement;
+      }
+      return { values: values, charged: chargedBytes };
+    }
+    // Array or array-like: length read once, charged before
+    // the element copy, indices read into a plain array.
+    var rawLength = first.length;
+    if (typeof rawLength === 'bigint'
+      || typeof rawLength === 'symbol') {
+      throw new TypeError(
+        'Cannot convert a BigInt or Symbol length to a number');
+    }
+    var lengthNumber = Number(rawLength);
+    var arrayCount = !isFinite(lengthNumber) || lengthNumber <= 0
+      ? 0 : Math.min(Math.floor(lengthNumber), 9007199254740991);
+    charge(arrayCount * bytesPerElement);
+    var elements = [];
+    for (var j = 0; j < arrayCount; j++) elements.push(first[j]);
+    return {
+      values: elements, charged: arrayCount * bytesPerElement,
+    };
+  }
+  function constructTyped(Original, NewTarget, args, bytesPerElement) {
+    var normalized = normalizeTypedArgs(args, bytesPerElement);
+    var instance;
+    if (normalized.passthrough) {
+      instance = reflectConstruct(
+        Original, normalized.passthrough, NewTarget);
+    } else if (normalized.view) {
+      instance = reflectConstruct(Original, normalized.view, NewTarget);
+    } else if (normalized.values) {
+      instance = reflectConstruct(
+        Original, [normalized.values.length], NewTarget);
+      instance.set(normalized.values);
+    } else {
+      instance = reflectConstruct(
+        Original, [normalized.length], NewTarget);
+    }
+    // Safety net: anything the normalization under-charged is
+    // charged now, measured with the intrinsic getter.
+    var actual = viewByteLength(instance);
+    if (actual > normalized.charged) {
+      charge(actual - normalized.charged);
+    }
+    return instance;
   }
   function cappedTypedConstructor(Original, name) {
     var bytesPerElement = Original.BYTES_PER_ELEMENT || 1;
     function Capped() {
-      var args = Array.prototype.slice.call(arguments);
-      var estimate = typedEstimate(args, bytesPerElement);
-      charge(estimate);
-      var instance = reflectConstruct(Original, args, Capped);
-      if (instance.byteLength > estimate) {
-        charge(instance.byteLength - estimate);
-      }
-      return instance;
+      return constructTyped(
+        Original, Capped,
+        Array.prototype.slice.call(arguments), bytesPerElement);
     }
     Capped.prototype = Object.create(Original.prototype);
     objectDefineProperty(Capped.prototype, 'constructor',
@@ -435,22 +621,56 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     && typeof OriginalWebAssembly.Memory === 'function') {
     var OriginalMemory = OriginalWebAssembly.Memory;
     var TABLE_ELEMENT_BYTES = 16;
-    // Reserve the declared maximum when there is one: wasm
-    // code can grow memory/table itself (memory.grow inside
-    // the module never passes through the JS grow patch), so
-    // the maximum is the honest charge. No maximum charges
-    // the initial size; JS-side grow is patched below.
-    var reservePages = function (descriptor) {
-      var initial = descriptor && descriptor.initial !== undefined
-        ? Number(descriptor.initial) : 0;
-      var maximum = descriptor && descriptor.maximum !== undefined
-        ? Number(descriptor.maximum) : initial;
-      return Math.max(initial || 0, maximum || 0);
+    // Snapshot a Memory/Table descriptor: every field is read
+    // once and coerced once, and the original constructor
+    // receives the plain snapshot. A getter that answers
+    // initial=1 for the charge and initial=2000 for the
+    // constructor cannot flip the allocation. Reserve the
+    // declared maximum when there is one: wasm code can grow
+    // memory/table itself (memory.grow inside the module
+    // never passes through the JS grow patch), so the maximum
+    // is the honest charge. No maximum charges the initial
+    // size; JS-side grow is patched below.
+    var snapshotWasmDescriptor = function (descriptor, unitBytes) {
+      if (!descriptor
+        || (typeof descriptor !== 'object'
+          && typeof descriptor !== 'function')) {
+        return { snapshot: descriptor, reserve: 0 };
+      }
+      var initialRaw = descriptor.initial;
+      var maximumRaw = descriptor.maximum;
+      var coerce = function (raw) {
+        if (raw === undefined) return undefined;
+        if (typeof raw === 'bigint' || typeof raw === 'symbol') {
+          return raw; // original throws its own TypeError
+        }
+        return Number(raw);
+      };
+      var initial = coerce(initialRaw);
+      var maximum = coerce(maximumRaw);
+      var reserveUnits = Math.max(
+        typeof initial === 'number' ? initial || 0 : 0,
+        typeof maximum === 'number'
+          ? maximum || 0
+          : (typeof initial === 'number' ? initial || 0 : 0));
+      return {
+        initial: initial,
+        maximum: maximum,
+        reserve: reserveUnits * unitBytes,
+      };
     };
     CappedWasmMemory = function (descriptor) {
-      charge(reservePages(descriptor) * 65536);
+      var snapped = snapshotWasmDescriptor(descriptor, 65536);
+      charge(snapped.reserve);
+      var snapshot = snapped.snapshot !== undefined
+        ? snapped.snapshot
+        : {
+          initial: snapped.initial,
+          maximum: snapped.maximum,
+          shared: descriptor ? descriptor.shared : undefined,
+        };
       return reflectConstruct(
-        OriginalMemory, [descriptor], CappedWasmMemory);
+        OriginalMemory, [snapshot], CappedWasmMemory);
     };
     CappedWasmMemory.prototype =
       Object.create(OriginalMemory.prototype);
@@ -463,8 +683,9 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     objectDefineProperty(CappedWasmMemory, 'name', { value: 'Memory' });
     var originalMemoryGrow = OriginalMemory.prototype.grow;
     var cappedMemoryGrow = function (delta) {
-      charge(Number(delta || 0) * 65536);
-      return reflectApply(originalMemoryGrow, this, [delta]);
+      var coerced = Number(delta);
+      charge(coerced * 65536);
+      return reflectApply(originalMemoryGrow, this, [coerced]);
     };
     objectDefineProperty(CappedWasmMemory.prototype, 'grow', {
       value: cappedMemoryGrow, writable: true, configurable: true,
@@ -481,10 +702,22 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
 
     if (typeof OriginalWebAssembly.Table === 'function') {
       var OriginalTable = OriginalWebAssembly.Table;
-      CappedWasmTable = function (descriptor) {
-        charge(reservePages(descriptor) * TABLE_ELEMENT_BYTES);
-        return reflectConstruct(
-          OriginalTable, [descriptor], CappedWasmTable);
+      CappedWasmTable = function (descriptor, value) {
+        var snapped = snapshotWasmDescriptor(
+          descriptor, TABLE_ELEMENT_BYTES);
+        charge(snapped.reserve);
+        var snapshot = snapped.snapshot !== undefined
+          ? snapped.snapshot
+          : {
+            element: descriptor ? descriptor.element : undefined,
+            initial: snapped.initial,
+            maximum: snapped.maximum,
+          };
+        return arguments.length > 1
+          ? reflectConstruct(
+            OriginalTable, [snapshot, value], CappedWasmTable)
+          : reflectConstruct(
+            OriginalTable, [snapshot], CappedWasmTable);
       };
       CappedWasmTable.prototype =
         Object.create(OriginalTable.prototype);
@@ -497,12 +730,13 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
       objectDefineProperty(CappedWasmTable, 'name', { value: 'Table' });
       var originalTableGrow = OriginalTable.prototype.grow;
       var cappedTableGrow = function (delta, value) {
-        charge(Number(delta || 0) * TABLE_ELEMENT_BYTES);
+        var coerced = Number(delta);
+        charge(coerced * TABLE_ELEMENT_BYTES);
         // Passing an explicit undefined value is invalid for
         // function tables; forward only what was given.
         return arguments.length > 1
-          ? reflectApply(originalTableGrow, this, [delta, value])
-          : reflectApply(originalTableGrow, this, [delta]);
+          ? reflectApply(originalTableGrow, this, [coerced, value])
+          : reflectApply(originalTableGrow, this, [coerced]);
       };
       objectDefineProperty(CappedWasmTable.prototype, 'grow', {
         value: cappedTableGrow, writable: true, configurable: true,
@@ -519,27 +753,32 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     // A module can declare (memory 2000) or (table 10000000
     // funcref) and instantiation allocates it without any JS
     // constructor running. Read the table/memory sections (and
-    // imported memory/table maxima) out of the binary and
-    // charge/reject before the original sees the bytes.
+    // imported memory/table maxima) out of the binary. The
+    // reserve is charged per instance, not per module: one
+    // compiled module instantiated ten times allocates its
+    // declared memory ten times. Module/compile only check
+    // that one instance could ever fit and remember the
+    // reserve in a WeakMap keyed by the module object.
     // Malformed bytes are left for the original to reject:
     // they allocate nothing.
+    var moduleReserves = new WeakMapCtor();
     var wasmBytesOf = function (input) {
-      if (input instanceof OriginalArrayBuffer
-        || (OriginalSharedArrayBuffer
-          && input instanceof OriginalSharedArrayBuffer)) {
+      if (isBufferValue(input)) {
         return new OriginalUint8Array(input);
       }
       if (OriginalArrayBuffer.isView(input)) {
         return new OriginalUint8Array(
-          input.buffer, input.byteOffset, input.byteLength);
+          viewBuffer(input), viewByteOffset(input),
+          viewByteLength(input));
       }
       return null;
     };
-    var chargeWasmModule = function (input) {
+    var wasmModuleReserve = function (input) {
       var bytes = wasmBytesOf(input);
-      if (!bytes || bytes.length < 8) return;
+      if (!bytes || bytes.length < 8) return 0;
       if (bytes[0] !== 0 || bytes[1] !== 0x61
-        || bytes[2] !== 0x73 || bytes[3] !== 0x6d) return;
+        || bytes[2] !== 0x73 || bytes[3] !== 0x6d) return 0;
+      var reserve = 0;
       var pos = 8;
       var readVar = function () {
         var result = 0;
@@ -569,18 +808,18 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
         var sectionSize = readVar();
         var sectionEnd = pos + sectionSize;
         if (!isFinite(sectionEnd) || sectionEnd > bytes.length) {
-          return;
+          return reserve;
         }
         if (sectionId === 4 || sectionId === 5) {
           var count = readVar();
           for (var i = 0; i < count; i++) {
             if (sectionId === 4) readElemType();
             var limits = readLimits();
-            var reserve = limits.maximum !== undefined
+            var declared = limits.maximum !== undefined
               ? Math.max(limits.initial, limits.maximum)
               : limits.initial;
-            charge(reserve * (sectionId === 5
-              ? 65536 : TABLE_ELEMENT_BYTES));
+            reserve += declared * (sectionId === 5
+              ? 65536 : TABLE_ELEMENT_BYTES);
           }
         } else if (sectionId === 2) {
           var importCount = readVar();
@@ -618,19 +857,45 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
               }
               pos++; // mutability
             } else {
-              return; // unknown kind: original rejects it
+              return reserve; // unknown kind: original rejects it
             }
           }
         }
         pos = sectionEnd;
       }
+      return reserve;
+    };
+    var checkModuleReserveFits = function (reserve) {
+      if (reserve > BUDGET) {
+        throw new RangeError(
+          'Probe sandbox allocation budget exceeded (' +
+          Math.round(BUDGET / 1048576) + ' MB of ArrayBuffer/' +
+          'typed-array/Wasm memory); the module declares more ' +
+          'memory than one instance may allocate.');
+      }
+    };
+    var reserveOfModule = function (module) {
+      var reserve = moduleReserves.get(module);
+      if (reserve === undefined) {
+        // A module this sandbox did not compile has no known
+        // declared memory; fail closed instead of guessing.
+        throw new TypeError(
+          'Probe sandbox allocation budget: this WebAssembly ' +
+          'module was not created through the sandbox, so its ' +
+          'declared memory cannot be charged; compile it with ' +
+          'WebAssembly.compile or new WebAssembly.Module first.');
+      }
+      return reserve;
     };
 
     var OriginalModule = OriginalWebAssembly.Module;
     var CappedWasmModule = function (bytes, options) {
-      chargeWasmModule(bytes);
-      return reflectConstruct(
+      var reserve = wasmModuleReserve(bytes);
+      checkModuleReserveFits(reserve);
+      var instance = reflectConstruct(
         OriginalModule, [bytes, options], CappedWasmModule);
+      moduleReserves.set(instance, reserve);
+      return instance;
     };
     CappedWasmModule.prototype =
       Object.create(OriginalModule.prototype);
@@ -641,7 +906,7 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
         { value: CappedWasmModule, writable: true, configurable: true });
     } catch (ignored) {}
     objectDefineProperty(CappedWasmModule, 'name', { value: 'Module' });
-    ['customSections', 'exports', 'imports'].forEach(function (name) {
+    ['exports', 'imports'].forEach(function (name) {
       if (typeof OriginalModule[name] === 'function') {
         CappedWasmModule[name] = function () {
           return reflectApply(
@@ -649,7 +914,85 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
         };
       }
     });
+    if (typeof OriginalModule.customSections === 'function') {
+      // Each call copies section bytes into fresh ArrayBuffers;
+      // charge the copies so repeated calls cannot allocate
+      // past the budget.
+      CappedWasmModule.customSections = function (module, name) {
+        var sections = reflectApply(
+          OriginalModule.customSections, OriginalModule,
+          [module, name]);
+        var total = 0;
+        for (var i = 0; i < sections.length; i++) {
+          total += bufferByteLength(sections[i]);
+        }
+        charge(total);
+        return sections;
+      };
+    }
     Object.setPrototypeOf(CappedWasmModule, Function.prototype);
+
+    var OriginalInstance = OriginalWebAssembly.Instance;
+    var CappedWasmInstance = function (module, imports) {
+      charge(reserveOfModule(module));
+      return reflectConstruct(
+        OriginalInstance, [module, imports], CappedWasmInstance);
+    };
+    CappedWasmInstance.prototype =
+      Object.create(OriginalInstance.prototype);
+    objectDefineProperty(CappedWasmInstance.prototype, 'constructor',
+      { value: CappedWasmInstance, writable: true, configurable: true });
+    try {
+      objectDefineProperty(OriginalInstance.prototype, 'constructor',
+        { value: CappedWasmInstance, writable: true, configurable: true });
+    } catch (ignored) {}
+    objectDefineProperty(CappedWasmInstance, 'name',
+      { value: 'Instance' });
+    Object.setPrototypeOf(CappedWasmInstance, Function.prototype);
+
+    // Global/Tag descriptors are snapshotted like Memory/Table:
+    // fields read once, plain object handed to the original.
+    var cappedWasmSimple = function (Original, name, snapshotOf) {
+      if (typeof Original !== 'function') return null;
+      var Capped = function (descriptor, value) {
+        var snapshot = snapshotOf(descriptor);
+        return arguments.length > 1
+          ? reflectConstruct(Original, [snapshot, value], Capped)
+          : reflectConstruct(Original, [snapshot], Capped);
+      };
+      Capped.prototype = Object.create(Original.prototype);
+      objectDefineProperty(Capped.prototype, 'constructor',
+        { value: Capped, writable: true, configurable: true });
+      try {
+        objectDefineProperty(Original.prototype, 'constructor',
+          { value: Capped, writable: true, configurable: true });
+      } catch (ignored) {}
+      objectDefineProperty(Capped, 'name', { value: name });
+      Object.setPrototypeOf(Capped, Function.prototype);
+      return Capped;
+    };
+    var CappedWasmGlobal = cappedWasmSimple(
+      OriginalWebAssembly.Global, 'Global', function (descriptor) {
+        if (!descriptor || typeof descriptor !== 'object') {
+          return descriptor;
+        }
+        return {
+          value: descriptor.value,
+          mutable: descriptor.mutable,
+          shared: descriptor.shared,
+        };
+      });
+    var CappedWasmTag = cappedWasmSimple(
+      OriginalWebAssembly.Tag, 'Tag', function (descriptor) {
+        if (!descriptor || typeof descriptor !== 'object') {
+          return descriptor;
+        }
+        var parameters = descriptor.parameters;
+        return {
+          parameters: Array.isArray(parameters)
+            ? parameters.slice() : parameters,
+        };
+      });
 
     wasmShim = {};
     Object.getOwnPropertyNames(OriginalWebAssembly)
@@ -664,14 +1007,34 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     lockWasm('Memory', CappedWasmMemory);
     if (CappedWasmTable) lockWasm('Table', CappedWasmTable);
     lockWasm('Module', CappedWasmModule);
+    lockWasm('Instance', CappedWasmInstance);
+    if (CappedWasmGlobal) lockWasm('Global', CappedWasmGlobal);
+    if (CappedWasmTag) lockWasm('Tag', CappedWasmTag);
     lockWasm('compile', function (bytes, options) {
-      chargeWasmModule(bytes);
-      return OriginalWebAssembly.compile(bytes, options);
+      var reserve = wasmModuleReserve(bytes);
+      checkModuleReserveFits(reserve);
+      var pending = OriginalWebAssembly.compile(bytes, options);
+      return promiseThen.call(pending, function (module) {
+        moduleReserves.set(module, reserve);
+        return module;
+      });
     });
     lockWasm('instantiate', function (source, imports) {
-      // Bytes allocate a module (charged here); a Module was
-      // charged when it was constructed/compiled.
-      if (wasmBytesOf(source)) chargeWasmModule(source);
+      if (wasmBytesOf(source)) {
+        // Bytes compile and instantiate in one step: charge
+        // this instance, and remember the reserve for the
+        // module object handed back.
+        var reserve = wasmModuleReserve(source);
+        charge(reserve);
+        var pending = OriginalWebAssembly.instantiate(source, imports);
+        return promiseThen.call(pending, function (result) {
+          moduleReserves.set(result.module, reserve);
+          return result;
+        });
+      }
+      // A compiled module allocates its declared memory again
+      // for every instance.
+      charge(reserveOfModule(source));
       return OriginalWebAssembly.instantiate(source, imports);
     });
     var streamingRefused = function (name) {
@@ -692,16 +1055,17 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
 
   // --- Buffer shim (vm realm, budget-capped) -----------------
   function bufferFromBytes(bytes) {
-    charge(bytes.length);
+    var count = viewLength(bytes);
+    charge(count);
     var instance = reflectConstruct(
-      OriginalUint8Array, [bytes.length], BufferShim);
+      OriginalUint8Array, [count], BufferShim);
     instance.set(bytes);
     return instance;
   }
   function BufferShim() {
-    var args = Array.prototype.slice.call(arguments);
-    charge(typedEstimate(args, 1));
-    return reflectConstruct(OriginalUint8Array, args, BufferShim);
+    return constructTyped(
+      OriginalUint8Array, BufferShim,
+      Array.prototype.slice.call(arguments), 1);
   }
   BufferShim.prototype = Object.create(CappedUint8Array.prototype);
   objectDefineProperty(BufferShim.prototype, 'constructor',
@@ -720,8 +1084,9 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     if (typeof value === 'string') {
       return stringToBytes(value, encoding).length;
     }
-    if (value && typeof value.byteLength === 'number') {
-      return value.byteLength;
+    if (isBufferValue(value)) return bufferByteLength(value);
+    if (OriginalArrayBuffer.isView(value)) {
+      return viewByteLength(value);
     }
     return 0;
   };
@@ -729,26 +1094,38 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     if (typeof value === 'string') {
       return bufferFromBytes(stringToBytes(value, encodingOrOffset));
     }
-    if (value instanceof OriginalArrayBuffer
-      || (OriginalSharedArrayBuffer
-        && value instanceof OriginalSharedArrayBuffer)) {
-      var offset = encodingOrOffset || 0;
-      var viewLength = length === undefined
-        ? value.byteLength - offset : length;
-      charge(viewLength);
+    if (isBufferValue(value)) {
+      // Offset/length coerced once; the view the original
+      // builds is the view that was charged.
+      var offset = encodingOrOffset === undefined
+        ? 0 : Number(encodingOrOffset);
+      var count = length === undefined
+        ? bufferByteLength(value) - offset : Number(length);
+      charge(count);
       return reflectConstruct(OriginalUint8Array,
-        [value, offset, viewLength], BufferShim);
+        [value, offset, count], BufferShim);
     }
-    if (ArrayBuffer.isView(value)) {
+    if (OriginalArrayBuffer.isView(value)) {
       return bufferFromBytes(new OriginalUint8Array(
-        value.buffer, value.byteOffset, value.byteLength));
+        viewBuffer(value), viewByteOffset(value),
+        viewByteLength(value)));
     }
-    if (value && value.type === 'Buffer'
-      && Array.isArray(value.data)) {
-      return bufferFromBytes(new OriginalUint8Array(value.data));
-    }
-    if (value && typeof value.length === 'number') {
-      return bufferFromBytes(new OriginalUint8Array(value));
+    if (value && typeof value === 'object') {
+      var data = value.data;
+      if (value.type === 'Buffer' && Array.isArray(data)) {
+        return constructTyped(
+          OriginalUint8Array, BufferShim, [data], 1);
+      }
+      // Array-like or iterable: same normalize-and-charge path
+      // as the typed-array constructors (length read once).
+      // "length" in value, not typeof value.length: reading
+      // the getter here and again in normalize would let it
+      // flip between the check and the charge.
+      if ('length' in value
+        || typeof value[Symbol.iterator] === 'function') {
+        return constructTyped(
+          OriginalUint8Array, BufferShim, [value], 1);
+      }
     }
     throw new TypeError(
       'Buffer.from argument is not supported in the probe sandbox');
@@ -775,16 +1152,26 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
   BufferShim.allocUnsafe = BufferShim.alloc;
   BufferShim.allocUnsafeSlow = BufferShim.alloc;
   BufferShim.concat = function (list, totalLength) {
-    var total = totalLength;
-    if (total === undefined) {
-      total = 0;
-      for (var i = 0; i < list.length; i++) total += list[i].length;
-    }
+    // Snapshot the chunk list and coerce the total once: a
+    // length/totalLength flip must not change the copy after
+    // the allocation was charged.
+    var chunks = [];
+    var listLength = list.length;
+    for (var i = 0; i < listLength; i++) chunks.push(list[i]);
+    var chunkLength = function (chunk) {
+      return OriginalArrayBuffer.isView(chunk)
+        ? viewLength(chunk) : chunk.length;
+    };
+    var total = totalLength === undefined
+      ? chunks.reduce(function (sum, chunk) {
+        return sum + chunkLength(chunk);
+      }, 0)
+      : Math.max(0, Number(totalLength) || 0);
     var out = BufferShim.alloc(total);
     var at = 0;
-    for (var j = 0; j < list.length && at < total; j++) {
-      var chunk = list[j];
-      var take = Math.min(chunk.length, total - at);
+    for (var j = 0; j < chunks.length && at < total; j++) {
+      var chunk = chunks[j];
+      var take = Math.min(chunkLength(chunk), total - at);
       out.set(chunk.subarray(0, take), at);
       at += take;
     }
@@ -822,7 +1209,8 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     var view = OriginalUint8Array.prototype.subarray.call(
       this, start, end);
     return reflectConstruct(OriginalUint8Array,
-      [view.buffer, view.byteOffset, view.byteLength], BufferShim);
+      [viewBuffer(view), viewByteOffset(view), viewByteLength(view)],
+      BufferShim);
   };
   bufferProto.subarray = bufferProto.slice;
   bufferProto.equals = function (other) {
@@ -949,15 +1337,16 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
   TextEncoderShim.prototype.encoding = 'utf-8';
   TextEncoderShim.prototype.encode = function (text) {
     var bytes = utf8Encode(text === undefined ? '' : text);
-    charge(bytes.length);
+    var count = viewLength(bytes);
+    charge(count);
     var out = reflectConstruct(
-      OriginalUint8Array, [bytes.length], CappedUint8Array);
+      OriginalUint8Array, [count], CappedUint8Array);
     out.set(bytes);
     return out;
   };
   TextEncoderShim.prototype.encodeInto = function (text, target) {
     var bytes = utf8Encode(text);
-    var take = Math.min(bytes.length, target.length);
+    var take = Math.min(viewLength(bytes), viewLength(target));
     target.set(bytes.subarray(0, take));
     return { read: String(text).length, written: take };
   };
@@ -967,11 +1356,15 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
   TextDecoderShim.prototype.decode = function (input) {
     if (input === undefined) return '';
     var bytes;
-    if (ArrayBuffer.isView(input)) {
+    if (OriginalArrayBuffer.isView(input)) {
       bytes = new OriginalUint8Array(
-        input.buffer, input.byteOffset, input.byteLength);
-    } else {
+        viewBuffer(input), viewByteOffset(input),
+        viewByteLength(input));
+    } else if (isBufferValue(input)) {
       bytes = new OriginalUint8Array(input);
+    } else {
+      bytes = constructTyped(
+        OriginalUint8Array, CappedUint8Array, [input], 1);
     }
     if (this.encoding.indexOf('utf-16') === 0
       || this.encoding === 'ucs-2') {
@@ -1403,24 +1796,27 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     }
     if (tag === '[object ArrayBuffer]'
       || tag === '[object SharedArrayBuffer]') {
-      charge(value.byteLength);
+      var byteCount = bufferByteLength(value);
+      charge(byteCount);
       var buffer = reflectConstruct(OriginalArrayBuffer,
-        [value.byteLength], CappedArrayBuffer);
+        [byteCount], CappedArrayBuffer);
       new OriginalUint8Array(buffer).set(
         new OriginalUint8Array(value));
       seen.set(value, buffer);
       return buffer;
     }
-    if (ArrayBuffer.isView(value)) {
+    if (OriginalArrayBuffer.isView(value)) {
       var viewName = tag.slice(8, -1);
       if (viewName === 'DataView') {
-        charge(value.byteLength);
-        var dataBuffer = cloneValue(value.buffer, seen, structured);
-        return new DataView(dataBuffer, value.byteOffset,
-          value.byteLength);
+        var viewBytes = viewByteLength(value);
+        charge(viewBytes);
+        var dataBuffer = cloneValue(
+          viewBuffer(value), seen, structured);
+        return new OriginalDataView(dataBuffer,
+          viewByteOffset(value), viewBytes);
       }
       var Ctor = cappedTyped[viewName] || CappedUint8Array;
-      var copy = new Ctor(value.length);
+      var copy = new Ctor(viewLength(value));
       copy.set(value);
       seen.set(value, copy);
       return copy;
@@ -1454,17 +1850,18 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
       return callBridge(bridge.randomUUID, []);
     },
     getRandomValues: function (array) {
-      if (!ArrayBuffer.isView(array)) {
+      if (!OriginalArrayBuffer.isView(array)) {
         throw new TypeError(
           'crypto.getRandomValues needs a typed array');
       }
-      if (array.byteLength > 65536) {
+      var byteCount = viewByteLength(array);
+      if (byteCount > 65536) {
         throw new Error(
           'crypto.getRandomValues quota exceeded (65536 bytes)');
       }
-      var hex = callBridge(bridge.randomHex, [array.byteLength]);
+      var hex = callBridge(bridge.randomHex, [byteCount]);
       new OriginalUint8Array(
-        array.buffer, array.byteOffset, array.byteLength)
+        viewBuffer(array), viewByteOffset(array), byteCount)
         .set(hexDecode(hex));
       return array;
     },
@@ -1473,10 +1870,11 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
         var name = typeof algorithm === 'string'
           ? algorithm : (algorithm && algorithm.name) || '';
         var bytes;
-        if (ArrayBuffer.isView(data)) {
+        if (OriginalArrayBuffer.isView(data)) {
           bytes = new OriginalUint8Array(
-            data.buffer, data.byteOffset, data.byteLength);
-        } else if (data instanceof OriginalArrayBuffer) {
+            viewBuffer(data), viewByteOffset(data),
+            viewByteLength(data));
+        } else if (isBufferValue(data)) {
           bytes = new OriginalUint8Array(data);
         } else {
           return promiseThen.call(
@@ -1507,9 +1905,10 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
             throw bridgeError(error);
           }
           var resultBytes = hexDecode(resultHex);
-          charge(resultBytes.length);
+          var resultCount = viewLength(resultBytes);
+          charge(resultCount);
           var buffer = reflectConstruct(OriginalArrayBuffer,
-            [resultBytes.length], CappedArrayBuffer);
+            [resultCount], CappedArrayBuffer);
           new OriginalUint8Array(buffer).set(resultBytes);
           return buffer;
         })();

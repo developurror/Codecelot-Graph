@@ -118,7 +118,13 @@ test("failed side surfaces even while the other side runs", () => {
   assert.equal(manager.anyFailed(), true);
   assert.equal(manager.summary().frontend.failed, true);
   assert.equal(manager.summary().backend.failed, false);
-  // Restarting the failed side clears the failure.
-  manager.setSession("frontend", fake(), "browser");
+  // Restarting the failed side clears the failure. Restart
+  // goes through beginStart: a bare register after a terminal
+  // note is a resurrection attempt and is refused (audit 5).
+  const generation = manager.beginStart("frontend");
+  assert.ok(generation !== undefined);
+  assert.equal(
+    manager.setSession("frontend", fake(), "browser", generation),
+    true);
   assert.equal(manager.anyFailed(), false);
 });

@@ -112,9 +112,10 @@ function flowEnvironmentNodeOptions(value: string): string | undefined {
   const body = trimmed.slice(1, trimmed.lastIndexOf(
     trimmed.startsWith("{") ? "}" : "]"));
   for (const part of splitFlowParts(body)) {
-    const map = part.match(/^NODE_OPTIONS\s*:\s*(.*)$/);
+    // Quoted forms: {"NODE_OPTIONS": "..."}, ['NODE_OPTIONS=...'].
+    const map = part.match(/^["']?NODE_OPTIONS["']?\s*:\s*(.*)$/);
     if (map) return unquote(map[1]);
-    const list = part.match(/^NODE_OPTIONS=(.*)$/);
+    const list = unquote(part).match(/^NODE_OPTIONS=(.*)$/);
     if (list) return unquote(list[1]);
   }
   return undefined;
@@ -150,6 +151,8 @@ function flowBalanced(value: string): boolean {
 // lines (services: # our apps) are ignored. It is not a YAML
 // parser and does not try to be one.
 export function parseComposeServices(text: string): ComposeService[] {
+  // A UTF-8 BOM before "services:" is not indentation.
+  text = text.replace(/^\uFEFF/, "");
   const services: ComposeService[] = [];
   let inServices = false;
   let current: ComposeService | undefined;
@@ -208,7 +211,7 @@ export function parseComposeServices(text: string): ComposeService[] {
       section = undefined;
       sectionChildIndent = -1;
       const property = content.match(
-        /^([A-Za-z0-9_-]+):(?:\s+(.*))?$/);
+        /^["']?([A-Za-z0-9_-]+)["']?:(?:\s+(.*))?$/);
       if (!property) continue;
       const key = property[1];
       const value = property[2] === undefined
@@ -290,8 +293,14 @@ export function parseComposeServices(text: string): ComposeService[] {
     // environment children: list or map form, direct children
     // only (indentless list items sit at the property indent).
     if (indent !== sectionChildIndent && !isListItem) continue;
-    const listForm = content.match(/^-\s*NODE_OPTIONS=(.*)$/)?.[1];
-    const mapForm = content.match(/^NODE_OPTIONS:\s*(.*)$/)?.[1];
+    // List, map, and quoted forms of both:
+    // - NODE_OPTIONS=..., - "NODE_OPTIONS=...",
+    // NODE_OPTIONS: ..., "NODE_OPTIONS": "...".
+    const listItem = isListItem
+      ? unquote(content.replace(/^-\s*/, "")) : undefined;
+    const listForm = listItem?.match(/^NODE_OPTIONS=(.*)$/)?.[1];
+    const mapForm = content.match(
+      /^["']?NODE_OPTIONS["']?:\s*(.*)$/)?.[1];
     const value = listForm ?? mapForm;
     if (value !== undefined) current.nodeOptions = unquote(value);
   }

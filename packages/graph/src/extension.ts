@@ -1001,7 +1001,7 @@ async function startLiveChosen(
       onState: (running, note) => {
         if (isCancelled() || ended) return;
         if (!running) ended = true;
-        liveSessions.setNote(side, running, note);
+        liveSessions.setNote(side, running, note, generation);
         postLiveState();
       },
       register: (session, choiceKind) => {
@@ -2765,6 +2765,11 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.debug.onDidTerminateDebugSession((session) => {
+      // A previous browser session ending after a newer one
+      // was tracked must not clear or stop the newer session.
+      if (browserDebugSession && session !== browserDebugSession) {
+        return;
+      }
       if (session === browserDebugSession
         || session.name === BROWSER_SESSION_NAME) {
         // Browser window closed or session ended from the Run

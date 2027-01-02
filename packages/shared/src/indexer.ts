@@ -33,7 +33,7 @@ const CONFIG = {
   ]),
 };
 
-const ROUTE_PATTERN = /\b(?:app|router|server|fastify|hono|instance)\.(get|post|put|patch|delete|all)\s*\(\s*['"`]([^'"`]+)['"`]/g;
+const ROUTE_PATTERN = /\b(?:app|router|server|fastify|hono|instance)\.(get|post|put|patch|delete|head|options|all)\s*\(\s*['"`]([^'"`]+)['"`]/g;
 const IMPORT_PATTERN = /import\s+(?:type\s+)?(?:\{([^}]+)\}|\*\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*)|([\p{L}_$][\p{L}\p{N}_$]*)(?:\s*,\s*(?:\{([^}]+)\}|\*\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*)))?)\s+from\s+['"`]([^'"`]+)['"`]/gu;
 const REEXPORT_PATTERN = /export\s+(type\s+)?\{([^}]+)\}\s+from\s+['"`]([^'"`]+)['"`]/g;
 const REQUIRE_PATTERN = /(?:const|let|var)\s+(\{[^{}]*\}|[\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*require\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/gu;
@@ -41,11 +41,11 @@ const JSX_HANDLER_PATTERN = /on[A-Z][A-Za-z]*=\{\s*(?:\([^)]*\)\s*=>\s*)?([\p{L}
 const STORE_PATTERN = /(?:^|\n|;)\s*(export\s+)?const\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*defineStore\s*\(/gu;
 const VUE_HANDLER_PATTERN = /(?:@|v-on:)[A-Za-z][\w-]*(?:\.[A-Za-z]+)*\s*=\s*"\s*(?:\([^)]*\)\s*=>\s*)?([\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)?)\s*(?:\(|"|$)/gu;
 // Client HTTP call with a literal path: api.get('/posts'), axios.post(`...`)
-const HTTP_CALL_PATTERN = /\b(?:axios|api|client|http|request)\.(get|post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]/g;
+const HTTP_CALL_PATTERN = /\b(?:axios|api|client|http|request)\.(get|post|put|patch|delete|head|options)\s*\(\s*['"`]([^'"`]+)['"`]/g;
 // Wrapper helpers common in hand-rolled clients: requestJson('/posts'),
 // apiJson('/login', { method: 'POST' }), fetchJson(...), httpGet(...).
 const HTTP_WRAPPER_PATTERN = /\b(requestJson|apiJson|fetchJson|apiFetch|httpRequest|apiCall|request|api|client)\s*\(\s*['"`](\/[^'"`]*)['"`]/g;
-const HTTP_VERB_WRAPPER_PATTERN = /\b(?:http|api|request)(Get|Post|Put|Patch|Delete)\s*\(\s*['"`]([^'"`]+)['"`]/g;
+const HTTP_VERB_WRAPPER_PATTERN = /\b(?:http|api|request)(Get|Post|Put|Patch|Delete|Head|Options)\s*\(\s*['"`]([^'"`]+)['"`]/g;
 const FETCH_PATTERN = /\bfetch\s*\(\s*['"`]([^'"`]+)['"`]/g;
 
 export interface VueBlock {
@@ -1891,7 +1891,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       let at = routeMatch.index + routeMatch[0].length;
       for (;;) {
         const link = context.masked.slice(at).match(
-          /^\s*\.\s*(get|post|put|patch|delete|all)\s*\(/);
+          /^\s*\.\s*(get|post|put|patch|delete|head|options|all)\s*\(/);
         if (!link) break;
         const callOpen = at + link[0].length - 1;
         addRegistration({

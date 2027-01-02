@@ -61,9 +61,18 @@ export class LiveSessionManager<S extends { stop: () => void }> {
   }
 
   // Invalidate in-flight starts for one side (Stop/replace).
+  // Bumping also ends the side: the new generation starts out
+  // ended, so a late running note or a register that read the
+  // new generation cannot resurrect it. Only beginStart opens
+  // a generation again. That is the resurrection invariant:
+  // after a terminal note, a stop, or a bump, nothing except
+  // beginStart makes the side running again.
   bumpGeneration(side: LiveSide): number {
     const entry = this.state(side);
     entry.generation += 1;
+    entry.endedGeneration = entry.generation;
+    entry.startingGeneration = undefined;
+    entry.running = false;
     return entry.generation;
   }
 
@@ -101,19 +110,21 @@ export class LiveSessionManager<S extends { stop: () => void }> {
     }
   }
 
-  // Register a started session. With a generation, a stale or
-  // already-ended start is refused and its session stopped:
-  // a starter that reported failure synchronously and only
-  // then registers must not flip the side back to running.
+  // Register a started session. A stale generation, or any
+  // register (generation or not) after the side ended, is
+  // refused and its session stopped: a starter that reported
+  // failure synchronously and only then registers must not
+  // flip the side back to running, and neither may a late
+  // register after Stop. Restarting goes through beginStart.
   // Returns whether the session was accepted.
   setSession(
     side: LiveSide, session: S, choiceKind: string,
     generation?: number,
   ): boolean {
     const entry = this.state(side);
-    if (generation !== undefined
-      && (generation !== entry.generation
-        || entry.endedGeneration === generation)) {
+    if ((generation !== undefined
+        && generation !== entry.generation)
+      || entry.endedGeneration === entry.generation) {
       try {
         session.stop();
       } catch { /* refusing is the point; stop is best effort */ }
@@ -142,8 +153,18 @@ export class LiveSessionManager<S extends { stop: () => void }> {
     return this.state(side).choiceKind;
   }
 
-  setNote(side: LiveSide, running: boolean, note: string): void {
+  // With a generation, a note from a stale start is ignored
+  // in both directions: an old session's late terminal note
+  // must not kill a newer start, and its running note must
+  // not resurrect a stopped side. Without one, the note is
+  // about the current generation (Stop button, host events).
+  setNote(
+    side: LiveSide, running: boolean, note: string,
+    generation?: number,
+  ): void {
     const entry = this.state(side);
+    if (generation !== undefined
+      && generation !== entry.generation) return;
     if (running) {
       // A running note after a terminal note for the same
       // generation is a resurrection attempt; ignore it.
@@ -227,13 +248,17 @@ export class LiveSessionManager<S extends { stop: () => void }> {
   // session's own stop reported one.
   stopSide(side: LiveSide): string {
     const entry = this.state(side);
-    entry.startingGeneration = undefined;
+    // Ends the generation (see bumpGeneration): late notes
+    // and registers from the stopped start cannot resurrect
+    // the side. The note clears so the caller's following
+    // terminal note ("Live backend stopped.") is the one kept.
     this.bumpGeneration(side);
     const session = entry.session;
     entry.session = undefined;
     entry.choiceKind = undefined;
     entry.running = false;
     entry.failed = false;
+    entry.note = "";
     try {
       session?.stop();
       return "";

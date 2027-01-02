@@ -25,19 +25,31 @@ export const TIMELINE_CAP = 500;
 // looking names dropped (password/pwd/jwt/accessKey/dsn/header
 // and friends), secret-shaped values redacted in place (Bearer
 // tokens, URL credentials, connection strings, password=...),
-// strings truncated. Values arrive as text from CDP/probe;
+// strings truncated. At most 64 entries are even looked at, so
+// a record of 100k secret-named entries cannot make the scan
+// unbounded either. Values arrive as text from CDP/probe;
 // anything else is stringified defensively.
+export const TRACKED_VALUE_SCAN_CHARS = 1024;
+
 export function sanitizeTrackedValues(
   raw: Record<string, unknown> | undefined,
 ): Record<string, string> | undefined {
   if (!raw) return undefined;
   const out: Record<string, string> = {};
+  let scanned = 0;
   for (const [name, value] of Object.entries(raw)) {
-    if (Object.keys(out).length >= 12) break;
+    if (Object.keys(out).length >= 12 || scanned >= 64) break;
+    scanned++;
     if (isSecretName(name)) continue;
     if (value === undefined) continue;
+    const rawText = typeof value === "string" ? value : String(value);
+    // Truncate before redacting, never after: the stored text
+    // caps at 120 chars, so scanning a 100k value whole only
+    // buys cost. The scan prefix is wider than the cap so a
+    // credential shape starting inside the kept text can
+    // complete and redact.
     const text = redactSecrets(
-      typeof value === "string" ? value : String(value));
+      rawText.slice(0, TRACKED_VALUE_SCAN_CHARS));
     out[name] = text.length > 120 ? `${text.slice(0, 117)}...` : text;
   }
   return Object.keys(out).length ? out : undefined;
