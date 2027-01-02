@@ -184,13 +184,16 @@ points:
   side. Launches your configured browser (Settings → Live run →
   Frontend browser) through VS Code's own debugger at
   `codecelotGraph.liveBrowserUrl` with
-  editor breakpoints armed at client node bodies: Vue component
-  handlers, Pinia store actions, `api.ts` helpers. Hits light
-  nodes (and the user-action circle that caused them), record
-  timeline events with tracked locals, and auto-continue so the
-  page keeps running; your own breakpoints and stepping stay in
-  the Run and Debug view. **Stop** ends the session and removes
-  exactly the breakpoints we added. The app itself must already
+  temporary logpoints armed at client node bodies: Vue component
+  handlers, Pinia store actions, `api.ts` helpers. A logpoint
+  never pauses the page, so hits light nodes (and the
+  user-action circle that caused them) and record timeline
+  events without revealing files or swapping to the Run and
+  Debug view; hot nodes light at most once per short cooldown.
+  The logpoints appear in VS Code's Breakpoints list while live
+  (there is no API to hide them) and **Stop** removes exactly
+  the ones we added; your own breakpoints are untouched and
+  still pause normally in the Run and Debug view. The app itself must already
   be running (compose/package/your dev server); this only opens
   the browser against it. The web root (folder holding
   `index.html`, e.g. `client/`) is auto-detected from

@@ -46,6 +46,7 @@ import {
   parseFirefoxProfilePath, parseParentLockPid,
   pickFirefoxExecutable, resolveFirefoxProfileDir,
   firefoxPathDiagnostic, resolveHomeDir,
+  armedLogMessage, isWithinHitCooldown, parseArmedLogOutput,
   shouldAutoContinue, userActionNodesFor,
   type FirefoxInstallKind,
   type FrontendPreflight, type WebRootCandidate,
@@ -326,6 +327,9 @@ let probeClient: ProbeClient | undefined;
 let browserDebugSession: vscode.DebugSession | undefined;
 let browserArmedBreakpoints: vscode.SourceBreakpoint[] = [];
 let browserArmedNodeIds = new Set<string>();
+// Last lit time per armed node: hot nodes light at most once
+// per cooldown window instead of flooding timeline/webview.
+const browserHitCooldown = new Map<string, number>();
 // For launch-failure diagnosis: when our browser session
 // started, whether it ever hit a node, and (Firefox) which
 // install kind launched, so an early termination can name
@@ -1382,8 +1386,14 @@ async function startLiveChosen(
         ?? node.range.startLine) - 1;
       armedIds.add(node.id);
       if (existing.has(`${uri.toString()}:${line}`)) continue;
+      // Logpoint, not a pausing breakpoint: hits light the
+      // graph through the tracker output event without ever
+      // stopping the page or yanking the editor/view. They
+      // still appear in the Breakpoints list while live;
+      // Stop removes exactly these.
       added.push(new vscode.SourceBreakpoint(
-        new vscode.Location(uri, new vscode.Position(line, 0))));
+        new vscode.Location(uri, new vscode.Position(line, 0)),
+        true, undefined, undefined, armedLogMessage(node.id)));
     }
     browserArmedBreakpoints = added;
     browserArmedNodeIds = armedIds;
@@ -1401,6 +1411,7 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
+        browserHitCooldown.clear();
       return;
     }
     const debugType = stringSetting(
@@ -1452,6 +1463,7 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
+        browserHitCooldown.clear();
       return;
     }
     cb.onState(true,
@@ -1466,8 +1478,11 @@ async function startLiveChosen(
           `through the VS Code debugger (${debugConfig.type}), `) +
       `${armedIds.size} client node(s) ` +
       "armed" + (webRoot ? ` under ${webRoot}/` : "") +
-      ". Click around the app; hit nodes light and the page " +
-      "keeps running. " +
+      `. The ${added.length} temporary logpoint(s) we added ` +
+      "show in VS Code's Breakpoints list while live and are " +
+      "removed on Stop; your own breakpoints are untouched " +
+      "and still pause normally. Click around the app; hit " +
+      "nodes light and the page keeps running. " +
       (mode === "attach"
         ? "Stop live detaches only; the browser keeps running" +
           (autoLaunched
@@ -1488,12 +1503,14 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
+        browserHitCooldown.clear();
       return;
     }
     if (!started) {
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
+        browserHitCooldown.clear();
       cb.onState(false, mode === "attach"
         ? browserAttachFailureGuidance({
           kind: browserKind, port: attachPort, url: browserUrl,
@@ -1518,6 +1535,7 @@ async function startLiveChosen(
         vscode.debug.removeBreakpoints(browserArmedBreakpoints);
         browserArmedBreakpoints = [];
         browserArmedNodeIds = new Set();
+        browserHitCooldown.clear();
         const session = browserDebugSession;
         browserDebugSession = undefined;
         if (session) void vscode.debug.stopDebugging(session);
@@ -1981,6 +1999,35 @@ function toggleNodeBreakpoint(nodeId: string): void {
   }
 }
 
+// Armed logpoint hit: light the node (and its user-action
+// circle) and record the timeline, nothing else. No pause
+// happened, so no editor reveal, no view swap, no locals;
+// per-node cooldown keeps hot nodes from flooding.
+function handleArmedLogHit(
+  session: vscode.DebugSession, nodeId: string,
+): void {
+  const sessionIsOurs = session === browserDebugSession
+    || session.name === BROWSER_SESSION_NAME;
+  if (!sessionIsOurs || !browserArmedNodeIds.has(nodeId)) return;
+  if (!currentIndex || !graphOpen()) return;
+  const now = Date.now();
+  if (isWithinHitCooldown(browserHitCooldown.get(nodeId), now)) {
+    return;
+  }
+  browserHitCooldown.set(nodeId, now);
+  browserSessionHit = true;
+  post({
+    type: "liveEvent", nodeId, atMillis: now,
+    source: "debugger", side: "frontend", label: "live hit",
+  });
+  for (const action of userActionNodesFor(currentIndex, nodeId)) {
+    post({
+      type: "liveEvent", nodeId: action.id, atMillis: now,
+      source: "debugger", side: "frontend", label: "user action",
+    });
+  }
+}
+
 // The user's own VS Code debug session, visualized: a DAP stopped
 // event lights the stack-frame nodes and records timeline events
 // with top-frame locals. Variables/watch/call stack stay in the
@@ -2004,9 +2051,38 @@ async function handleDebugStopped(
     return relative === absolute ? undefined : relative;
   });
   if (!mapped.length) return;
+  // Armed nodes are logpoints and normally never pause; this
+  // stopped path is the fallback for adapters without
+  // logpoint support. Decide before capturing locals so a
+  // hot node continues immediately instead of holding the
+  // page (and flashing the editor) on every hit.
+  const sessionIsOurs = session === browserDebugSession
+    || session.name === BROWSER_SESSION_NAME;
+  if (sessionIsOurs) browserSessionHit = true;
+  const autoContinue = shouldAutoContinue({
+    sessionIsOurs,
+    reason,
+    topNodeId: mapped[0]?.node.id,
+    armedNodeIds: browserArmedNodeIds,
+  });
+  const now = Date.now();
+  const coolingDown = autoContinue && isWithinHitCooldown(
+    browserHitCooldown.get(mapped[0].node.id), now);
+  if (autoContinue) {
+    browserHitCooldown.set(mapped[0].node.id, now);
+    if (coolingDown) {
+      try {
+        await session.customRequest("continue", { threadId });
+      } catch { /* adapter already continued */ }
+      return;
+    }
+  }
   // Top-frame local variables as tracked values, best-effort.
+  // On an auto-continue hit the capture races a short
+  // deadline so the page never waits on a slow adapter.
   let values: Record<string, string> | undefined;
   const topFrameId = mapped[0].frame.id;
+  const captureValues = async (): Promise<void> => {
   if (topFrameId !== undefined) {
     try {
       const scopes = await session.customRequest("scopes", {
@@ -2029,6 +2105,15 @@ async function handleDebugStopped(
     } catch {
       values = undefined;
     }
+  }
+  };
+  if (autoContinue) {
+    await Promise.race([
+      captureValues(),
+      new Promise<void>((resolve) => setTimeout(resolve, 150)),
+    ]);
+  } else {
+    await captureValues();
   }
   mapped.forEach(({ node }, depth) => {
     post({
@@ -2054,18 +2139,9 @@ async function handleDebugStopped(
       }
     }
   });
-  // Our browser session pauses only to light and capture: hits
-  // on breakpoints we armed continue immediately, like the CDP
-  // resume. The user's own breakpoints and steps stay paused.
-  const sessionIsOurs = session === browserDebugSession
-    || session.name === BROWSER_SESSION_NAME;
-  if (sessionIsOurs) browserSessionHit = true;
-  if (shouldAutoContinue({
-    sessionIsOurs,
-    reason,
-    topNodeId: mapped[0]?.node.id,
-    armedNodeIds: browserArmedNodeIds,
-  })) {
+  // Fallback pause on an armed node: light, capture, resume.
+  // The user's own breakpoints and steps stay paused.
+  if (autoContinue) {
     try {
       await session.customRequest("continue", { threadId });
     } catch {
@@ -2392,6 +2468,11 @@ export function activate(context: vscode.ExtensionContext): void {
       createDebugAdapterTracker(session) {
         return {
           onDidSendMessage(message: unknown) {
+            const logNodeId = parseArmedLogOutput(message);
+            if (logNodeId) {
+              handleArmedLogHit(session, logNodeId);
+              return;
+            }
             const stopped = parseStoppedEvent(message);
             if (stopped) {
               void handleDebugStopped(
@@ -2424,6 +2505,7 @@ export function activate(context: vscode.ExtensionContext): void {
           browserArmedBreakpoints = [];
         }
         browserArmedNodeIds = new Set();
+        browserHitCooldown.clear();
         if (liveSessions.isRunning("frontend")) {
           // Ended within seconds without a single hit: the
           // launch itself failed (Firefox snap confinement /
