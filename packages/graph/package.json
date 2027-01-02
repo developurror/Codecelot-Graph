@@ -1,7 +1,7 @@
 {
   "name": "codecelot-graph",
   "displayName": "Codecelot Graph",
-  "description": "Make Visual Studio Code more visual \u2014 visual graph, debugger, performance and diff visualisation for your codebase.",
+  "description": "Make Visual Studio Code more visual — visual graph, debugger, performance and diff visualisation for your codebase.",
   "version": "0.1.0",
   "publisher": "developurror",
   "icon": "media/icon.png",
@@ -148,6 +148,29 @@
           ],
           "default": "form",
           "description": "Structured probe inputs open as a generated form or as JSON."
+        },
+        "codecelotGraph.liveBackendSource": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "compose",
+            "package",
+            "command",
+            "attach",
+            "off"
+          ],
+          "default": "auto",
+          "description": "Configured backend live source. Start live starts configured backend and frontend together; the picker overrides for one run."
+        },
+        "codecelotGraph.liveFrontendSource": {
+          "type": "string",
+          "enum": [
+            "off",
+            "browser",
+            "browserCdp"
+          ],
+          "default": "off",
+          "description": "Configured frontend live source: VS Code browser debugger, CDP attach, or off. Runs simultaneously with the backend."
         }
       }
     }

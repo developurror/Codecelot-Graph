@@ -6,6 +6,11 @@ export interface GraphSettings {
   gridOn: boolean;
   hideFilteredDefault: boolean;
   liveRunSource: "auto" | "package" | "compose" | "command" | "browser";
+  // Configured live sides: Start live starts every configured
+  // side together; the picker stays a one-run override.
+  liveBackendSource:
+    "auto" | "compose" | "package" | "command" | "attach" | "off";
+  liveFrontendSource: "off" | "browser" | "browserCdp";
   liveComposeFile: string;
   liveComposeService: string;
   livePackageScript: string;
@@ -23,6 +28,8 @@ export const DEFAULT_SETTINGS: GraphSettings = {
   gridOn: true,
   hideFilteredDefault: true,
   liveRunSource: "auto",
+  liveBackendSource: "auto",
+  liveFrontendSource: "off",
   liveComposeFile: "",
   liveComposeService: "",
   livePackageScript: "",
@@ -58,6 +65,12 @@ export function validateSetting(
       return value === "auto" || value === "package"
         || value === "compose" || value === "command" || value === "browser"
         ? { key, value } : undefined;
+    case "liveBackendSource":
+      return ["auto", "compose", "package", "command", "attach", "off"]
+        .includes(value as string) ? { key, value } as never : undefined;
+    case "liveFrontendSource":
+      return ["off", "browser", "browserCdp"].includes(value as string)
+        ? { key, value } as never : undefined;
     case "mockDefaultView":
       return value === "form" || value === "json"
         ? { key, value } : undefined;
@@ -85,6 +98,16 @@ export function normalizeSettings(raw: Partial<Record<string, unknown>>): GraphS
     const valid = validateSetting(key, raw[key]);
     if (valid) {
       (settings as Record<string, unknown>)[valid.key] = valid.value;
+    }
+  }
+  // Migration from the single liveRunSource: it named one side,
+  // so it becomes that side's configured source.
+  if (!("liveBackendSource" in raw) && !("liveFrontendSource" in raw)) {
+    if (settings.liveRunSource === "browser") {
+      settings.liveFrontendSource = "browser";
+      settings.liveBackendSource = "off";
+    } else if (settings.liveRunSource !== "auto") {
+      settings.liveBackendSource = settings.liveRunSource;
     }
   }
   return settings;
