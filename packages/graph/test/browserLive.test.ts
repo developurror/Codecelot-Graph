@@ -5,7 +5,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { indexFiles } from "../../shared/src/indexer.ts";
 import {
-  assessSourceMaps, buildBrowserDebugConfig, clientArmableNodes,
+  assessSourceMaps, browserAttachFailureGuidance,
+  buildBrowserAttachConfig, buildBrowserDebugConfig,
+  clientArmableNodes, resolveBrowserAttachPort,
   classifyFirefoxExecutable, firefoxLaunchFailureGuidance,
   firefoxTmpDir, pickFirefoxExecutable,
   detectWebRoot, firefoxPathMappings, frontendScriptUrls,
@@ -335,4 +337,84 @@ test("firefox launch failure guidance names snap and port 6000", () => {
   assert.match(snap, /non-snap/);
   assert.match(snap, /backend side is unaffected/);
   assert.match(firefoxLaunchFailureGuidance({}), /port 6000/);
+});
+
+test("browser attach config: firefox running instance on 6000", () => {
+  const config = buildBrowserAttachConfig({
+    url: "http://localhost:3000/", webRoot: "/ws/frontend",
+    kind: "firefox",
+  });
+  assert.equal(config.type, "firefox");
+  assert.equal(config.request, "attach");
+  assert.equal(config.port, 6000);
+  assert.equal(config.url, "http://localhost:3000/");
+  assert.equal(config.webRoot, "/ws/frontend");
+  assert.deepEqual(config.pathMappings, [
+    { url: "http://localhost:3000/", path: "/ws/frontend/" },
+    { url: "http://localhost:3000/src/", path: "/ws/frontend/src/" },
+  ]);
+  // No controlled profile in attach mode.
+  assert.equal(config.tmpDir, undefined);
+  assert.equal(config.firefoxExecutable, undefined);
+  assert.equal(buildBrowserAttachConfig({
+    url: "http://localhost:3000", webRoot: "/ws/frontend",
+    kind: "firefox", attachPort: 6001,
+  }).port, 6001);
+});
+
+test("browser attach config: chromium family on 9222", () => {
+  const chrome = buildBrowserAttachConfig({
+    url: "http://localhost:3000", webRoot: "/ws/frontend",
+    kind: "chrome", attachPort: 6000,
+  });
+  assert.equal(chrome.type, "chrome");
+  assert.equal(chrome.request, "attach");
+  // Setting default 6000 is Firefox's; Chromium uses 9222.
+  assert.equal(chrome.port, 9222);
+  assert.deepEqual(chrome.pathMapping, {
+    "/": "/ws/frontend", "/src": "/ws/frontend/src",
+  });
+  assert.equal(buildBrowserAttachConfig({
+    url: "http://localhost:3000", webRoot: "/ws/frontend",
+    kind: "edge",
+  }).type, "msedge");
+  assert.equal(buildBrowserAttachConfig({
+    url: "http://localhost:3000", webRoot: "/ws/frontend",
+    kind: "brave", attachPort: 9333,
+  }).port, 9333);
+  assert.equal(resolveBrowserAttachPort("firefox", undefined), 6000);
+  assert.equal(resolveBrowserAttachPort("opera", undefined), 9222);
+});
+
+test("browser attach failure guidance names exact setup steps", () => {
+  const firefox = browserAttachFailureGuidance({
+    kind: "firefox", port: 6000, url: "http://localhost:3000",
+  });
+  assert.match(firefox, /devtools\.debugger\.remote-enabled = true/);
+  assert.match(firefox, /devtools\.chrome\.enabled = true/);
+  assert.match(firefox, /firefox -start-debugger-server/);
+  assert.match(firefox, /snap build takes the same command/);
+  assert.match(firefox, /detaches only; Firefox keeps running/);
+  const chrome = browserAttachFailureGuidance({
+    kind: "chrome", port: 9222, url: "http://localhost:3000",
+  });
+  assert.match(chrome, /--remote-debugging-port=9222/);
+  assert.match(chrome, /detaches only/);
+});
+
+test("browser attach settings validate and default", () => {
+  const settings = normalizeSettings({});
+  assert.equal(settings.liveBrowserAttachPort, 6000);
+  assert.deepEqual(
+    validateSetting("liveFrontendSource", "browserAttach"),
+    { key: "liveFrontendSource", value: "browserAttach" });
+  assert.deepEqual(
+    validateSetting("liveBrowserAttachPort", 6001),
+    { key: "liveBrowserAttachPort", value: 6001 });
+  assert.equal(
+    validateSetting("liveBrowserAttachPort", 99999)?.value, 65535);
+  assert.equal(validateSetting("liveBrowserAttachPort", "6000"), undefined);
+  assert.equal(normalizeSettings({
+    liveFrontendSource: "browserAttach", liveBrowserAttachPort: 6002,
+  }).liveFrontendSource, "browserAttach");
 });

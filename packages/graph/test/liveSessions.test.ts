@@ -19,6 +19,7 @@ test("choice kinds map to sides", () => {
   assert.equal(liveSideForChoice("compose"), "backend");
   assert.equal(liveSideForChoice("attach"), "backend");
   assert.equal(liveSideForChoice("browser"), "frontend");
+  assert.equal(liveSideForChoice("browserAttach"), "frontend");
   assert.equal(liveSideForChoice("browserCdp"), "frontend");
 });
 

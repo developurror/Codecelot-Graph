@@ -60,6 +60,8 @@ Both surfaces show the same graph and stay in sync.
 | Edge | Browser debugger | Built into VS Code (`msedge`) |
 | Opera / Brave / Chromium | Browser debugger | Browser installed; executable setting if off PATH |
 | Firefox | Browser debugger | Debugger for Firefox extension |
+| Firefox | Browser attach (running instance) | Debugger for Firefox extension + one-time `about:config` flags, Firefox relaunched with `firefox -start-debugger-server` (port 6000) |
+| Any Chromium family | Browser attach (running instance) | Browser started with `--remote-debugging-port=9222` |
 | Any Chromium family | Browser CDP attach | Browser started with `--remote-debugging-port=9222` |
 | Firefox | Browser CDP attach | Not possible: Firefox does not speak CDP |
 
@@ -196,6 +198,24 @@ points:
   `codecelotGraph.liveBrowserWebRoot`. Forks whose debugger is
   still `pwa-chrome`/`pwa-msedge` set the advanced
   `codecelotGraph.liveBrowserDebugType` override.
+- **Browser attach (running instance)** — attaches to the
+  browser window you already have open instead of launching a
+  controlled one; the convenient path for single-instance
+  browsers (snap Firefox) and for keeping your session,
+  tabs, and login state. Same arming, lighting, timeline,
+  and auto-continue as Browser debugger; **Stop** detaches
+  only and the browser keeps running. One-time setup per
+  family: Firefox needs the Debugger for Firefox extension,
+  `devtools.debugger.remote-enabled` and
+  `devtools.chrome.enabled` set to `true` in `about:config`,
+  then Firefox relaunched with
+  `firefox -start-debugger-server` (snap takes the same
+  command; debugger port 6000, setting
+  `codecelotGraph.liveBrowserAttachPort`). Chromium family
+  needs the browser started with
+  `--remote-debugging-port=9222`. A preflight check names
+  these exact steps in a toast when nothing answers on the
+  debugger port, instead of arming into a dead session.
 - **Browser CDP attach (9222, Chromium only)** — fallback when
   the editor has no working browser debug type: direct Chrome
   DevTools Protocol to a Chromium-family browser started with
@@ -234,16 +254,14 @@ points:
   knows served bundle frames belong to files under the web
   root — without it breakpoints stay grey/unbound.
 
-  **Attach to an already-running Firefox (manual alternative).**
-  Launch mode opens a controlled Firefox profile. To debug in
-  your existing Firefox instead: set
-  `devtools.debugger.remote-enabled` and
-  `devtools.chrome.enabled` to `true` in `about:config`, quit
-  Firefox, relaunch with `firefox -start-debugger-server`, and
-  use a `launch.json` config `{ "type": "firefox", "request":
-  "attach", "url": "http://localhost:PORT", "webRoot":
-  "${workspaceFolder}/frontend" }`. The graph tracker lights
-  that session too; arming stays manual there for now.
+  **Attach to an already-running Firefox** is the Browser
+  attach starting point above, not a manual `launch.json`
+  exercise: the generated config carries `request: "attach"`,
+  the app URL, web root, and `pathMappings`, breakpoints arm
+  at client node bodies, and the tracker lights hits with
+  tracked locals. The only manual part is the one-time
+  Firefox setup (about:config flags +
+  `firefox -start-debugger-server`).
 
 ### Frontend walkthrough
 

@@ -31,7 +31,9 @@ import {
 } from "./live.js";
 import {
   BROWSER_KIND_LABELS, BROWSER_SESSION_NAME,
-  assessSourceMaps, buildBrowserDebugConfig, clientArmableNodes,
+  assessSourceMaps, browserAttachFailureGuidance,
+  buildBrowserAttachConfig, buildBrowserDebugConfig,
+  clientArmableNodes, resolveBrowserAttachPort,
   detectWebRoot, pickMainBundle, frontendScriptUrls,
   FIREFOX_EXECUTABLE_CANDIDATES, firefoxLaunchFailureGuidance,
   firefoxTmpDir, pickFirefoxExecutable,
@@ -123,6 +125,10 @@ let browserSessionStartedAt = 0;
 let browserSessionHit = false;
 let browserFirefoxKind: FirefoxInstallKind | undefined;
 let browserFirefoxExecutable: string | undefined;
+// Attach mode (running instance) vs launch: stop/termination
+// notes differ — attach detaches only, browser keeps running.
+let browserAttachMode = false;
+let browserAttachPort = 6000;
 let probeSequence = 0;
 
 // Open mock JSON editors, one per structured input. The document
@@ -194,7 +200,7 @@ function readSettings(context: vscode.ExtensionContext): GraphSettings {
     "liveComposeService", "livePackageScript", "liveCommand",
     "liveAttachUrl", "liveBrowserUrl", "liveBrowserKind",
     "liveBrowserExecutable", "liveBrowserDebugType",
-    "liveBrowserWebRoot", "liveBrowserCdpUrl",
+    "liveBrowserWebRoot", "liveBrowserCdpUrl", "liveBrowserAttachPort",
     "probeTimeoutMs", "mockDefaultView",
   ]) {
     const inspected = config.inspect(key);
@@ -568,6 +574,7 @@ type LiveRunChoice =
   | { kind: "package"; script: string }
   | { kind: "compose"; service: string }
   | { kind: "browser" }
+  | { kind: "browserAttach" }
   | { kind: "browserCdp" }
   | { kind: "stop"; side: LiveSide }
   | { kind: "configured" };
@@ -751,6 +758,35 @@ async function startLiveChosen(
       return;
     }
     const nodeWarning = service.classification.warning;
+    // Convenience: the container is already running with the
+    // inspector published (previous live run, or the user
+    // started it themselves). Attach instead of failing on the
+    // port collision; Stop detaches only, container keeps
+    // running — we did not start it, we do not stop it.
+    if (await inspectorListening("http://127.0.0.1:9229")) {
+      if (cb.isCancelled()) return;
+      const attachSession = startLiveAttach({
+        attachUrl: "http://127.0.0.1:9229",
+        pathMap: pathMapSetting(config),
+        workspaceRoot: root,
+      }, index, cb.onNode, (running, note) => {
+        const sessionNote = /nodes armed|is hot|resolved outside/.test(note);
+        cb.onState(running, running && !sessionNote
+          ? `Live Docker: service "${service.name}" already ` +
+            "running with the inspector on 9229, attached. " +
+            "Stop live detaches only; the container keeps running."
+          : note);
+      });
+      cb.register({
+        stop: () => {
+          attachSession.stop();
+          cb.onState(false,
+            `Live Docker: detached from already-running service ` +
+            `"${service.name}"; the container keeps running.`);
+        },
+      }, "compose");
+      return;
+    }
     if (await portInUse(9229)) {
       cb.onState(false,
         "Live Docker mode: port 9229 is already in use on this " +
@@ -932,7 +968,14 @@ async function startLiveChosen(
     preflightCache.set(browserUrl, run);
     return run;
   };
-  const runBrowser = async (cb: SideCallbacks): Promise<void> => {
+  // mode "launch" opens a controlled browser window; mode
+  // "attach" connects to the browser instance already running
+  // (Firefox single-instance/snap users keep their window).
+  // Arming, tracker lighting, timeline, and auto-continue are
+  // shared; attach Stop detaches only.
+  const runBrowser = async (
+    cb: SideCallbacks, mode: "launch" | "attach" = "launch",
+  ): Promise<void> => {
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) {
       cb.onState(false, "Live browser: no workspace folder is open.");
@@ -947,6 +990,23 @@ async function startLiveChosen(
         ". Set codecelotGraph.liveBrowserWebRoot to the folder " +
         "your dev server serves from (the one holding index.html).");
       return;
+    }
+    const browserKind = settings.liveBrowserKind;
+    const browserLabel = BROWSER_KIND_LABELS[browserKind];
+    const attachPort = resolveBrowserAttachPort(
+      browserKind, settings.liveBrowserAttachPort);
+    if (mode === "attach") {
+      // Preflight: nothing listening means the one-time browser
+      // setup has not happened; name the exact steps instead
+      // of arming breakpoints into a session that cannot start.
+      const listening = await portInUse(attachPort);
+      if (cb.isCancelled()) return;
+      if (!listening) {
+        cb.onState(false, browserAttachFailureGuidance({
+          kind: browserKind, port: attachPort, url: browserUrl,
+        }));
+        return;
+      }
     }
     // Arm editor breakpoints at node bodies, skipping locations
     // the user already has a breakpoint on (theirs stays theirs).
@@ -969,8 +1029,6 @@ async function startLiveChosen(
     browserArmedBreakpoints = added;
     browserArmedNodeIds = armedIds;
     vscode.debug.addBreakpoints(added);
-    const browserKind = settings.liveBrowserKind;
-    const browserLabel = BROWSER_KIND_LABELS[browserKind];
     if (browserKind === "firefox"
       && !vscode.extensions.getExtension(
         "firefox-devtools.vscode-firefox-debug")) {
@@ -996,7 +1054,9 @@ async function startLiveChosen(
     let firefoxTmp: string | undefined;
     browserFirefoxKind = undefined;
     browserFirefoxExecutable = undefined;
-    if (browserKind === "firefox") {
+    browserAttachMode = mode === "attach";
+    browserAttachPort = attachPort;
+    if (browserKind === "firefox" && mode === "launch") {
       const configured = settings.liveBrowserExecutable?.trim();
       const detected = configured
         ? pickFirefoxExecutable([{
@@ -1020,16 +1080,24 @@ async function startLiveChosen(
         mkdirSync(firefoxTmp, { recursive: true });
       } catch { /* adapter will report if it cannot use it */ }
     }
-    const debugConfig = buildBrowserDebugConfig({
-      url: browserUrl,
-      webRoot: webRoot ? path.join(root, webRoot) : root,
-      debugType,
-      kind: browserKind,
-      executable: browserKind === "firefox"
-        ? browserFirefoxExecutable
-        : settings.liveBrowserExecutable,
-      tmpDir: firefoxTmp,
-    });
+    const debugConfig = mode === "attach"
+      ? buildBrowserAttachConfig({
+        url: browserUrl,
+        webRoot: webRoot ? path.join(root, webRoot) : root,
+        debugType,
+        kind: browserKind,
+        attachPort: settings.liveBrowserAttachPort,
+      })
+      : buildBrowserDebugConfig({
+        url: browserUrl,
+        webRoot: webRoot ? path.join(root, webRoot) : root,
+        debugType,
+        kind: browserKind,
+        executable: browserKind === "firefox"
+          ? browserFirefoxExecutable
+          : settings.liveBrowserExecutable,
+        tmpDir: firefoxTmp,
+      });
     const preflight = await frontendPreflight();
     if (cb.isCancelled()) {
       vscode.debug.removeBreakpoints(added);
@@ -1038,13 +1106,21 @@ async function startLiveChosen(
       return;
     }
     cb.onState(true,
-      `Live browser: launching ${browserLabel} on ${browserUrl} ` +
-      `through the VS Code debugger (${debugConfig.type}), ` +
+      (mode === "attach"
+        ? `Live browser: attaching to the running ${browserLabel} ` +
+          `instance on 127.0.0.1:${attachPort} for ${browserUrl} ` +
+          `through the VS Code debugger (${debugConfig.type}), `
+        : `Live browser: launching ${browserLabel} on ${browserUrl} ` +
+          `through the VS Code debugger (${debugConfig.type}), `) +
       `${armedIds.size} client node(s) ` +
       "armed" + (webRoot ? ` under ${webRoot}/` : "") +
       ". Click around the app; hit nodes light and the page " +
-      "keeps running. Stop live ends the session and removes " +
-      "the breakpoints we added." +
+      "keeps running. " +
+      (mode === "attach"
+        ? "Stop live detaches only; the browser keeps running " +
+          "and the breakpoints we added are removed."
+        : "Stop live ends the session and removes " +
+          "the breakpoints we added.") +
       (preflight.warning ? ` ${preflight.warning}` : ""));
     browserSessionStartedAt = Date.now();
     browserSessionHit = false;
@@ -1060,7 +1136,11 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
-      cb.onState(false, browserKind === "firefox"
+      cb.onState(false, mode === "attach"
+        ? browserAttachFailureGuidance({
+          kind: browserKind, port: attachPort, url: browserUrl,
+        })
+        : browserKind === "firefox"
         ? firefoxLaunchFailureGuidance({
           executable: browserFirefoxExecutable,
           kind: browserFirefoxKind,
@@ -1083,12 +1163,15 @@ async function startLiveChosen(
         const session = browserDebugSession;
         browserDebugSession = undefined;
         if (session) void vscode.debug.stopDebugging(session);
-        cb.onState(false,
-          "Live browser stopped. Session ended and the " +
-          "breakpoints we added were removed; your own " +
-          "breakpoints are untouched.");
+        cb.onState(false, mode === "attach"
+          ? "Live browser detached. The browser keeps running; " +
+            "the breakpoints we added were removed and your own " +
+            "breakpoints are untouched."
+          : "Live browser stopped. Session ended and the " +
+            "breakpoints we added were removed; your own " +
+            "breakpoints are untouched.");
       },
-    }, "browser");
+    }, mode === "attach" ? "browserAttach" : "browser");
   };
   const runBrowserCdp = async (cb: SideCallbacks): Promise<void> => {
     const preflight = await frontendPreflight();
@@ -1128,6 +1211,7 @@ async function startLiveChosen(
       case "package": await runPackage(choice.script, cb); break;
       case "compose": await runCompose(choice.service, cb); break;
       case "browser": await runBrowser(cb); break;
+      case "browserAttach": await runBrowser(cb, "attach"); break;
       case "browserCdp": await runBrowserCdp(cb); break;
     }
   };
@@ -1167,6 +1251,8 @@ async function startLiveChosen(
     }
     if (settings.liveFrontendSource === "browser") {
       choices.push({ kind: "browser" });
+    } else if (settings.liveFrontendSource === "browserAttach") {
+      choices.push({ kind: "browserAttach" });
     } else if (settings.liveFrontendSource === "browserCdp") {
       choices.push({ kind: "browserCdp" });
     }
@@ -1315,6 +1401,21 @@ async function startLiveChosen(
     choice: { kind: "browser" },
   });
   items.push({
+    label: `Browser attach (running instance): ${BROWSER_KIND_LABELS[settings.liveBrowserKind]}`,
+    description: `${browserUrl} · debugger port ` +
+      `${resolveBrowserAttachPort(settings.liveBrowserKind, settings.liveBrowserAttachPort)}` +
+      ` · ${clientCount} client node(s)`,
+    detail: "Attaches to the browser window you already have " +
+      "open instead of launching a controlled one — the " +
+      "convenient path for single-instance browsers (snap " +
+      "Firefox). Firefox needs the one-time about:config flags " +
+      "plus `firefox -start-debugger-server`; Chromium needs " +
+      "--remote-debugging-port. Breakpoints arm at client node " +
+      "bodies, hits light and auto-continue, Stop detaches " +
+      "only and the browser keeps running.",
+    choice: { kind: "browserAttach" },
+  });
+  items.push({
     label: "Browser CDP attach (9222, Chromium only)",
     description: "Chromium browser already running with --remote-debugging-port; Firefox cannot use CDP",
     detail: "Fallback when the editor has no chrome debug type: " +
@@ -1333,6 +1434,7 @@ async function startLiveChosen(
       case "command": return `command ${command}`;
       case "attach": return `attach ${attachUrl}`;
       case "browser": return `${BROWSER_KIND_LABELS[settings.liveBrowserKind]} ${browserUrl}`;
+      case "browserAttach": return `${BROWSER_KIND_LABELS[settings.liveBrowserKind]} attach ${browserUrl}`;
       case "browserCdp": return `Browser CDP (Chromium) ${browserUrl}`;
       default: return choice.kind;
     }
@@ -1969,13 +2071,25 @@ export function activate(context: vscode.ExtensionContext): void {
           const earlyFailure = !browserSessionHit
             && Date.now() - browserSessionStartedAt < 20_000;
           liveSessions.setNote("frontend", false,
-            earlyFailure && browserFirefoxKind !== undefined
+            earlyFailure && browserAttachMode
+              ? browserAttachFailureGuidance({
+                kind: session.configuration?.type === "firefox"
+                  ? "firefox" : "chrome",
+                port: browserAttachPort,
+                url: stringSetting(
+                  vscode.workspace.getConfiguration("codecelotGraph"),
+                  "liveBrowserUrl", "http://localhost:3000"),
+              })
+              : earlyFailure && browserFirefoxKind !== undefined
               || earlyFailure
               && session.configuration?.type === "firefox"
               ? firefoxLaunchFailureGuidance({
                 executable: browserFirefoxExecutable,
                 kind: browserFirefoxKind,
               })
+              : browserAttachMode
+              ? "Live browser detached; the browser keeps " +
+                "running and armed breakpoints were removed."
               : "Live browser session ended; armed " +
                 "breakpoints removed.");
           postLiveState();

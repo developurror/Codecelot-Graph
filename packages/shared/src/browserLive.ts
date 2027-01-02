@@ -25,9 +25,12 @@ const BROWSER_EXECUTABLES: Partial<Record<BrowserKind, string>> = {
 export interface BrowserDebugConfig {
   name: string;
   type: string;
-  request: "launch";
+  request: "launch" | "attach";
   url: string;
   webRoot: string;
+  // Attach mode: debugger server port of the running browser
+  // (Firefox 6000, Chromium family 9222 by default).
+  port?: number;
   sourceMaps?: boolean;
   pauseForSourceMap?: boolean;
   runtimeExecutable?: string;
@@ -93,6 +96,94 @@ export function buildBrowserDebugConfig(options: {
     },
     ...(runtimeExecutable ? { runtimeExecutable } : {}),
   };
+}
+
+// Default debugger port per browser family. The
+// liveBrowserAttachPort setting defaults to 6000 (Firefox);
+// Chromium attach uses 9222 unless the setting was changed to
+// something else, so one setting serves both families.
+export function resolveBrowserAttachPort(
+  kind: BrowserKind,
+  configuredPort?: number,
+): number {
+  const configured = configuredPort !== undefined
+    && Number.isFinite(configuredPort) && configuredPort > 0
+    ? Math.round(configuredPort) : undefined;
+  if (kind === "firefox") return configured ?? 6000;
+  return configured !== undefined && configured !== 6000
+    ? configured : 9222;
+}
+
+// Attach configuration for a browser that is already running:
+// no new window, no controlled profile. Firefox speaks to its
+// debugger server (started with -start-debugger-server) through
+// the Debugger for Firefox adapter; Chromium family attaches
+// through js-debug to the remote-debugging port. Stop detaches
+// only; the browser keeps running.
+export function buildBrowserAttachConfig(options: {
+  url: string;
+  webRoot: string;
+  debugType?: string;
+  kind?: BrowserKind;
+  attachPort?: number;
+}): BrowserDebugConfig {
+  const kind = options.kind ?? "chrome";
+  const base = {
+    name: BROWSER_SESSION_NAME,
+    request: "attach" as const,
+    url: options.url.trim() || "http://localhost:3000",
+    webRoot: options.webRoot,
+    port: resolveBrowserAttachPort(kind, options.attachPort),
+  };
+  if (kind === "firefox") {
+    return {
+      ...base, type: "firefox", sourceMaps: true,
+      pathMappings: firefoxPathMappings(base.url, options.webRoot),
+    };
+  }
+  const override = options.debugType?.trim();
+  const type = kind === "edge"
+    ? (override === "pwa-msedge" ? override : "msedge")
+    : (override || "chrome");
+  return {
+    ...base, type, sourceMaps: true, pauseForSourceMap: true,
+    pathMapping: {
+      "/": options.webRoot,
+      "/src": `${options.webRoot.replace(/\/+$/, "")}/src`,
+    },
+  };
+}
+
+// Exact steps when the attach preflight finds nothing listening
+// on the browser debugger port. Named per family because the
+// one-time setup differs completely.
+export function browserAttachFailureGuidance(options: {
+  kind: BrowserKind;
+  port: number;
+  url: string;
+}): string {
+  if (options.kind === "firefox") {
+    return "Live browser attach: could not reach a Firefox " +
+      `debugger server on 127.0.0.1:${options.port} (connection ` +
+      "refused), so nothing was armed. One-time setup: in " +
+      "Firefox open about:config and set " +
+      "devtools.debugger.remote-enabled = true and " +
+      "devtools.chrome.enabled = true, quit Firefox completely, " +
+      "relaunch it with `firefox -start-debugger-server` " +
+      "(the snap build takes the same command), open " +
+      `${options.url}, then Start live again. Stop live later ` +
+      "detaches only; Firefox keeps running. The backend side " +
+      "is unaffected.";
+  }
+  const label = BROWSER_KIND_LABELS[options.kind];
+  return "Live browser attach: could not reach a Chromium " +
+    `debugger on 127.0.0.1:${options.port} (connection ` +
+    `refused), so nothing was armed. Start ${label} with ` +
+    `\`--remote-debugging-port=${options.port}\` (a separate ` +
+    "--user-data-dir profile avoids clashing with your main " +
+    `browser), open ${options.url}, then Start live again. ` +
+    "Stop live later detaches only; the browser keeps " +
+    "running. The backend side is unaffected.";
 }
 
 export interface WebRootCandidate {

@@ -102,10 +102,17 @@ backend (hashed `/assets/*.js` on your backend port) need
 `build: { sourcemap: true }` in vite.config plus a rebuild,
 or breakpoints cannot bind; a cached preflight fetch of the
 app HTML and bundle tail warns with that fix before frontend
-start and still starts. Attach-to-running-Firefox
-(about:config remote flags + `-start-debugger-server` +
-`request: "attach"`) works through the tracker manually;
-automatic arming there is future work.
+start and still starts. Browser attach (running instance)
+is a first-class frontend source: Firefox
+`request: "attach"` to the debugger server on port 6000
+(`liveBrowserAttachPort`; one-time about:config remote flags
++ `firefox -start-debugger-server`, snap included), Chromium
+family js-debug attach on 9222. A TCP preflight names those
+steps when nothing answers; arming, tracker lighting,
+timeline, and auto-continue match launch mode, and Stop
+detaches only — the browser keeps running. This is the
+convenient path for single-instance browsers whose launch
+collides with the window already open.
 
 Limits: no headless Chrome in the build environment, so the
 browser paths are unit-tested (config, web root, Vite matching,

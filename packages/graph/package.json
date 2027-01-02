@@ -141,6 +141,13 @@
           "default": "http://127.0.0.1:9222",
           "description": "Chromium-only remote debugging address for the Browser CDP attach fallback (browser started with --remote-debugging-port=9222). Firefox cannot use CDP."
         },
+        "codecelotGraph.liveBrowserAttachPort": {
+          "type": "number",
+          "default": 6000,
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Debugger port for Browser attach (running instance). 6000 is the Firefox debugger server (firefox -start-debugger-server after enabling devtools.debugger.remote-enabled and devtools.chrome.enabled in about:config); Chromium-family attach uses 9222 unless this is changed."
+        },
         "codecelotGraph.gridOn": {
           "type": "boolean",
           "default": true,
@@ -185,10 +192,11 @@
           "enum": [
             "off",
             "browser",
+            "browserAttach",
             "browserCdp"
           ],
           "default": "off",
-          "description": "Configured frontend live source: VS Code browser debugger, CDP attach, or off. Runs simultaneously with the backend."
+          "description": "Configured frontend live source: VS Code browser debugger (launch), browser attach to a running instance, CDP attach, or off. Runs simultaneously with the backend."
         }
       }
     }
