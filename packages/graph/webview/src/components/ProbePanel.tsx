@@ -200,6 +200,53 @@ function StructuredMock({ text, note, editorError, viewMode, onViewMode, onText,
   );
 }
 
+// Last probe result: return value or error, then the chain rows.
+export function ProbeResultView({ node, result, nodeName, onSelect }: {
+  node: GraphNode;
+  result: ProbeResult;
+  nodeName: (nodeId: string) => string;
+  onSelect: (nodeId: string) => void;
+}) {
+  return (
+    <>
+      <div className="probe-section">
+        {result.entryNodeId === node.id
+          ? "Result"
+          : `Last probe: ${nodeName(result.entryNodeId)}`}
+      </div>
+      {result.errorText ? (
+        <div className="probe-error" title={result.errorText}>
+          <span className="codicon codicon-error" aria-hidden="true" /> {result.errorText}
+        </div>
+      ) : (
+        <div className="probe-return" title={result.returnText}>
+          = {result.returnText ?? "ok"}
+        </div>
+      )}
+      <ul className="probe-results">
+        {result.results.map((entry) => (
+          <li key={entry.nodeId}>
+            <button
+              className={`probe-result-row${entry.status === "error" ? " probe-result-error" : ""}`}
+              title={entry.errorText ?? entry.valueText ?? entry.status}
+              onClick={() => onSelect(entry.nodeId)}
+            >
+              <span className="probe-result-name">{nodeName(entry.nodeId)}</span>
+              <span className="probe-result-value">
+                {entry.status === "error"
+                  ? (entry.errorText ?? "error")
+                  : entry.status === "not-run"
+                    ? "not run"
+                    : (entry.valueText ?? "ok")}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 export function ProbePanel({
   node, result, nodeName, onRun, onSelect, onClose, onOpenMockEditor, mockSync,
   mockDefaultView = "form",
@@ -330,42 +377,12 @@ export function ProbePanel({
       </button>
 
       {ownResult && (
-        <>
-          <div className="probe-section">
-            {ownResult.entryNodeId === node.id
-              ? "Result"
-              : `Last probe: ${nodeName(ownResult.entryNodeId)}`}
-          </div>
-          {ownResult.errorText ? (
-            <div className="probe-error" title={ownResult.errorText}>
-              <span className="codicon codicon-error" aria-hidden="true" /> {ownResult.errorText}
-            </div>
-          ) : (
-            <div className="probe-return" title={ownResult.returnText}>
-              = {ownResult.returnText ?? "ok"}
-            </div>
-          )}
-          <ul className="probe-results">
-            {ownResult.results.map((entry) => (
-              <li key={entry.nodeId}>
-                <button
-                  className={`probe-result-row${entry.status === "error" ? " probe-result-error" : ""}`}
-                  title={entry.errorText ?? entry.valueText ?? entry.status}
-                  onClick={() => onSelect(entry.nodeId)}
-                >
-                  <span className="probe-result-name">{nodeName(entry.nodeId)}</span>
-                  <span className="probe-result-value">
-                    {entry.status === "error"
-                      ? (entry.errorText ?? "error")
-                      : entry.status === "not-run"
-                        ? "not run"
-                        : (entry.valueText ?? "ok")}
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </>
+        <ProbeResultView
+          node={node}
+          result={ownResult}
+          nodeName={nodeName}
+          onSelect={onSelect}
+        />
       )}
     </aside>
   );

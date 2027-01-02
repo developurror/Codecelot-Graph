@@ -48,6 +48,10 @@ export interface GraphNode {
   defaultExport?: boolean;
   // Class or object a method belongs to, for member-call wiring.
   ownerName?: string;
+  // Route nodes: middleware and handler names in registration
+  // order, as written ("requireAuth", "upload.single()",
+  // "handler (inline)").
+  handlerChain?: string[];
 }
 
 export interface GraphWire {
@@ -73,6 +77,8 @@ export interface NodeRunResult {
   errorText?: string;
   callCount: number;
   selfMillis: number;
+  // 95th percentile of per-call durations, when calls were timed.
+  selfP95Millis?: number;
 }
 
 // Manually dragged node positions, per scope key, then node id.
