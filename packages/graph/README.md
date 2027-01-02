@@ -63,6 +63,22 @@ Both surfaces show the same graph and stay in sync.
 | Any Chromium family | Browser CDP attach | Browser started with `--remote-debugging-port=9222` |
 | Firefox | Browser CDP attach | Not possible: Firefox does not speak CDP |
 
+**Troubleshooting: Firefox `connect ECONNREFUSED 127.0.0.1:6000`.**
+Port 6000 is the Firefox debugger server the Debugger for
+Firefox adapter connects to after launching Firefox. On
+Ubuntu, Firefox is usually the **snap** build, and snap
+confinement can stop that server from starting when the
+adapter's temporary profile sits in `/tmp` or a hidden home
+folder. Codecelot Graph detects the install kind and points
+the profile inside the snap's own folder
+(`~/snap/firefox/common/codecelot-graph-firefox`) for snap
+builds, and a non-hidden home folder for flatpak. If it
+still fails: check no other process holds port 6000, set
+**Frontend browser executable** in Settings to your Firefox
+path, or install the non-snap Firefox build (Mozilla apt
+repository / tarball) and point the setting at it. The
+backend side keeps running either way.
+
 ## Modes
 
 - **Edition** — logic map: what calls what.

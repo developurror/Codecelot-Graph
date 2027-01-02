@@ -5,7 +5,11 @@
 
 import * as vscode from "vscode";
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { connect } from "node:net";
 import * as path from "node:path";
 import { indexFiles, type SourceFile } from "../../shared/src/indexer.js";
@@ -29,7 +33,10 @@ import {
   BROWSER_KIND_LABELS, BROWSER_SESSION_NAME,
   assessSourceMaps, buildBrowserDebugConfig, clientArmableNodes,
   detectWebRoot, pickMainBundle, frontendScriptUrls,
+  FIREFOX_EXECUTABLE_CANDIDATES, firefoxLaunchFailureGuidance,
+  firefoxTmpDir, pickFirefoxExecutable,
   shouldAutoContinue, userActionNodesFor,
+  type FirefoxInstallKind,
   type FrontendPreflight, type WebRootCandidate,
 } from "../../shared/src/browserLive.ts";
 import {
@@ -63,6 +70,14 @@ const CONFIG = {
   maxFileBytes: 1_000_000,
   gitMaxBuffer: 16 * 1024 * 1024,
 };
+
+function safeRealpath(candidate: string): string | undefined {
+  try {
+    return realpathSync(candidate);
+  } catch {
+    return undefined;
+  }
+}
 
 let panel: vscode.WebviewPanel | undefined;
 let sidebarView: vscode.WebviewView | undefined;
@@ -100,6 +115,14 @@ let probeClient: ProbeClient | undefined;
 let browserDebugSession: vscode.DebugSession | undefined;
 let browserArmedBreakpoints: vscode.SourceBreakpoint[] = [];
 let browserArmedNodeIds = new Set<string>();
+// For launch-failure diagnosis: when our browser session
+// started, whether it ever hit a node, and (Firefox) which
+// install kind launched, so an early termination can name
+// the likely cause instead of a generic "session ended".
+let browserSessionStartedAt = 0;
+let browserSessionHit = false;
+let browserFirefoxKind: FirefoxInstallKind | undefined;
+let browserFirefoxExecutable: string | undefined;
 let probeSequence = 0;
 
 // Open mock JSON editors, one per structured input. The document
@@ -965,12 +988,47 @@ async function startLiveChosen(
     }
     const debugType = stringSetting(
       config, "liveBrowserDebugType", "chrome");
+    // Firefox: detect the install (native beats snap/flatpak)
+    // and give the adapter a temporary-profile directory the
+    // install can actually read. Snap confinement blocks
+    // /tmp and hidden home folders, which stops the Firefox
+    // debugger server (port 6000) from ever starting.
+    let firefoxTmp: string | undefined;
+    browserFirefoxKind = undefined;
+    browserFirefoxExecutable = undefined;
+    if (browserKind === "firefox") {
+      const configured = settings.liveBrowserExecutable?.trim();
+      const detected = configured
+        ? pickFirefoxExecutable([{
+          path: configured, exists: true,
+          realPath: safeRealpath(configured),
+        }])
+        : pickFirefoxExecutable(FIREFOX_EXECUTABLE_CANDIDATES
+          .map((candidate) => ({
+            path: candidate,
+            exists: existsSync(candidate),
+            realPath: safeRealpath(candidate),
+          })));
+      browserFirefoxKind = detected?.kind;
+      browserFirefoxExecutable = detected?.path;
+      firefoxTmp = firefoxTmpDir({
+        kind: detected?.kind,
+        globalStorageDir: context.globalStorageUri.fsPath,
+        homeDir: homedir(),
+      });
+      try {
+        mkdirSync(firefoxTmp, { recursive: true });
+      } catch { /* adapter will report if it cannot use it */ }
+    }
     const debugConfig = buildBrowserDebugConfig({
       url: browserUrl,
       webRoot: webRoot ? path.join(root, webRoot) : root,
       debugType,
       kind: browserKind,
-      executable: settings.liveBrowserExecutable,
+      executable: browserKind === "firefox"
+        ? browserFirefoxExecutable
+        : settings.liveBrowserExecutable,
+      tmpDir: firefoxTmp,
     });
     const preflight = await frontendPreflight();
     if (cb.isCancelled()) {
@@ -988,6 +1046,8 @@ async function startLiveChosen(
       "keeps running. Stop live ends the session and removes " +
       "the breakpoints we added." +
       (preflight.warning ? ` ${preflight.warning}` : ""));
+    browserSessionStartedAt = Date.now();
+    browserSessionHit = false;
     const started = await vscode.debug.startDebugging(
       folder, debugConfig as unknown as vscode.DebugConfiguration);
     if (cb.isCancelled()) {
@@ -1001,12 +1061,10 @@ async function startLiveChosen(
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
       cb.onState(false, browserKind === "firefox"
-        ? "Live browser: VS Code could not start a Firefox debug " +
-          "session. Check the Debugger for Firefox extension is " +
-          "enabled and Firefox is installed (set Frontend browser " +
-          "executable in Settings if it lives elsewhere), or pick " +
-          "a Chromium-family browser instead. The backend side " +
-          "is unaffected."
+        ? firefoxLaunchFailureGuidance({
+          executable: browserFirefoxExecutable,
+          kind: browserFirefoxKind,
+        })
         : `Live browser: VS Code could not start a "${debugConfig.type}" ` +
           `debug session for ${browserLabel}. This editor may not ` +
           "provide that debug type (forks sometimes use pwa-chrome: " +
@@ -1538,6 +1596,7 @@ async function handleDebugStopped(
   // resume. The user's own breakpoints and steps stay paused.
   const sessionIsOurs = session === browserDebugSession
     || session.name === BROWSER_SESSION_NAME;
+  if (sessionIsOurs) browserSessionHit = true;
   if (shouldAutoContinue({
     sessionIsOurs,
     reason,
@@ -1903,8 +1962,22 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         browserArmedNodeIds = new Set();
         if (liveSessions.isRunning("frontend")) {
+          // Ended within seconds without a single hit: the
+          // launch itself failed (Firefox snap confinement /
+          // port 6000 is the classic case), so name the
+          // likely cause and fixes instead of a generic note.
+          const earlyFailure = !browserSessionHit
+            && Date.now() - browserSessionStartedAt < 20_000;
           liveSessions.setNote("frontend", false,
-            "Live browser session ended; armed breakpoints removed.");
+            earlyFailure && browserFirefoxKind !== undefined
+              || earlyFailure
+              && session.configuration?.type === "firefox"
+              ? firefoxLaunchFailureGuidance({
+                executable: browserFirefoxExecutable,
+                kind: browserFirefoxKind,
+              })
+              : "Live browser session ended; armed " +
+                "breakpoints removed.");
           postLiveState();
         }
       }

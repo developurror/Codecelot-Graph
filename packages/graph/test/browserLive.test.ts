@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import { indexFiles } from "../../shared/src/indexer.ts";
 import {
   assessSourceMaps, buildBrowserDebugConfig, clientArmableNodes,
+  classifyFirefoxExecutable, firefoxLaunchFailureGuidance,
+  firefoxTmpDir, pickFirefoxExecutable,
   detectWebRoot, firefoxPathMappings, frontendScriptUrls,
   pickBrowserTarget, pickMainBundle, shouldAutoContinue,
   userActionNodesFor, viteScriptMatchesFile,
@@ -279,4 +281,58 @@ test("source-map preflight judges production bundles", () => {
     devHtml, "http://localhost:5173/").status, "dev");
   assert.equal(assessSourceMaps(
     "<html></html>", "http://localhost:3000/").status, "unknown");
+});
+
+test("firefox install detection prefers native over snap shim", () => {
+  // Ubuntu /usr/bin/firefox shim resolves into the snap.
+  assert.equal(classifyFirefoxExecutable({
+    path: "/usr/bin/firefox",
+    exists: true,
+    realPath: "/snap/firefox/current/usr/lib/firefox/firefox",
+  }), "snap");
+  const picked = pickFirefoxExecutable([
+    { path: "/usr/bin/firefox", exists: true,
+      realPath: "/snap/firefox/current/usr/lib/firefox/firefox" },
+    { path: "/opt/firefox/firefox", exists: true },
+    { path: "/snap/bin/firefox", exists: true },
+  ]);
+  assert.deepEqual(picked, { path: "/opt/firefox/firefox", kind: "native" });
+  assert.equal(pickFirefoxExecutable([
+    { path: "/snap/bin/firefox", exists: true },
+  ])?.kind, "snap");
+  assert.equal(pickFirefoxExecutable([
+    { path: "/usr/bin/firefox", exists: false },
+  ]), undefined);
+});
+
+test("firefox tmpDir avoids snap-blocked locations", () => {
+  assert.equal(firefoxTmpDir({
+    kind: "snap",
+    globalStorageDir: "/home/u/.config/Code/User/globalStorage/x",
+    homeDir: "/home/u",
+  }), "/home/u/snap/firefox/common/codecelot-graph-firefox");
+  assert.equal(firefoxTmpDir({
+    kind: "native",
+    globalStorageDir: "/home/u/.config/Code/User/globalStorage/x",
+    homeDir: "/home/u",
+  }), "/home/u/.config/Code/User/globalStorage/x/firefox-profile");
+  const config = buildBrowserDebugConfig({
+    url: "http://localhost:3000", webRoot: "/ws/client",
+    kind: "firefox", executable: "/snap/bin/firefox",
+    tmpDir: "/home/u/snap/firefox/common/codecelot-graph-firefox",
+  });
+  assert.equal(config.tmpDir,
+    "/home/u/snap/firefox/common/codecelot-graph-firefox");
+  assert.equal(config.firefoxExecutable, "/snap/bin/firefox");
+});
+
+test("firefox launch failure guidance names snap and port 6000", () => {
+  const snap = firefoxLaunchFailureGuidance({
+    executable: "/snap/bin/firefox", kind: "snap",
+  });
+  assert.match(snap, /ECONNREFUSED/);
+  assert.match(snap, /snap/);
+  assert.match(snap, /non-snap/);
+  assert.match(snap, /backend side is unaffected/);
+  assert.match(firefoxLaunchFailureGuidance({}), /port 6000/);
 });
