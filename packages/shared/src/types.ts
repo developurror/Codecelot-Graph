@@ -3,6 +3,9 @@
 
 import type { DiffState } from "./diff.js";
 import type { GraphSettings } from "./settings.js";
+import type { NodeDiagnostics, ScmSummary } from "./surfaces.js";
+
+export type { NodeDiagnostics, ScmSummary } from "./surfaces.js";
 
 export type { GraphSettings } from "./settings.js";
 
@@ -104,6 +107,7 @@ export type WebviewMessage =
   | { type: "updateSetting"; key: string; value: unknown }
   | { type: "requestDiff" }
   | { type: "toggleBreakpoint"; nodeId: string }
+  | { type: "requestSemantic"; nodeId: string }
   | { type: "openDiff"; nodeId: string }
   | { type: "openMockEditor"; nodeId: string; inputName: string; jsonText: string }
   | {
@@ -152,6 +156,13 @@ export type HostMessage =
   | { type: "diff"; diff: DiffState }
   // Editor breakpoints per node id (VS Code debugger sync).
   | { type: "breakpoints"; counts: Record<string, number> }
+  | { type: "diagnostics"; counts: Record<string, NodeDiagnostics> }
+  | { type: "scm"; summary: ScmSummary | undefined }
+  | {
+      type: "semantic"; nodeId: string;
+      calls: { name: string; nodeId?: string; detail: string }[];
+      note?: string;
+    }
   | {
       type: "mockEditorSync";
       nodeId: string;

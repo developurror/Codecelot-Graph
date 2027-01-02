@@ -1,5 +1,10 @@
 # Design notes
 
+- Positioning: make Visual Studio Code more visual. The graph is a
+  visualisation layer over VS Code's own debugger, language
+  servers, Git, and diagnostics — complement, not duplicate.
+  See docs/VSCODE_DEBUGGER.md and docs/VSCODE_SURFACES.md.
+
 - Human-first. AI use is fully optional, never required.
 - Honest labels: guessed or unresolved connections say so; not checked never counts as pass.
 - The editor and graph need no Docker. An agent that edits or runs commands stays in a container sandbox.

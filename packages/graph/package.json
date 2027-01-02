@@ -1,7 +1,7 @@
 {
   "name": "codecelot-graph",
   "displayName": "Codecelot Graph",
-  "description": "Visual graph of your code logic: navigate, debug, probe, and watch live performance.",
+  "description": "Make Visual Studio Code more visual — visual graph, debugger, performance and diff visualisation for your codebase.",
   "version": "0.1.0",
   "publisher": "developurror",
   "icon": "media/icon.png",

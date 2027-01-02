@@ -30,6 +30,9 @@ import {
   stackFrameNodes, type DapStackFrame,
 } from "../../shared/src/vscodeDebug.ts";
 import {
+  diagnosticCountsByNode, type ScmSummary,
+} from "../../shared/src/surfaces.ts";
+import {
   classifyComposeService, composeOverrideYaml, detectPackageScripts,
   findComposeFile, liveRunSourceOrder, parseComposeServices,
   type ComposeService, type NodeServiceClassification,
@@ -176,6 +179,8 @@ async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
     gridOn: settings.gridOn, settings,
   });
   postBreakpoints();
+  postDiagnostics();
+  void postScm();
   await refreshDiff();
 }
 
@@ -1081,6 +1086,125 @@ async function handleDebugStopped(
   });
 }
 
+// Language-server diagnostics mapped onto nodes: error/warning
+// badges on cards. VS Code owns the Problems panel; we visualize.
+function postDiagnostics(): void {
+  if (!currentIndex) return;
+  const entries: { file: string; line: number; severity: number }[] = [];
+  for (const [uri, diagnostics] of vscode.languages.getDiagnostics()) {
+    const file = vscode.workspace.asRelativePath(uri);
+    if (file === uri.fsPath) continue;
+    for (const diagnostic of diagnostics) {
+      entries.push({
+        file,
+        line: diagnostic.range.start.line + 1,
+        severity: diagnostic.severity,
+      });
+    }
+  }
+  post({
+    type: "diagnostics",
+    counts: diagnosticCountsByNode(currentIndex, entries),
+  });
+}
+
+// Git state from the built-in Git extension API, for the Diff
+// tab. The CLI diff mapping stays as the fallback/complement.
+interface GitRepositoryLike {
+  state: {
+    HEAD?: { name?: string };
+    workingTreeChanges: unknown[];
+    indexChanges: unknown[];
+    onDidChange: vscode.Event<void>;
+  };
+}
+let gitStateSubscription: vscode.Disposable | undefined;
+async function postScm(): Promise<void> {
+  try {
+    const extension = vscode.extensions.getExtension<{
+      getAPI(version: 1): { repositories: GitRepositoryLike[] };
+    }>("vscode.git");
+    if (!extension) return;
+    const api = (await extension.activate()).getAPI(1);
+    const repository = api.repositories[0];
+    if (!repository) {
+      post({ type: "scm", summary: undefined });
+      return;
+    }
+    if (!gitStateSubscription) {
+      gitStateSubscription = repository.state.onDidChange(() => {
+        void postScm();
+      });
+    }
+    const summary: ScmSummary = {
+      branch: repository.state.HEAD?.name,
+      changedFiles: repository.state.workingTreeChanges.length,
+      stagedFiles: repository.state.indexChanges.length,
+    };
+    post({ type: "scm", summary });
+  } catch {
+    // Git extension unavailable (some forks): Diff keeps CLI data.
+  }
+}
+
+// Semantic outgoing calls from VS Code's language servers via the
+// stable call-hierarchy commands. Complements heuristic wires
+// with resolved truth for the selected node, on demand.
+async function requestSemantic(nodeId: string): Promise<void> {
+  const node = currentIndex?.nodes.find(
+    (candidate) => candidate.id === nodeId);
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!node || !folder || !currentIndex) return;
+  const uri = vscode.Uri.joinPath(folder.uri, node.range.file);
+  const position = new vscode.Position(
+    node.range.startLine - 1, node.range.startColumn ?? 0);
+  try {
+    const items = await vscode.commands.executeCommand<unknown[]>(
+      "vscode.prepareCallHierarchy", uri, position);
+    const item = items?.[0] as {
+      name?: string; uri?: vscode.Uri; range?: vscode.Range;
+      selectionRange?: vscode.Range;
+    } | undefined;
+    if (!item) {
+      post({
+        type: "semantic", nodeId, calls: [],
+        note: "No call hierarchy from the language server here.",
+      });
+      return;
+    }
+    const outgoing = await vscode.commands.executeCommand<unknown[]>(
+      "vscode.provideOutgoingCalls", item) ?? [];
+    const calls = outgoing.map((entry) => {
+      const call = entry as {
+        to?: {
+          name?: string; uri?: vscode.Uri;
+          selectionRange?: vscode.Range; detail?: string;
+        };
+      };
+      const to = call.to;
+      const file = to?.uri
+        ? vscode.workspace.asRelativePath(to.uri) : "";
+      const line = (to?.selectionRange?.start.line ?? 0) + 1;
+      const target = currentIndex?.nodes.find((candidate) =>
+        candidate.range.file === file
+        && line >= candidate.range.startLine
+        && line <= candidate.range.endLine);
+      return {
+        name: to?.name ?? "unknown",
+        nodeId: target?.id,
+        detail: file ? `${file}:${line}` : (to?.detail ?? ""),
+      };
+    });
+    post({ type: "semantic", nodeId, calls });
+  } catch (error) {
+    post({
+      type: "semantic", nodeId, calls: [],
+      note: `Call hierarchy unavailable: ${
+        error instanceof Error ? error.message : String(error)}`,
+    });
+  }
+}
+
 // Handle one message coming from the webview. Failures are reported
 // to the webview as an error message, never an unhandled rejection
 // that leaves the panel silently stale.
@@ -1186,6 +1310,9 @@ async function handleMessageInner(
     }
     case "toggleBreakpoint":
       toggleNodeBreakpoint(message.nodeId);
+      break;
+    case "requestSemantic":
+      await requestSemantic(message.nodeId);
       break;
     case "requestDiff":
       await refreshDiff();
@@ -1309,6 +1436,7 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     }),
     vscode.debug.onDidChangeBreakpoints(() => postBreakpoints()),
+    vscode.languages.onDidChangeDiagnostics(() => postDiagnostics()),
     vscode.debug.onDidStartDebugSession((session) => {
       if (graphOpen()) {
         post({

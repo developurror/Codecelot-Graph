@@ -1,6 +1,6 @@
 # Codecelot Graph
 
-A visual graph of your code logic, inside VS Code and its forks.
+Make Visual Studio Code more visual — visual graph, debugger, performance and diff visualisation for your codebase.
 Blocks are functions, wires are calls, entry points are badged.
 Click a node and the editor jumps to its definition.
 Move the cursor in code and the matching node highlights.

@@ -1,6 +1,6 @@
 # Codecelot Graph
 
-A visual graph tool that maps and represents your code logic: navigate, debug, monitor call stacks and live performance in real time.
+Make Visual Studio Code more visual — visual graph, debugger, performance and diff visualisation for your codebase.
 
 Codecelot Graph is a VS Code extension (also works in VS Code forks). It shows your project as a graph of code blocks and wires, with entry points and external callers, and lights up the involved nodes when you use your running app.
 
