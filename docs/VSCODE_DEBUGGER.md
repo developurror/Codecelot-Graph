@@ -46,3 +46,47 @@ graph reacts to that session.
 
 No proposed APIs are used; everything above is stable
 `vscode.debug` surface, so forks get the same behaviour.
+
+## Frontend (browser) live
+
+Choice: VS Code debugger first, direct CDP as fallback —
+complement, not duplicate.
+
+- **Preferred: js-debug chrome launch.** `debug.startDebugging`
+  with `{ type: "chrome", request: "launch", url, webRoot,
+  sourceMaps: true }` (`pwa-chrome` on older builds/forks via
+  `codecelotGraph.liveBrowserDebugType`, `msedge` for Edge).
+  js-debug owns source-map resolution for Vite-served modules
+  and `.vue` script blocks, stepping, and variables. We arm
+  editor breakpoints at client node bodies (Vue handlers, store
+  actions, api helpers) through `addBreakpoints`, skipping
+  locations the user already has; the existing tracker lights
+  stopped frames, records timeline events with locals, lights
+  the user-action circle wired to the handler, and
+  auto-continues (`customRequest("continue")`) only when the
+  top frame is one of our armed nodes in our session. The
+  user's own breakpoints, steps, and exceptions stay paused.
+  Stop (or closing the browser) removes exactly the breakpoints
+  we added. `webRoot` must be the folder the dev server serves
+  from (`client/` in palette-app); it is auto-detected from
+  `vite.config.*`/`index.html` or set explicitly, because a
+  wrong webRoot maps frames outside the workspace and nothing
+  lights. Frames js-debug cannot map back arrive as served URLs
+  and fall back to Vite segment-suffix file matching.
+- **Fallback: direct CDP attach** to Chrome started with
+  `--remote-debugging-port=9222`, reusing the Node live CDP
+  session against the page target. Vite modules
+  (`/src/views/Feed.vue?vue&type=script…`, `/src/api.ts`,
+  `/@fs/…`) match client files by segment suffix and arm
+  through inline source maps, then definition name; hashed
+  build assets and dependency bundles match only through their
+  source maps. This covers forks without a working chrome
+  debug type and browsers already running, at the cost of
+  owning pause/resume ourselves.
+
+Limits: no headless Chrome in the build environment, so the
+browser paths are unit-tested (config, web root, Vite matching,
+arming scope, auto-continue, target picking, DAP `.vue` frame
+mapping) and GUI-verified by hand; minified production bundles
+without source maps stay unarmed by name; a hot client function
+pauses briefly per hit on the DAP path (no cooldown there yet).

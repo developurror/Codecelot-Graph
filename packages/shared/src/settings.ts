@@ -5,12 +5,16 @@
 export interface GraphSettings {
   gridOn: boolean;
   hideFilteredDefault: boolean;
-  liveRunSource: "auto" | "package" | "compose" | "command";
+  liveRunSource: "auto" | "package" | "compose" | "command" | "browser";
   liveComposeFile: string;
   liveComposeService: string;
   livePackageScript: string;
   liveCommand: string;
   liveAttachUrl: string;
+  liveBrowserUrl: string;
+  liveBrowserDebugType: string;
+  liveBrowserWebRoot: string;
+  liveBrowserCdpUrl: string;
   probeTimeoutMs: number;
   mockDefaultView: "form" | "json";
 }
@@ -24,6 +28,10 @@ export const DEFAULT_SETTINGS: GraphSettings = {
   livePackageScript: "",
   liveCommand: "node src/server.ts",
   liveAttachUrl: "http://127.0.0.1:9229",
+  liveBrowserUrl: "http://localhost:3000",
+  liveBrowserDebugType: "chrome",
+  liveBrowserWebRoot: "",
+  liveBrowserCdpUrl: "http://127.0.0.1:9222",
   probeTimeoutMs: 5000,
   mockDefaultView: "form",
 };
@@ -33,7 +41,8 @@ export const PROBE_TIMEOUT_MAX_MS = 60000;
 
 const STRING_KEYS = [
   "liveComposeFile", "liveComposeService", "livePackageScript",
-  "liveCommand", "liveAttachUrl",
+  "liveCommand", "liveAttachUrl", "liveBrowserUrl",
+  "liveBrowserDebugType", "liveBrowserWebRoot", "liveBrowserCdpUrl",
 ] as const;
 
 // Validate one setting update from the webview. Returns the value
@@ -47,7 +56,7 @@ export function validateSetting(
       return typeof value === "boolean" ? { key, value } : undefined;
     case "liveRunSource":
       return value === "auto" || value === "package"
-        || value === "compose" || value === "command"
+        || value === "compose" || value === "command" || value === "browser"
         ? { key, value } : undefined;
     case "mockDefaultView":
       return value === "form" || value === "json"

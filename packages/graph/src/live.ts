@@ -21,6 +21,9 @@ import {
   sourceIndexForFile, type DecodedSourceMap,
 } from "../../shared/src/sourceMap.ts";
 import { appendNodeOptions } from "../../shared/src/liveRun.ts";
+import {
+  clientArmableNodes, pickBrowserTarget, viteScriptMatchesFile,
+} from "../../shared/src/browserLive.ts";
 import { sanitizeTrackedValues } from "../../shared/src/timeline.ts";
 
 export interface LiveSession {
@@ -143,6 +146,7 @@ function connectInspector(
   onClose: () => void,
   onNote: (note: string) => void,
   workspaceRoot?: string,
+  options: { frontendWebRoot?: string } = {},
 ): { detach: () => void } {
   const socket = new WebSocket(wsUrl);
   let nextId = 1;
@@ -151,10 +155,15 @@ function connectInspector(
   const pendingCallbacks = new Map<
     number, (result: Record<string, unknown>) => void>();
   const armedScripts = new Set<string>();
-  const armableNodes = index.nodes.filter(
-    (node) => (node.kind === "function" || node.kind === "method"
-      || node.kind === "route")
-      && !node.range.file.endsWith(".vue"));
+  // Backend arms functions/methods/routes outside .vue files;
+  // frontend arms client functions/methods (Vue SFC handlers,
+  // store actions, api helpers) inside the web root.
+  const armableNodes = options.frontendWebRoot !== undefined
+    ? clientArmableNodes(index, options.frontendWebRoot)
+    : index.nodes.filter(
+      (node) => (node.kind === "function" || node.kind === "method"
+        || node.kind === "route")
+        && !node.range.file.endsWith(".vue"));
   const nodeById = new Map(armableNodes.map((node) => [node.id, node]));
   const armedNodeIds = new Set<string>();
   const viaCounts = { source: 0, map: 0, name: 0 };
@@ -445,7 +454,15 @@ function connectInspector(
         const compiled: GraphNode[] = [];
         for (const node of armableNodes) {
           if (armedNodeIds.has(node.id)) continue;
-          if (scriptMatchesFile(url, node.range.file, pathMap)) {
+          if (options.frontendWebRoot !== undefined) {
+            // Served modules are transformed (SFC script blocks,
+            // esbuild output): arm through the inline source map
+            // first, definition name as fallback, never raw
+            // source lines against compiled text.
+            if (viteScriptMatchesFile(url, node.range.file)) {
+              compiled.push(node);
+            }
+          } else if (scriptMatchesFile(url, node.range.file, pathMap)) {
             exact.push(node);
           } else if (compiledScriptMatchesFile(url, node.range.file, pathMap)) {
             compiled.push(node);
@@ -919,6 +936,101 @@ export function startLiveAttach(
       session?.detach();
       session = null;
       onState(false, "Live detached. The process keeps running.");
+    },
+  };
+}
+
+export interface BrowserAttachOptions {
+  // Chrome remote debugging address, e.g. http://127.0.0.1:9222.
+  cdpUrl: string;
+  // App URL used to pick the right page target.
+  appUrl: string;
+  // Workspace-relative web root ("" for root) scoping client nodes.
+  webRoot: string;
+  workspaceRoot?: string;
+}
+
+// Frontend CDP fallback: attach directly to a Chrome/Chromium
+// page started with --remote-debugging-port. The preferred path
+// is the VS Code debugger (js-debug owns source maps, stepping,
+// variables); this exists for forks without a working chrome
+// debug type and for browsers already running. Stop detaches;
+// the page keeps running.
+export function startLiveBrowserAttach(
+  options: BrowserAttachOptions,
+  index: GraphIndex,
+  onNode: OnNode,
+  onState: OnState,
+): LiveSession {
+  let session: { detach: () => void } | null = null;
+  let stopped = false;
+  const target = parseAttachUrl(options.cdpUrl);
+  if (!target) {
+    onState(false,
+      `Browser CDP URL "${options.cdpUrl}" is not a debugging address. ` +
+      "Use something like http://127.0.0.1:9222 in the " +
+      "codecelotGraph.liveBrowserCdpUrl setting.");
+    return { stop: () => {} };
+  }
+  const instructions =
+    "Start Chrome/Chromium with --remote-debugging-port=9222 " +
+    "(a separate profile avoids clashing with your main browser: " +
+    "--user-data-dir=/tmp/codecelot-chrome), open " +
+    `${options.appUrl} there, then Start live and choose ` +
+    "Browser CDP attach again. Or use Browser (frontend), which " +
+    "launches through the VS Code debugger and needs no flags.";
+  void (async () => {
+    let targets: unknown;
+    try {
+      const response = await fetch(`${target.httpBase}/json/list`, {
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      targets = await response.json() as unknown;
+    } catch (error) {
+      if (!stopped) {
+        onState(false,
+          `Live browser CDP could not reach Chrome at ${target.httpBase} ` +
+          `(${error instanceof Error ? error.message : String(error)}). ` +
+          instructions);
+      }
+      return;
+    }
+    const page = pickBrowserTarget(targets, options.appUrl);
+    if (!page) {
+      if (!stopped) {
+        onState(false,
+          `Live browser CDP: Chrome answered at ${target.httpBase} but ` +
+          "listed no page target. " + instructions);
+      }
+      return;
+    }
+    if (stopped) return;
+    session = connectInspector(
+      rewriteWsHost(page.webSocketDebuggerUrl, target.host, target.port),
+      index, [], onNode,
+      () => onState(true,
+        `Live browser: attached to ${page.url || options.appUrl} ` +
+        "over CDP, client breakpoints arming. Click around the " +
+        "app; hit nodes light. Stop live detaches; the page " +
+        "keeps running."),
+      () => {
+        if (!stopped) {
+          onState(false,
+            "Live browser: CDP connection closed (page or browser " +
+            "closed?). Start live to reattach.");
+        }
+      },
+      (note) => onState(true, note), options.workspaceRoot,
+      { frontendWebRoot: options.webRoot });
+  })();
+  return {
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      session?.detach();
+      session = null;
+      onState(false, "Live browser detached. The page keeps running.");
     },
   };
 }

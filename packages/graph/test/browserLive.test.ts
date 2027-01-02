@@ -1,0 +1,204 @@
+// Frontend live: browser debug config, web root detection,
+// Vite script matching, client arming, user-action lighting,
+// auto-continue, CDP page target picking, DAP .vue frames.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { indexFiles } from "../../shared/src/indexer.ts";
+import {
+  buildBrowserDebugConfig, clientArmableNodes, detectWebRoot,
+  pickBrowserTarget, shouldAutoContinue, userActionNodesFor,
+  viteScriptMatchesFile,
+} from "../../shared/src/browserLive.ts";
+import { stackFrameNodes } from "../../shared/src/vscodeDebug.ts";
+import { normalizeSettings, validateSetting } from
+  "../../shared/src/settings.ts";
+
+const FILES = [
+  {
+    path: "client/src/views/Feed.vue",
+    text: [
+      "<template>",
+      '  <button @click="loadFeed">Reload</button>',
+      "</template>",
+      "<script setup lang=\"ts\">",
+      "import { feed } from '../api';",
+      "async function loadFeed() {",
+      "  return feed(1);",
+      "}",
+      "</script>",
+    ].join("\n"),
+  },
+  {
+    path: "client/src/api.ts",
+    text: [
+      "export async function feed(page: number) {",
+      "  return page;",
+      "}",
+    ].join("\n"),
+  },
+  {
+    path: "server/src/routes/feed.ts",
+    text: [
+      "export function handler() {",
+      "  return 1;",
+      "}",
+    ].join("\n"),
+  },
+];
+
+test("browser debug config is js-debug chrome launch with webRoot", () => {
+  const config = buildBrowserDebugConfig({
+    url: "http://localhost:3000",
+    webRoot: "/ws/client",
+  });
+  assert.equal(config.type, "chrome");
+  assert.equal(config.request, "launch");
+  assert.equal(config.url, "http://localhost:3000");
+  assert.equal(config.webRoot, "/ws/client");
+  assert.equal(config.sourceMaps, true);
+  const fork = buildBrowserDebugConfig({
+    url: "", webRoot: "/ws", debugType: "pwa-chrome",
+  });
+  assert.equal(fork.type, "pwa-chrome");
+  assert.equal(fork.url, "http://localhost:3000");
+});
+
+test("web root detection finds client/ in a compose layout", () => {
+  const root = detectWebRoot([
+    { dir: "", files: ["docker-compose.yml", "Dockerfile"] },
+    {
+      dir: "client",
+      files: ["index.html", "vite.config.ts", "package.json", "src"],
+    },
+    { dir: "server", files: ["package.json", "src"] },
+  ]);
+  assert.equal(root, "client");
+  assert.equal(detectWebRoot([
+    { dir: "", files: ["index.html", "vite.config.ts"] },
+    { dir: "client", files: ["index.html"] },
+  ]), "");
+  assert.equal(detectWebRoot([
+    { dir: "", files: ["README.md"] },
+    { dir: "server", files: ["package.json"] },
+  ]), undefined);
+});
+
+test("vite served scripts match client files, bundles do not", () => {
+  assert.equal(viteScriptMatchesFile(
+    "http://localhost:3000/src/views/Feed.vue?vue&type=script&lang.ts",
+    "client/src/views/Feed.vue"), true);
+  assert.equal(viteScriptMatchesFile(
+    "http://localhost:5173/src/api.ts",
+    "client/src/api.ts"), true);
+  assert.equal(viteScriptMatchesFile(
+    "http://localhost:5173/@fs/home/user/palette/client/src/api.ts",
+    "client/src/api.ts"), true);
+  assert.equal(viteScriptMatchesFile(
+    "http://localhost:3000/assets/index-a1b2c3.js",
+    "client/src/api.ts"), false);
+  assert.equal(viteScriptMatchesFile(
+    "http://localhost:5173/node_modules/.vite/deps/vue.js",
+    "client/src/api.ts"), false);
+  assert.equal(viteScriptMatchesFile(
+    "http://localhost:5173/src/other/api.ts",
+    "client/src/api.ts"), false);
+  assert.equal(viteScriptMatchesFile(
+    "http://localhost:5173/api.ts",
+    "client/src/api.ts"), false);
+});
+
+test("client armable nodes scope to web root functions", () => {
+  const index = indexFiles(FILES);
+  const armable = clientArmableNodes(index, "client");
+  const names = armable.map((node) => node.name).sort();
+  assert.deepEqual(names, ["feed", "loadFeed"]);
+  assert.equal(clientArmableNodes(index, "").length, 3);
+});
+
+test("user action circles resolve through handler wires", () => {
+  const index = indexFiles(FILES);
+  const loadFeed = index.nodes.find((node) => node.name === "loadFeed");
+  assert.ok(loadFeed);
+  const actions = userActionNodesFor(index, loadFeed.id);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].name, "User action");
+  assert.equal(actions[0].range.file, "client/src/views/Feed.vue");
+});
+
+test("auto-continue only for our armed browser breakpoints", () => {
+  const armed = new Set(["node-1"]);
+  assert.equal(shouldAutoContinue({
+    sessionIsOurs: true, reason: "breakpoint",
+    topNodeId: "node-1", armedNodeIds: armed,
+  }), true);
+  assert.equal(shouldAutoContinue({
+    sessionIsOurs: true, reason: "breakpoint",
+    topNodeId: "user-bp-node", armedNodeIds: armed,
+  }), false);
+  assert.equal(shouldAutoContinue({
+    sessionIsOurs: true, reason: "step",
+    topNodeId: "node-1", armedNodeIds: armed,
+  }), false);
+  assert.equal(shouldAutoContinue({
+    sessionIsOurs: false, reason: "breakpoint",
+    topNodeId: "node-1", armedNodeIds: armed,
+  }), false);
+});
+
+test("browser CDP target picks matching page, skips workers", () => {
+  const targets = [
+    {
+      type: "service_worker", url: "http://localhost:3000/sw.js",
+      webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/sw",
+    },
+    {
+      type: "page", url: "http://localhost:3000/feed",
+      webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/1",
+    },
+    {
+      type: "page", url: "https://example.com/",
+      webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/2",
+    },
+  ];
+  assert.equal(
+    pickBrowserTarget(targets, "http://localhost:3000")?.url,
+    "http://localhost:3000/feed");
+  assert.equal(pickBrowserTarget([], "http://localhost:3000"), undefined);
+  assert.equal(pickBrowserTarget("nope", "http://localhost:3000"), undefined);
+});
+
+test("DAP frames with vite .vue URLs map to client nodes", () => {
+  const index = indexFiles(FILES);
+  const loadFeed = index.nodes.find((node) => node.name === "loadFeed");
+  assert.ok(loadFeed);
+  const mapped = stackFrameNodes(index, [
+    {
+      id: 1, name: "loadFeed",
+      source: {
+        path: "http://localhost:3000/src/views/Feed.vue?vue&type=script",
+      },
+      line: loadFeed.range.bodyStartLine ?? loadFeed.range.startLine,
+    },
+    {
+      id: 2, name: "feed",
+      source: { path: "/ws/client/src/api.ts" },
+      line: 2,
+    },
+  ], (absolute) => absolute.startsWith("/ws/")
+    ? absolute.slice(4) : undefined);
+  assert.deepEqual(mapped.map((entry) => entry.node.name),
+    ["loadFeed", "feed"]);
+});
+
+test("browser settings validate and default", () => {
+  const settings = normalizeSettings({});
+  assert.equal(settings.liveBrowserUrl, "http://localhost:3000");
+  assert.equal(settings.liveBrowserDebugType, "chrome");
+  assert.equal(settings.liveBrowserCdpUrl, "http://127.0.0.1:9222");
+  assert.deepEqual(
+    validateSetting("liveRunSource", "browser"),
+    { key: "liveRunSource", value: "browser" });
+  assert.deepEqual(
+    validateSetting("liveBrowserWebRoot", "client"),
+    { key: "liveBrowserWebRoot", value: "client" });
+});

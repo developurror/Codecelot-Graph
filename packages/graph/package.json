@@ -1,7 +1,7 @@
 {
   "name": "codecelot-graph",
   "displayName": "Codecelot Graph",
-  "description": "Make Visual Studio Code more visual — visual graph, debugger, performance and diff visualisation for your codebase.",
+  "description": "Make Visual Studio Code more visual \u2014 visual graph, debugger, performance and diff visualisation for your codebase.",
   "version": "0.1.0",
   "publisher": "developurror",
   "icon": "media/icon.png",
@@ -82,10 +82,11 @@
             "auto",
             "package",
             "compose",
-            "command"
+            "command",
+            "browser"
           ],
           "default": "auto",
-          "description": "Preferred Start live starting point. The picker always opens; auto puts the last choice first, package/compose/command preselect that source without forcing it."
+          "description": "Preferred Start live starting point. The picker always opens; auto puts the last choice first, package/compose/command/browser preselect that source without forcing it."
         },
         "codecelotGraph.livePackageScript": {
           "type": "string",
@@ -101,6 +102,26 @@
           "type": "string",
           "default": "",
           "description": "Compose service Start live runs with a temporary inspector override. Empty asks when there are several services."
+        },
+        "codecelotGraph.liveBrowserUrl": {
+          "type": "string",
+          "default": "http://localhost:3000",
+          "description": "Frontend app URL for Browser live mode, launched through the VS Code debugger (js-debug chrome). The app itself must already be running (compose, package script, or your own dev server)."
+        },
+        "codecelotGraph.liveBrowserDebugType": {
+          "type": "string",
+          "default": "chrome",
+          "description": "Debug type for Browser live mode. chrome in current VS Code, pwa-chrome in older builds and some forks, msedge for Edge."
+        },
+        "codecelotGraph.liveBrowserWebRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Workspace-relative folder the dev server serves from (holds index.html), for example client. Empty auto-detects from vite.config/index.html."
+        },
+        "codecelotGraph.liveBrowserCdpUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:9222",
+          "description": "Chrome remote debugging address for the Browser CDP attach fallback (Chrome started with --remote-debugging-port=9222)."
         },
         "codecelotGraph.gridOn": {
           "type": "boolean",

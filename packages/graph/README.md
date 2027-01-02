@@ -108,6 +108,45 @@ banner. Auto-detection offers, in order:
   already-running Node process. When an inspector already answers
   on 9229, this is suggested first. **Stop live** detaches; the
   process keeps running.
+- **Browser (frontend): VS Code debugger** — lights the client
+  side. Launches Chrome through VS Code's own debugger (js-debug,
+  `chrome` launch type) at `codecelotGraph.liveBrowserUrl` with
+  editor breakpoints armed at client node bodies: Vue component
+  handlers, Pinia store actions, `api.ts` helpers. Hits light
+  nodes (and the user-action circle that caused them), record
+  timeline events with tracked locals, and auto-continue so the
+  page keeps running; your own breakpoints and stepping stay in
+  the Run and Debug view. **Stop** ends the session and removes
+  exactly the breakpoints we added. The app itself must already
+  be running (compose/package/your dev server); this only opens
+  the browser against it. The web root (folder holding
+  `index.html`, e.g. `client/`) is auto-detected from
+  `vite.config.*`/`index.html`, or set
+  `codecelotGraph.liveBrowserWebRoot`. Forks whose debugger is
+  still `pwa-chrome` set `codecelotGraph.liveBrowserDebugType`.
+- **Browser CDP attach (9222)** — fallback when the editor has
+  no chrome debug type: direct Chrome DevTools Protocol to a
+  Chrome started with `--remote-debugging-port=9222`. Vite-served
+  modules arm through their inline source maps, then by
+  definition name. **Stop** detaches; the page keeps running.
+
+### Frontend walkthrough (palette-app shape)
+
+1. Start the app as usual (compose service, or `npm run dev` in
+   `client/` plus the server) and open it once to confirm it
+   answers at `http://localhost:3000`.
+2. In the graph, **Start live → Browser (frontend): VS Code
+   debugger**. Chrome opens on the app; the toast reports how
+   many client nodes are armed and under which web root.
+3. Click around: reload the feed, search, open a post. In
+   **File** scope on `Feed.vue`, `loadFeed` lights with its
+   user-action circle; `api.ts` functions light as requests go
+   out; store actions light when they run.
+4. Switch to **Debug** and scrub the timeline slider: each
+   frontend hit is an event with tracked locals, same as server
+   hits. Shift-click two nodes to filter to their chain.
+5. **Stop** ends the browser session and removes the armed
+   breakpoints; your own breakpoints are untouched.
 
 Settings, when you want a preferred starting point preselected:
 
@@ -119,11 +158,15 @@ Settings, when you want a preferred starting point preselected:
   "codecelotGraph.liveComposeService": "server",
   "codecelotGraph.liveCommand": "node src/server.ts",
   "codecelotGraph.liveMode": "attach",
-  "codecelotGraph.liveAttachUrl": "http://127.0.0.1:9229"
+  "codecelotGraph.liveAttachUrl": "http://127.0.0.1:9229",
+  "codecelotGraph.liveBrowserUrl": "http://localhost:3000",
+  "codecelotGraph.liveBrowserDebugType": "chrome",
+  "codecelotGraph.liveBrowserWebRoot": "",
+  "codecelotGraph.liveBrowserCdpUrl": "http://127.0.0.1:9222"
 }
 ```
 
-`liveRunSource` is `auto`, `package`, `compose`, or `command`;
+`liveRunSource` is `auto`, `package`, `compose`, `command`, or `browser`;
 the configured source is preselected in the picker, not forced.
 `livePackageScript`, `liveComposeFile`, and `liveComposeService`
 pin the preferred script/file/service; empty means auto-detect.
