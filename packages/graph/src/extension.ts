@@ -8,9 +8,9 @@ import { execFile, spawn } from "node:child_process";
 import {
   appendFileSync, copyFileSync, existsSync, mkdirSync,
   readFileSync, readdirSync, readlinkSync, realpathSync,
-  renameSync, rmSync, writeFileSync,
+  renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { connect } from "node:net";
 import * as path from "node:path";
 import { indexFiles, type SourceFile } from "../../shared/src/indexer.js";
@@ -45,7 +45,7 @@ import {
   classifyFirefoxLock, firefoxTmpDir,
   parseFirefoxProfilePath, parseParentLockPid,
   pickFirefoxExecutable, resolveFirefoxProfileDir,
-  resolveRealHomeDir,
+  firefoxPathDiagnostic, resolveHomeDir,
   shouldAutoContinue, userActionNodesFor,
   type FirefoxInstallKind,
   type FrontendPreflight, type WebRootCandidate,
@@ -90,6 +90,52 @@ function safeRealpath(candidate: string): string | undefined {
   }
 }
 
+// Firefox profile paths anchor to the passwd home, never env
+// HOME alone: a snap/flatpak VS Code host can carry a
+// rewritten HOME, and registration would land -- and verify
+// -- in a tree Firefox never reads.
+function passwdHomeDir(): string | undefined {
+  try {
+    return userInfo().homedir || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function anchoredHomeDir(): string {
+  return resolveHomeDir({
+    envHome: homedir(), passwdHome: passwdHomeDir(),
+  });
+}
+
+// Ubuntu's /usr/bin/firefox is a shim script
+// (/usr/lib/firefox/firefox.sh) that execs the snap. Its
+// realpath looks native, which used to skip profiles.ini
+// registration entirely. Read the head and classify honestly.
+function isSnapShimScript(candidate: string): boolean {
+  try {
+    const head = readFileSync(candidate, "utf8").slice(0, 4096);
+    return /snap (?:run|exec)[^\n]*firefox/.test(head)
+      || head.includes("/snap/bin/firefox");
+  } catch {
+    return false;
+  }
+}
+
+function detectFirefox(configured?: string) {
+  const paths = configured
+    ? [configured] : FIREFOX_EXECUTABLE_CANDIDATES;
+  return pickFirefoxExecutable(paths.map((candidate) => {
+    const realPath = safeRealpath(candidate);
+    return {
+      path: candidate,
+      exists: configured ? true : existsSync(candidate),
+      realPath,
+      isSnapShim: isSnapShimScript(realPath ?? candidate),
+    };
+  }));
+}
+
 // Seed debugger prefs into a dev profile without clobbering
 // changes made inside it: append only the missing lines.
 function seedFirefoxDevPrefs(profileDir: string): string | undefined {
@@ -130,7 +176,7 @@ function seedFirefoxDevPrefs(profileDir: string): string | undefined {
 // loud, with the exact path, instead of a doomed launch.
 function registerFirefoxDevProfile(
   iniPath: string,
-): { profileDir: string } | { error: string } {
+): { profileDir: string; iniMtimeMs: number } | { error: string } {
   try {
     if (!existsSync(iniPath)) {
       return {
@@ -170,7 +216,19 @@ function registerFirefoxDevProfile(
           `after registering it in ${iniPath}`,
       };
     }
-    return { profileDir };
+    // Verify at the anchored path itself: content carries the
+    // entry and the file on disk is the one we just wrote.
+    const iniStat = statSync(iniPath);
+    if (registration.changed
+      && iniStat.mtimeMs < Date.now() - 60_000) {
+      return {
+        error: `profiles.ini at ${iniPath} has an old ` +
+          `mtime (${new Date(iniStat.mtimeMs).toISOString()}) ` +
+          "after writing; the write landed in a different " +
+          "tree than this path reads from",
+      };
+    }
+    return { profileDir, iniMtimeMs: iniStat.mtimeMs };
   } catch (error) {
     return {
       error: `${iniPath}: ` +
@@ -1148,6 +1206,7 @@ async function startLiveChosen(
     const attachPort = resolveBrowserAttachPort(
       browserKind, settings.liveBrowserAttachPort);
     let autoLaunched = false;
+    let firefoxDiagnostic: string | undefined;
     if (mode === "attach") {
       // Preflight: nothing listening normally means the
       // one-time browser setup has not happened. With
@@ -1160,18 +1219,7 @@ async function startLiveChosen(
       if (!listening && settings.liveBrowserAutoLaunch) {
         const configured = settings.liveBrowserExecutable?.trim();
         const detectedFirefox = browserKind === "firefox"
-          ? (configured
-            ? pickFirefoxExecutable([{
-              path: configured, exists: true,
-              realPath: safeRealpath(configured),
-            }])
-            : pickFirefoxExecutable(
-              FIREFOX_EXECUTABLE_CANDIDATES.map((candidate) => ({
-                path: candidate,
-                exists: existsSync(candidate),
-                realPath: safeRealpath(candidate),
-              }))))
-          : undefined;
+          ? detectFirefox(configured) : undefined;
         const executable = browserKind === "firefox"
           ? detectedFirefox?.path
           : configured || undefined;
@@ -1203,7 +1251,12 @@ async function startLiveChosen(
           const kind = detectedFirefox?.kind;
           if (kind === "snap" || kind === "flatpak") {
             const iniPath = firefoxProfilesIniPath({
-              kind, homeDir: resolveRealHomeDir(homedir()),
+              kind, homeDir: anchoredHomeDir(),
+            });
+            firefoxDiagnostic = firefoxPathDiagnostic({
+              profilesIniPath: iniPath,
+              envHome: homedir(), passwdHome: passwdHomeDir(),
+              executable: detectedFirefox?.path, kind,
             });
             const registered = registerFirefoxDevProfile(iniPath);
             if ("error" in registered) {
@@ -1211,16 +1264,26 @@ async function startLiveChosen(
                 "Live browser attach: could not register the " +
                 "Firefox dev profile: " + registered.error +
                 ". Nothing was armed; the backend side is " +
-                "unaffected.");
+                `unaffected. ${firefoxDiagnostic}`);
               return;
             }
+            firefoxDiagnostic = firefoxPathDiagnostic({
+              profilesIniPath: iniPath,
+              profileDir: registered.profileDir,
+              envHome: homedir(), passwdHome: passwdHomeDir(),
+              executable: detectedFirefox?.path, kind,
+            });
             profileDir = registered.profileDir;
             profileName = FIREFOX_DEV_PROFILE_NAME;
           } else {
+            firefoxDiagnostic = firefoxPathDiagnostic({
+              envHome: homedir(), passwdHome: passwdHomeDir(),
+              executable: detectedFirefox?.path, kind,
+            });
             profileDir = firefoxDevProfileDir({
               kind,
               globalStorageDir: context.globalStorageUri.fsPath,
-              homeDir: resolveRealHomeDir(homedir()),
+              homeDir: anchoredHomeDir(),
             });
           }
           if (profileDir) {
@@ -1233,7 +1296,7 @@ async function startLiveChosen(
               const legacyDir = firefoxDevProfileDir({
                 kind,
                 globalStorageDir: context.globalStorageUri.fsPath,
-                homeDir: resolveRealHomeDir(homedir()),
+                homeDir: anchoredHomeDir(),
               });
               if (legacyDir !== profileDir) {
                 await repairFirefoxDevProfile(legacyDir);
@@ -1292,6 +1355,7 @@ async function startLiveChosen(
           cb.onState(false, browserAutoLaunchFailureGuidance({
             kind: browserKind, port: attachPort, url: browserUrl,
             executable: launch.command, spawnError, stderrTail,
+            diagnostic: firefoxDiagnostic,
           }));
           return;
         }
@@ -1353,23 +1417,13 @@ async function startLiveChosen(
     browserAttachPort = attachPort;
     if (browserKind === "firefox" && mode === "launch") {
       const configured = settings.liveBrowserExecutable?.trim();
-      const detected = configured
-        ? pickFirefoxExecutable([{
-          path: configured, exists: true,
-          realPath: safeRealpath(configured),
-        }])
-        : pickFirefoxExecutable(FIREFOX_EXECUTABLE_CANDIDATES
-          .map((candidate) => ({
-            path: candidate,
-            exists: existsSync(candidate),
-            realPath: safeRealpath(candidate),
-          })));
+      const detected = detectFirefox(configured);
       browserFirefoxKind = detected?.kind;
       browserFirefoxExecutable = detected?.path;
       firefoxTmp = firefoxTmpDir({
         kind: detected?.kind,
         globalStorageDir: context.globalStorageUri.fsPath,
-        homeDir: resolveRealHomeDir(homedir()),
+        homeDir: anchoredHomeDir(),
       });
       try {
         mkdirSync(firefoxTmp, { recursive: true });
@@ -1423,7 +1477,9 @@ async function startLiveChosen(
           " and the breakpoints we added are removed."
         : "Stop live ends the session and removes " +
           "the breakpoints we added.") +
-      (preflight.warning ? ` ${preflight.warning}` : ""));
+      (preflight.warning ? ` ${preflight.warning}` : "") +
+      (autoLaunched && firefoxDiagnostic
+        ? ` ${firefoxDiagnostic}` : ""));
     browserSessionStartedAt = Date.now();
     browserSessionHit = false;
     const started = await vscode.debug.startDebugging(

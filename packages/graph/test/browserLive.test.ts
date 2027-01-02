@@ -16,7 +16,7 @@ import {
   classifyFirefoxLock, firefoxProfilesIniPath,
   parseFirefoxProfilePath,
   parseParentLockPid, resolveFirefoxProfileDir,
-  resolveRealHomeDir,
+  firefoxPathDiagnostic, resolveHomeDir, resolveRealHomeDir,
   firefoxTmpDir, pickFirefoxExecutable,
   detectWebRoot, firefoxPathMappings, frontendScriptUrls,
   pickBrowserTarget, pickMainBundle, shouldAutoContinue,
@@ -650,4 +650,67 @@ test("profiles.ini registration: gaps, CRLF, repair, collision", () => {
     parseFirefoxProfilePath(repaired.text, "codecelot-graph-dev"),
     "codecelot-graph-dev.default");
   assert.match(repaired.text, /\[General\]/);
+});
+
+test("ubuntu firefox shim script classifies as snap", () => {
+  // /usr/bin/firefox -> /usr/lib/firefox/firefox.sh execs the
+  // snap. Classifying it native skipped profiles.ini
+  // registration entirely: no entry ever appeared.
+  assert.equal(classifyFirefoxExecutable({
+    path: "/usr/bin/firefox", exists: true,
+    realPath: "/usr/lib/firefox/firefox.sh",
+  }), "snap");
+  assert.equal(classifyFirefoxExecutable({
+    path: "/usr/bin/firefox", exists: true,
+    realPath: "/usr/lib/firefox/firefox", isSnapShim: true,
+  }), "snap");
+  const picked = pickFirefoxExecutable([
+    { path: "/usr/bin/firefox", exists: true,
+      realPath: "/usr/lib/firefox/firefox.sh" },
+    { path: "/snap/bin/firefox", exists: true,
+      realPath: "/snap/firefox/current/firefox" },
+  ]);
+  assert.deepEqual(picked, { path: "/snap/bin/firefox", kind: "snap" });
+  // A real native install still beats the snap.
+  assert.equal(pickFirefoxExecutable([
+    { path: "/opt/firefox/firefox", exists: true },
+    { path: "/snap/bin/firefox", exists: true },
+  ])?.kind, "native");
+});
+
+test("home anchoring: passwd wins over rewritten HOME", () => {
+  assert.equal(resolveHomeDir({
+    envHome: "/home/u/snap/code/common", passwdHome: "/home/u",
+  }), "/home/u");
+  assert.equal(resolveHomeDir({
+    envHome: "/home/u/snap/code/current", passwdHome: undefined,
+  }), "/home/u");
+  assert.equal(resolveHomeDir({
+    envHome: "/home/u/snap/code/1234", passwdHome: "",
+  }), "/home/u");
+  assert.equal(resolveHomeDir({
+    envHome: "/home/u/.var/app/com.visualstudio.code",
+    passwdHome: "/home/u",
+  }), "/home/u");
+  assert.equal(resolveHomeDir({ envHome: "/home/u" }), "/home/u");
+  assert.equal(firefoxProfilesIniPath({
+    kind: "snap",
+    homeDir: resolveHomeDir({
+      envHome: "/home/u/snap/code/common", passwdHome: "/home/u",
+    }),
+  }), "/home/u/snap/firefox/common/.mozilla/firefox/profiles.ini");
+  const diagnostic = firefoxPathDiagnostic({
+    profilesIniPath:
+      "/home/u/snap/firefox/common/.mozilla/firefox/profiles.ini",
+    envHome: "/home/u/snap/code/common", passwdHome: "/home/u",
+    executable: "/snap/bin/firefox", kind: "snap",
+  });
+  assert.match(diagnostic, /profiles\.ini: \/home\/u\/snap\/firefox/);
+  assert.match(diagnostic, /HOME=\/home\/u\/snap\/code\/common/);
+  assert.match(diagnostic, /passwd home=\/home\/u/);
+  assert.match(diagnostic, /firefox: \/snap\/bin\/firefox \(snap\)/);
+  assert.match(browserAutoLaunchFailureGuidance({
+    kind: "firefox", port: 6000, url: "http://localhost:3000",
+    diagnostic,
+  }), /Paths used -- profiles\.ini:/);
 });

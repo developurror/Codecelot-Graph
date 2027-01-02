@@ -268,6 +268,9 @@ export function browserAutoLaunchFailureGuidance(options: {
   executable?: string;
   spawnError?: string;
   stderrTail?: string;
+  // Exact paths used (profiles.ini, HOME, executable), so a
+  // failure screenshot carries the evidence.
+  diagnostic?: string;
 }): string {
   const label = BROWSER_KIND_LABELS[options.kind];
   if (options.spawnError) {
@@ -294,7 +297,8 @@ export function browserAutoLaunchFailureGuidance(options: {
       `check no other process holds port ${options.port}, ` +
       "and Frontend browser executable points at a real " +
       "Firefox. Nothing was armed; the backend side is " +
-      `unaffected.${stderr}`;
+      `unaffected.${stderr}` +
+      (options.diagnostic ? ` ${options.diagnostic}` : "");
   }
   return `Live browser attach: started ${label} with ` +
     `--remote-debugging-port=${options.port}, but nothing ` +
@@ -631,12 +635,21 @@ export interface FirefoxCandidate {
   exists: boolean;
   // Resolved symlink target, when the host could read it.
   realPath?: string;
+  // Host read the file head and found a snap launcher script
+  // (Ubuntu's /usr/bin/firefox -> /usr/lib/firefox/firefox.sh,
+  // which execs `snap run firefox`). Without this the shim
+  // classified "native", profile registration was skipped
+  // entirely, and the launch fell back to the locked default
+  // profile -- no profiles.ini entry ever appeared.
+  isSnapShim?: boolean;
 }
 
 export function classifyFirefoxExecutable(
   candidate: FirefoxCandidate,
 ): FirefoxInstallKind {
   const target = candidate.realPath ?? candidate.path;
+  if (candidate.isSnapShim
+    || target.endsWith("/firefox.sh")) return "snap";
   if (target.startsWith("/snap/") || candidate.path.startsWith("/snap/")
     || target.includes("/snap/firefox/")) return "snap";
   if (target.includes("flatpak") || candidate.path.includes("flatpak")) {
@@ -657,7 +670,11 @@ export function pickFirefoxExecutable(
   };
   const found = candidates.filter((c) => c.exists)
     .map((c) => ({ path: c.path, kind: classifyFirefoxExecutable(c) }))
-    .sort((a, b) => rank[a.kind] - rank[b.kind]);
+    .sort((a, b) => rank[a.kind] - rank[b.kind]
+      // Among snap picks prefer the real snap binary over the
+      // /usr/bin shim script.
+      || Number(b.path.startsWith("/snap/"))
+        - Number(a.path.startsWith("/snap/")));
   return found[0];
 }
 
@@ -981,9 +998,54 @@ export function firefoxLaunchFailureGuidance(options: {
 // profile. Strip the confinement suffix back to the real home.
 export function resolveRealHomeDir(homeDir: string): string {
   const home = homeDir.replace(/\/+$/, "");
-  const snap = /^(.+?)\/snap\/[^/]+\/common$/.exec(home);
+  // Snap VS Code rewrites HOME to ~/snap/code/common (also
+  // seen: ~/snap/code/current, ~/snap/code/<revision>).
+  const snap = /^(.+?)\/snap\/[^/]+\/(?:common|current|\d+)$/
+    .exec(home);
   if (snap) return snap[1];
   const flatpak = /^(.+?)\/\.var\/app\/[^/]+(?:\/.*)?$/.exec(home);
   if (flatpak && home.includes("/.var/app/")) return flatpak[1];
   return home;
+}
+
+// Anchor Firefox profile paths to the passwd home
+// (os.userInfo().homedir), not env HOME: a snap/flatpak
+// VS Code extension host can carry a rewritten HOME, and
+// registration then lands -- and verifies -- in the wrong
+// tree while Firefox reads the real one. Passwd home wins
+// when present; env HOME is only a fallback.
+export function resolveHomeDir(options: {
+  envHome?: string;
+  passwdHome?: string;
+}): string {
+  const passwd = options.passwdHome?.trim();
+  if (passwd) return resolveRealHomeDir(passwd);
+  return resolveRealHomeDir(options.envHome?.trim() ?? "");
+}
+
+// One-line path diagnostic for toasts/logs: exact profiles.ini
+// written, the HOME values seen, and the executable/kind
+// detected. A screenshot of a failure then shows whether
+// registration targeted the tree Firefox actually reads.
+export function firefoxPathDiagnostic(options: {
+  profilesIniPath?: string;
+  profileDir?: string;
+  envHome?: string;
+  passwdHome?: string;
+  executable?: string;
+  kind?: FirefoxInstallKind;
+}): string {
+  const parts = [
+    options.profilesIniPath
+      ? `profiles.ini: ${options.profilesIniPath}` : undefined,
+    options.profileDir
+      ? `dev profile: ${options.profileDir}` : undefined,
+    `HOME=${options.envHome || "(unset)"}`,
+    `passwd home=${options.passwdHome || "(unknown)"}`,
+    options.executable
+      ? `firefox: ${options.executable}` +
+        (options.kind ? ` (${options.kind})` : "")
+      : undefined,
+  ].filter(Boolean);
+  return `Paths used -- ${parts.join("; ")}.`;
 }
