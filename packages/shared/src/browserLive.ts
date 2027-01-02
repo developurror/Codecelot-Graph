@@ -32,6 +32,11 @@ export interface BrowserDebugConfig {
   pauseForSourceMap?: boolean;
   runtimeExecutable?: string;
   firefoxExecutable?: string;
+  // Firefox adapter (Debugger for Firefox) fields.
+  reAttach?: boolean;
+  pathMappings?: { url: string; path: string }[];
+  // js-debug (Chromium family) equivalent: URL path -> local path.
+  pathMapping?: Record<string, string>;
 }
 
 // Launch configuration per browser kind. Chromium family rides
@@ -57,8 +62,14 @@ export function buildBrowserDebugConfig(options: {
     webRoot: options.webRoot,
   };
   if (kind === "firefox") {
+    // reAttach + pathMappings are what the adapter needs when the
+    // app is a production bundle served by a backend on its
+    // own port, not a Vite dev server: the root mapping binds
+    // bundle frames to the web root, the /src/ mapping covers
+    // dev-server module URLs when they appear.
     return {
-      ...base, type: "firefox", sourceMaps: true,
+      ...base, type: "firefox", sourceMaps: true, reAttach: true,
+      pathMappings: firefoxPathMappings(base.url, options.webRoot),
       ...(executable ? { firefoxExecutable: executable } : {}),
     };
   }
@@ -69,6 +80,13 @@ export function buildBrowserDebugConfig(options: {
   const runtimeExecutable = executable ?? BROWSER_EXECUTABLES[kind];
   return {
     ...base, type, sourceMaps: true, pauseForSourceMap: true,
+    // js-debug supports pathMapping (URL path -> local path);
+    // webRoot alone is shorthand for the "/" entry, spelling it
+    // out plus /src/ helps production bundles served by a backend.
+    pathMapping: {
+      "/": options.webRoot,
+      "/src": `${options.webRoot.replace(/\/+$/, "")}/src`,
+    },
     ...(runtimeExecutable ? { runtimeExecutable } : {}),
   };
 }
@@ -84,7 +102,7 @@ export interface WebRootCandidate {
 // index.html next; a src/ folder with .vue/.tsx entry files is
 // the weak fallback. Subfolders like client/ beat the root when
 // the root itself has no frontend signals, which is the
-// palette-app layout (client/ + server/ + compose at root).
+// split layout (frontend/ + server/ + compose at root).
 export function detectWebRoot(
   candidates: WebRootCandidate[],
 ): string | undefined {
@@ -248,4 +266,100 @@ export function pickBrowserTarget(
   return match?.webSocketDebuggerUrl
     ? { webSocketDebuggerUrl: match.webSocketDebuggerUrl, url: match.url ?? "" }
     : undefined;
+}
+
+// Firefox pathMappings for an app URL and local web root. The
+// root entry maps the served bundle back to the web root folder;
+// the src entry maps Vite dev-server module URLs
+// (http://localhost:5173/src/...) to webRoot/src.
+export function firefoxPathMappings(
+  appUrl: string,
+  webRoot: string,
+): { url: string; path: string }[] {
+  let origin = appUrl.replace(/\/+$/, "");
+  let basePath = "/";
+  try {
+    const parsed = new URL(appUrl);
+    origin = parsed.origin;
+    basePath = parsed.pathname.endsWith("/")
+      ? parsed.pathname : `${parsed.pathname}/`;
+  } catch { /* keep the raw string as origin */ }
+  const root = webRoot.replace(/\/+$/, "");
+  return [
+    { url: `${origin}${basePath}`, path: `${root}/` },
+    { url: `${origin}${basePath}src/`, path: `${root}/src/` },
+  ];
+}
+
+// --- Source-map preflight -------------------------------------
+// A backend serving a production Vite bundle on its own
+// port ships hashed /assets/*.js with no source maps unless
+// build.sourcemap is on, and then no breakpoint can bind. The
+// host fetches the app HTML and the main bundle tail before
+// frontend start; these pure helpers judge what came back.
+
+export interface FrontendPreflight {
+  status: "dev" | "mapped" | "unmapped" | "unknown";
+  bundleUrl?: string;
+  warning?: string;
+}
+
+export const SOURCE_MAP_FIX =
+  "add build: { sourcemap: true } to vite.config, rebuild the " +
+  "app/container, then Start live again";
+
+export function frontendScriptUrls(
+  html: string,
+  appUrl: string,
+): string[] {
+  const urls: string[] = [];
+  for (const match of html.matchAll(
+    /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)) {
+    try {
+      urls.push(new URL(match[1], appUrl).toString());
+    } catch { /* skip unparseable src */ }
+  }
+  return urls;
+}
+
+// The main production bundle: an /assets/*.js script, index-*
+// first. Dev-server module scripts (/src/..., /@vite/client)
+// are not bundles.
+export function pickMainBundle(scriptUrls: string[]): string | undefined {
+  const bundles = scriptUrls.filter((url) => {
+    try {
+      return /\/assets\/[^/]+\.m?js$/.test(new URL(url).pathname);
+    } catch {
+      return false;
+    }
+  });
+  return bundles.find((url) => /\/index-[^/]+\.m?js$/.test(url))
+    ?? bundles[0];
+}
+
+export function assessSourceMaps(
+  html: string,
+  appUrl: string,
+  bundleTail?: string,
+): FrontendPreflight {
+  const scripts = frontendScriptUrls(html, appUrl);
+  const bundleUrl = pickMainBundle(scripts);
+  if (!bundleUrl) {
+    const dev = scripts.some((url) =>
+      url.includes("/@vite/client") || /\/src\//.test(url));
+    return { status: dev ? "dev" : "unknown" };
+  }
+  if (bundleTail === undefined) return { status: "unknown", bundleUrl };
+  if (/sourceMappingURL=/.test(bundleTail)) {
+    return { status: "mapped", bundleUrl };
+  }
+  return {
+    status: "unmapped",
+    bundleUrl,
+    warning:
+      "Frontend preflight: the served production bundle has no " +
+      "source map, so client breakpoints likely will not bind " +
+      "and few or no client nodes will light. Fix: " +
+      SOURCE_MAP_FIX + ". Starting anyway.",
+  };
 }

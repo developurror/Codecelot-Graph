@@ -124,7 +124,7 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
         {text("liveComposeFile", "docker-compose.yml")}
       </Row>
       <Row label="Compose service" description="Empty asks when there are several">
-        {text("liveComposeService", "palette")}
+        {text("liveComposeService", "your-service")}
       </Row>
       <Row label="Package script" description="Empty picks dev/start/server when present">
         {text("livePackageScript", "dev")}
@@ -176,13 +176,13 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
       <Row label="Frontend browser executable" description="Empty uses the browser's usual install/PATH name">
         {text("liveBrowserExecutable", "/usr/bin/firefox")}
       </Row>
-      <Row label="Browser URL" description="Frontend app Browser live mode opens; the app must already be running">
+      <Row label="Browser URL" description="Frontend app Browser live opens; app must already run. Production bundle needs build sourcemaps or client breakpoints will not bind">
         {text("liveBrowserUrl", "http://localhost:3000")}
       </Row>
       <Row label="Browser debug type" description="Advanced override: pwa-chrome/pwa-msedge on older builds/forks; Firefox ignores it">
         {text("liveBrowserDebugType", "chrome")}
       </Row>
-      <Row label="Browser web root" description="Folder served by the dev server, empty auto-detects">
+      <Row label="Browser web root" description="Folder holding index.html (e.g. client); generated pathMappings point the app URL here. Empty auto-detects">
         {text("liveBrowserWebRoot", "client")}
       </Row>
       <Row label="Browser CDP URL" description="Chromium-only remote debugging address for the CDP fallback">

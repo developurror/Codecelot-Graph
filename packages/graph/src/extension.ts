@@ -27,9 +27,10 @@ import {
 } from "./live.js";
 import {
   BROWSER_KIND_LABELS, BROWSER_SESSION_NAME,
-  buildBrowserDebugConfig, clientArmableNodes,
-  detectWebRoot, shouldAutoContinue, userActionNodesFor,
-  type WebRootCandidate,
+  assessSourceMaps, buildBrowserDebugConfig, clientArmableNodes,
+  detectWebRoot, pickMainBundle, frontendScriptUrls,
+  shouldAutoContinue, userActionNodesFor,
+  type FrontendPreflight, type WebRootCandidate,
 } from "../../shared/src/browserLive.ts";
 import {
   inspectorListHasTarget, parseAttachUrl,
@@ -866,6 +867,48 @@ async function startLiveChosen(
     return detectWebRoot(candidates);
   };
   const browserWebRoot = detectBrowserWebRoot();
+  // Source-map preflight, cached per app URL: a production
+  // bundle without maps cannot bind client breakpoints, and the
+  // user should hear that (with the fix) before wondering why
+  // nothing lights. Still starts either way.
+  const preflightCache = new Map<string, Promise<FrontendPreflight>>();
+  const frontendPreflight = (): Promise<FrontendPreflight> => {
+    const cached = preflightCache.get(browserUrl);
+    if (cached) return cached;
+    const run = (async (): Promise<FrontendPreflight> => {
+      const fetchText = async (url: string): Promise<string> => {
+        const response = await fetch(url, {
+          signal: AbortSignal.timeout(3000),
+        });
+        if (!response.ok) throw new Error(String(response.status));
+        return response.text();
+      };
+      const html = await fetchText(browserUrl);
+      const bundle = pickMainBundle(
+        frontendScriptUrls(html, browserUrl));
+      if (!bundle) return assessSourceMaps(html, browserUrl);
+      // Stream the bundle keeping only the tail, where the
+      // sourceMappingURL comment lives.
+      const response = await fetch(bundle, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok || !response.body) {
+        return assessSourceMaps(html, browserUrl);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let tail = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        tail = (tail + decoder.decode(value, { stream: true }))
+          .slice(-8192);
+      }
+      return assessSourceMaps(html, browserUrl, tail);
+    })().catch((): FrontendPreflight => ({ status: "unknown" }));
+    preflightCache.set(browserUrl, run);
+    return run;
+  };
   const runBrowser = async (cb: SideCallbacks): Promise<void> => {
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) {
@@ -915,6 +958,9 @@ async function startLiveChosen(
         "view, or pick a Chromium-family browser in Settings " +
         "→ Live run → Frontend browser. The backend side is " +
         "unaffected.");
+      vscode.debug.removeBreakpoints(added);
+      browserArmedBreakpoints = [];
+      browserArmedNodeIds = new Set();
       return;
     }
     const debugType = stringSetting(
@@ -926,6 +972,13 @@ async function startLiveChosen(
       kind: browserKind,
       executable: settings.liveBrowserExecutable,
     });
+    const preflight = await frontendPreflight();
+    if (cb.isCancelled()) {
+      vscode.debug.removeBreakpoints(added);
+      browserArmedBreakpoints = [];
+      browserArmedNodeIds = new Set();
+      return;
+    }
     cb.onState(true,
       `Live browser: launching ${browserLabel} on ${browserUrl} ` +
       `through the VS Code debugger (${debugConfig.type}), ` +
@@ -933,7 +986,8 @@ async function startLiveChosen(
       "armed" + (webRoot ? ` under ${webRoot}/` : "") +
       ". Click around the app; hit nodes light and the page " +
       "keeps running. Stop live ends the session and removes " +
-      "the breakpoints we added.");
+      "the breakpoints we added." +
+      (preflight.warning ? ` ${preflight.warning}` : ""));
     const started = await vscode.debug.startDebugging(
       folder, debugConfig as unknown as vscode.DebugConfiguration);
     if (cb.isCancelled()) {
@@ -978,14 +1032,22 @@ async function startLiveChosen(
       },
     }, "browser");
   };
-  const runBrowserCdp = (cb: SideCallbacks): void => {
+  const runBrowserCdp = async (cb: SideCallbacks): Promise<void> => {
+    const preflight = await frontendPreflight();
+    if (cb.isCancelled()) return;
+    let warned = false;
     cb.register(startLiveBrowserAttach({
       cdpUrl: stringSetting(
         config, "liveBrowserCdpUrl", "http://127.0.0.1:9222"),
       appUrl: browserUrl,
       webRoot: browserWebRoot ?? "",
       workspaceRoot: root,
-    }, index, cb.onNode, cb.onState), "browserCdp");
+    }, index, cb.onNode, (running, note) => {
+      const suffix = running && !warned && preflight.warning
+        ? ` ${preflight.warning}` : "";
+      if (suffix) warned = true;
+      cb.onState(running, note + suffix);
+    }), "browserCdp");
   };
   const runChoice = async (choice: LiveRunChoice): Promise<void> => {
     if (choice.kind === "configured") {
@@ -1008,7 +1070,7 @@ async function startLiveChosen(
       case "package": await runPackage(choice.script, cb); break;
       case "compose": await runCompose(choice.service, cb); break;
       case "browser": await runBrowser(cb); break;
-      case "browserCdp": runBrowserCdp(cb); break;
+      case "browserCdp": await runBrowserCdp(cb); break;
     }
   };
 

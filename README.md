@@ -12,6 +12,56 @@ Codecelot Graph is a VS Code extension (also works in VS Code forks). It shows y
 - **Audit performance** per node: call counts, self time, goals.
 - **Diff** visually: changed nodes and affected callers.
 
+## Setup checklist (read before frontend live)
+
+> **Frontend live needs source maps.** Without them, client
+> breakpoints cannot bind to your `.vue`/`.ts` files and few or
+> no client nodes will light. The extension checks before
+> starting and warns in a toast when the served bundle has no
+> source map, but it cannot create maps for you.
+
+- [ ] **App running first.** Browser live opens a browser
+  against your already-running app; it does not start your
+  dev server or container.
+- [ ] **Source maps, one of:**
+  - Vite **dev server** (usually `http://localhost:5173`):
+    maps are generated automatically, nothing to configure.
+  - **Production bundle served by your backend** (for example
+    a Docker container serving the built frontend on
+    `http://localhost:PORT`, your backend's port): add `build: { sourcemap: true }`
+    to `vite.config`, then **rebuild the app/container**
+    (`docker compose up --build`) so the served bundle carries
+    `sourceMappingURL`. This is the step most setups miss.
+- [ ] **Browser debugger available:**
+  - Chrome / Edge: built into VS Code (js-debug), nothing to
+    install.
+  - Opera / Brave / Chromium: built-in debugger plus the
+    browser installed; set the executable in Settings if it is
+    not on PATH.
+  - Firefox: install the **Debugger for Firefox** extension
+    (`firefox-devtools.vscode-firefox-debug`) — VS Code has no
+    built-in Firefox debugger. Firefox cannot use the CDP
+    attach fallback (Chromium only).
+- [ ] **Settings → Live run:** backend source and frontend
+  source configured (each can be off), browser kind picked,
+  Browser URL matches where the app actually answers, web
+  root is the folder holding `index.html` (e.g. `frontend/`,
+  auto-detected when empty).
+- [ ] **Docker-served frontend:** the container must serve the
+  rebuilt bundle with maps (above); the generated debug config
+  maps the app URL back to the web root (`pathMappings` on
+  Firefox, `pathMapping` on Chromium), so no `launch.json`
+  editing is needed.
+
+| Browser | Frontend source | Requirement |
+| --- | --- | --- |
+| Chrome | Browser debugger | Built into VS Code (js-debug) |
+| Edge | Browser debugger | Built into VS Code (`msedge`) |
+| Opera / Brave / Chromium | Browser debugger | Browser installed; executable setting if off PATH |
+| Firefox | Browser debugger | Debugger for Firefox extension |
+| Any Chromium family | Browser CDP attach | Browser started with `--remote-debugging-port=9222` |
+| Firefox | Browser CDP attach | Not possible: Firefox does not speak CDP |
+
 ## Layout
 
 - `packages/graph` — the VS Code extension.
