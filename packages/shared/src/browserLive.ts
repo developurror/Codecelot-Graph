@@ -190,11 +190,20 @@ export function buildBrowserAutoLaunchCommand(options: {
   // instance never clashes with the user's main browser.
   userDataDir?: string;
   // Firefox only: dedicated dev profile directory. With
-  // -no-remote it runs beside the user's normal Firefox
+  // --new-instance it runs beside the user's normal Firefox
   // window instead of forwarding into it, like a compose
   // override beside the base file: same browser, separate
   // configured instance, user's own window untouched.
+  // (-no-remote was removed in Firefox 131 and is ignored;
+  // remoting is profile-scoped now, --new-instance remains.)
   profileDir?: string;
+  // Firefox only: registered profile name (-P). Preferred
+  // for snap/flatpak: Firefox itself created and registered
+  // the profile inside its confinement (profiles.ini), so no
+  // absolute --profile path has to survive snap path
+  // translation, which is what made the snap build fall back
+  // to the locked default profile ("already running" dialog).
+  profileName?: string;
 }): BrowserAutoLaunchCommand {
   const command = options.executable?.trim()
     || AUTO_LAUNCH_EXECUTABLES[options.kind];
@@ -203,8 +212,11 @@ export function buildBrowserAutoLaunchCommand(options: {
     return {
       command,
       args: [
-        ...(options.profileDir
-          ? ["--profile", options.profileDir, "-no-remote"] : []),
+        ...(options.profileName
+          ? ["-P", options.profileName, "--new-instance"]
+          : options.profileDir
+            ? ["--profile", options.profileDir, "--new-instance"]
+            : []),
         "-start-debugger-server", String(options.port), url,
       ],
     };
@@ -255,6 +267,7 @@ export function browserAutoLaunchFailureGuidance(options: {
   url: string;
   executable?: string;
   spawnError?: string;
+  stderrTail?: string;
 }): string {
   const label = BROWSER_KIND_LABELS[options.kind];
   if (options.spawnError) {
@@ -265,18 +278,23 @@ export function browserAutoLaunchFailureGuidance(options: {
       "then Start live again. The backend side is unaffected.";
   }
   if (options.kind === "firefox") {
+    const stderr = options.stderrTail?.trim()
+      ? ` Firefox said: ${options.stderrTail.trim().slice(-300)}`
+      : "";
     return "Live browser attach: started Firefox (separate " +
-      "dev profile, -no-remote) with -start-debugger-server, " +
-      "but no debugger server answered on " +
-      `127.0.0.1:${options.port}. Your normal Firefox window ` +
-      "should not need quitting: the dev profile runs beside " +
-      "it. If this build ignores the separate profile (some " +
-      "snap setups forward into the running instance anyway), " +
-      "the fallback is: quit Firefox completely, then Start " +
-      "live again. Also check no other process holds port " +
-      `${options.port}, and Frontend browser executable ` +
-      "points at a real Firefox. Nothing was armed; the " +
-      "backend side is unaffected.";
+      "dev profile, --new-instance) with " +
+      "-start-debugger-server, but no debugger server " +
+      `answered on 127.0.0.1:${options.port}. Your normal ` +
+      "Firefox window should not need quitting: the dev " +
+      "profile runs beside it. If a 'Firefox is already " +
+      "running' dialog appeared, dismiss it; that means this " +
+      "build fell back to a locked profile. The fallback is: " +
+      "quit Firefox completely, then Start live again (the " +
+      "dev profile then launches cleanly on its own). Also " +
+      `check no other process holds port ${options.port}, ` +
+      "and Frontend browser executable points at a real " +
+      "Firefox. Nothing was armed; the backend side is " +
+      `unaffected.${stderr}`;
   }
   return `Live browser attach: started ${label} with ` +
     `--remote-debugging-port=${options.port}, but nothing ` +
@@ -706,6 +724,124 @@ export const FIREFOX_DEV_PROFILE_PREFS = [
   'user_pref("devtools.debugger.prompt-connection", false);',
   "",
 ].join("\n");
+
+
+// Registered dev profile for confined installs (snap/flatpak).
+// Firefox creates it (-CreateProfile) and records it in
+// profiles.ini inside its own data folder, so launching by
+// name (-P) never passes an absolute path through snap/flatpak
+// path translation. An unregistered --profile path under
+// ~/snap/firefox/common made the snap build fall back to the
+// locked default profile: "Firefox is already running, but
+// is not responding" and no debugger server.
+export const FIREFOX_DEV_PROFILE_NAME = "codecelot-graph-dev";
+
+export function buildFirefoxCreateProfileCommand(options: {
+  executable?: string;
+  profileName?: string;
+}): BrowserAutoLaunchCommand {
+  return {
+    command: options.executable?.trim() || "firefox",
+    args: [
+      "--new-instance", "-CreateProfile",
+      options.profileName ?? FIREFOX_DEV_PROFILE_NAME,
+    ],
+  };
+}
+
+// Where profiles.ini lives per install kind (host side).
+export function firefoxProfilesIniPath(options: {
+  kind: FirefoxInstallKind | undefined;
+  homeDir: string;
+}): string {
+  const home = options.homeDir.replace(/\/+$/, "");
+  if (options.kind === "snap") {
+    return `${home}/snap/firefox/common/.mozilla/firefox/profiles.ini`;
+  }
+  if (options.kind === "flatpak") {
+    return `${home}/.var/app/org.mozilla.firefox/.mozilla/firefox/` +
+      "profiles.ini";
+  }
+  return `${home}/.mozilla/firefox/profiles.ini`;
+}
+
+// Find a named profile in profiles.ini text. Path is relative
+// to the profiles.ini folder when IsRelative=1 (the usual
+// case for -CreateProfile), absolute otherwise.
+export function parseFirefoxProfilePath(
+  profilesIni: string,
+  profileName: string,
+): string | undefined {
+  let name: string | undefined;
+  let profilePath: string | undefined;
+  let isRelative = true;
+  const flush = (): string | undefined =>
+    name === profileName && profilePath
+      ? (isRelative ? profilePath : profilePath)
+      : undefined;
+  for (const rawLine of profilesIni.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("[")) {
+      const found = flush();
+      if (found !== undefined) return found;
+      name = undefined; profilePath = undefined; isRelative = true;
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (eq < 0) continue;
+    const key = line.slice(0, eq).trim();
+    const value = line.slice(eq + 1).trim();
+    if (key === "Name") name = value;
+    else if (key === "Path") profilePath = value;
+    else if (key === "IsRelative") isRelative = value !== "0";
+  }
+  const found = flush();
+  if (found === undefined) return undefined;
+  return found;
+}
+
+// Resolve a profiles.ini Path entry to a host directory.
+export function resolveFirefoxProfileDir(
+  profilesIniPath: string,
+  profilePath: string,
+): string {
+  if (profilePath.startsWith("/")) return profilePath;
+  const dir = profilesIniPath.replace(/\/[^/]*$/, "");
+  return `${dir}/${profilePath}`;
+}
+
+// .parentlock on Linux is a symlink like "127.0.1.1:+12345";
+// the pid says whether a dev-profile instance still holds it.
+// A lock whose pid is dead is stale (failed launch) and safe
+// to remove before relaunching; a live pid means hands off.
+export function parseParentLockPid(target: string): number | undefined {
+  const match = /:\+(\d+)$/.exec(target.trim());
+  return match ? Number(match[1]) : undefined;
+}
+
+export const FIREFOX_PROFILE_LOCK_FILES = [
+  ".parentlock", "lock", "parent.lock",
+];
+
+// What a dev-profile lock means for relaunch. "stale": lock
+// present but its pid is dead/unreadable -- a failed launch
+// left it, and Firefox shows "already running, but is not
+// responding" instead of starting. Safe to delete the lock,
+// and (when no Firefox process runs at all) the whole dev
+// profile directory: it is ours, disposable, and may also be
+// half-created/invalid under snap confinement. "live": a real
+// instance holds it, hands off.
+export type FirefoxLockState = "none" | "stale" | "live";
+
+export function classifyFirefoxLock(options: {
+  lockPresent: boolean;
+  pid?: number;
+  pidAlive?: boolean;
+}): FirefoxLockState {
+  if (!options.lockPresent) return "none";
+  if (options.pid !== undefined && options.pidAlive) return "live";
+  return "stale";
+}
 
 export function firefoxLaunchFailureGuidance(options: {
   executable?: string;

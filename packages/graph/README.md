@@ -208,7 +208,7 @@ points:
   default, **Browser attach auto-launch** in Settings): when
   nothing answers on the debugger port, the extension starts
   the browser itself — Firefox in a **separate dev profile**
-  (`--profile … -no-remote -start-debugger-server`, port
+  (`-P codecelot-graph-dev --new-instance -start-debugger-server` (snap/flatpak registered dev profile; native `--profile … --new-instance`), port
   from `codecelotGraph.liveBrowserAttachPort`, URL from the
   Browser URL setting), Chromium family with
   `--remote-debugging-port=9222` in a separate profile —

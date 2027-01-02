@@ -88,7 +88,7 @@ in Settings, then Start live does the rest. If no debugger
 server answers on the attach port
 (`codecelotGraph.liveBrowserAttachPort`, 6000 for Firefox),
 the extension starts Firefox itself in a **separate dev
-profile** (`--profile … -no-remote -start-debugger-server`),
+profile** (`-P codecelot-graph-dev --new-instance -start-debugger-server` (snap/flatpak registered dev profile; native `--profile … --new-instance`)),
 preconfigured with your Browser URL setting and the attach
 port, waits for the port, and attaches — no terminal, and
 your normal Firefox window stays open beside it, untouched
