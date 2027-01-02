@@ -12,7 +12,7 @@ import {
   clientArmableNodes, resolveBrowserAttachPort,
   classifyFirefoxExecutable, firefoxLaunchFailureGuidance,
   FIREFOX_DEV_PROFILE_NAME, FIREFOX_DEV_PROFILE_PREFS,
-  buildFirefoxCreateProfileCommand, firefoxDevProfileDir,
+  firefoxDevProfileDir, registerFirefoxProfileInIni,
   classifyFirefoxLock, firefoxProfilesIniPath,
   parseFirefoxProfilePath,
   parseParentLockPid, resolveFirefoxProfileDir,
@@ -542,12 +542,6 @@ test("snap firefox: registered named profile, not --profile path", () => {
     "-P", "codecelot-graph-dev", "--new-instance",
     "-start-debugger-server", "6000", "http://localhost:3000",
   ]);
-  assert.deepEqual(buildFirefoxCreateProfileCommand({
-    executable: "/snap/bin/firefox",
-  }), {
-    command: "/snap/bin/firefox",
-    args: ["--new-instance", "-CreateProfile", "codecelot-graph-dev"],
-  });
   assert.equal(firefoxProfilesIniPath({
     kind: "snap", homeDir: "/home/u",
   }), "/home/u/snap/firefox/common/.mozilla/firefox/profiles.ini");
@@ -602,4 +596,58 @@ test("resolveRealHomeDir strips snap/flatpak VS Code HOME", () => {
     kind: "snap",
     homeDir: resolveRealHomeDir("/home/u/snap/code/common"),
   }), "/home/u/snap/firefox/common/.mozilla/firefox/profiles.ini");
+});
+
+test("profiles.ini manual registration preserves existing setup", () => {
+  // Semy's shape: one default profile, no dev entry, plus
+  // [General] and a dedicated-profile [Install...] section.
+  const ini = [
+    "[Profile0]", "Name=default", "IsRelative=1",
+    "Path=x2b14xuo.default", "Default=1", "",
+    "[General]", "StartWithLastProfile=1", "Version=2", "",
+    "[InstallFDC34C9F024745EB]", "Default=x2b14xuo.default",
+    "Locked=1", "",
+  ].join("\n");
+  const registered = registerFirefoxProfileInIni(ini);
+  assert.equal(registered.changed, true);
+  assert.equal(registered.profilePath,
+    "codecelot-graph-dev.default");
+  // Existing content preserved byte-for-byte as a prefix; the
+  // dev profile is appended, never Default, installs.ini
+  // territory ([Install...]) untouched.
+  assert.ok(registered.text.startsWith(ini));
+  assert.match(registered.text,
+    /\[Profile1\]\nName=codecelot-graph-dev\nIsRelative=1\nPath=codecelot-graph-dev\.default\n$/);
+  assert.equal(
+    parseFirefoxProfilePath(registered.text, "codecelot-graph-dev"),
+    "codecelot-graph-dev.default");
+  // Idempotent: second registration writes nothing.
+  const again = registerFirefoxProfileInIni(registered.text);
+  assert.equal(again.changed, false);
+  assert.equal(again.text, registered.text);
+});
+
+test("profiles.ini registration: gaps, CRLF, repair, collision", () => {
+  const gapped = [
+    "[Profile10]", "Name=default-release", "IsRelative=1",
+    "Path=abc.default-release", "",
+    "[Profile2]", "Name=other", "IsRelative=1",
+    "Path=codecelot-graph-dev.default",
+  ].join("\r\n");
+  const registered = registerFirefoxProfileInIni(gapped);
+  assert.equal(registered.profilePath,
+    "codecelot-graph-dev-1.default");
+  assert.match(registered.text,
+    /\[Profile11\]\r\nName=codecelot-graph-dev\r\n/);
+  // Same-name section missing Path is repaired in place.
+  const broken = [
+    "[Profile0]", "Name=codecelot-graph-dev", "",
+    "[General]", "StartWithLastProfile=1",
+  ].join("\n");
+  const repaired = registerFirefoxProfileInIni(broken);
+  assert.equal(repaired.changed, true);
+  assert.equal(
+    parseFirefoxProfilePath(repaired.text, "codecelot-graph-dev"),
+    "codecelot-graph-dev.default");
+  assert.match(repaired.text, /\[General\]/);
 });
