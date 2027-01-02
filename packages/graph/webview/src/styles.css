@@ -1837,29 +1837,63 @@ textarea:focus,
   width: 90px;
 }
 
-/* Debug timeline slider */
+/* Debug timeline: two fixed-height rows (slider full length, then
+   controls + event info), standalone snapshot-list style. Fixed
+   heights so scrubbing and long labels never resize the graph. */
 .timeline-bar {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 12px 8px;
   border-top: 1px solid var(--vscode-panel-border, #2b2b2b);
   background: var(--vscode-sideBar-background, #252526);
   font-size: 11px;
-  flex-wrap: wrap;
+  flex: 0 0 auto;
+}
+.timeline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.timeline-slider-row {
+  height: 22px;
+}
+.timeline-controls-row {
+  height: 28px;
+  overflow: hidden;
 }
 .timeline-slider {
-  flex: 1 1 160px;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
   accent-color: #e06c6c;
 }
 .timeline-label {
+  flex: 1 1 auto;
+  min-width: 0;
   color: var(--vscode-descriptionForeground, #9d9d9d);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .timeline-tracked {
   display: inline-flex;
   gap: 4px;
-  flex-wrap: wrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.timeline-tracked::-webkit-scrollbar {
+  display: none;
+}
+.timeline-controls-row .toolbar-button,
+.timeline-controls-row .icon-button {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .timeline-tracked-chip {
   border: 1px solid #e06c6c;
@@ -1867,6 +1901,7 @@ textarea:focus,
   border-radius: 8px;
   padding: 0 6px;
   line-height: 16px;
+  white-space: nowrap;
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: 10px;
 }
