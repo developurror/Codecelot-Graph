@@ -1,7 +1,7 @@
 {
   "name": "codecelot-graph",
   "displayName": "Codecelot Graph",
-  "description": "Make Visual Studio Code more visual — visual graph, debugger, performance and diff visualisation for your codebase.",
+  "description": "Make Visual Studio Code more visual \u2014 visual graph, debugger, performance and diff visualisation for your codebase.",
   "version": "0.1.0",
   "publisher": "developurror",
   "icon": "media/icon.png",
@@ -20,7 +20,7 @@
       "activitybar": [
         {
           "id": "codecelotGraph",
-          "title": "Codecelot Graph",
+          "title": "Codecelot",
           "icon": "media/ocelot.svg"
         }
       ]

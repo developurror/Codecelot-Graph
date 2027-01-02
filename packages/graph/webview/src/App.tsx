@@ -17,7 +17,6 @@ import {
   type DisplayNode, type Scope,
 } from "../../../shared/src/scope";
 import { NodeCard } from "./components/NodeCard";
-import { OcelotMark } from "./components/OcelotMark";
 import { SidePanel } from "./components/SidePanel";
 import { TimelineBar } from "./components/TimelineBar";
 import { memberDiffSummary } from "../../../shared/src/diff";
@@ -916,8 +915,10 @@ export default function App() {
     >
       <header className="header">
         <div className="header-controls">
-          <OcelotMark />
-          <span className="header-title">Codecelot Graph</span>
+          {/* No logo/title here: the VS Code host bar above
+              already reads "Codecelot: Graph" and the activity
+              icon is the ocelot logo. Custom logo/title in that
+              host bar is not an extension API. */}
           <span className="header-spacer" />
           <span className="live-status" aria-label="Live connection status">
           {(["backend", "frontend"] as const).map((side) => {
