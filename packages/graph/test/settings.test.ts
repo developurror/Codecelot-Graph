@@ -33,3 +33,15 @@ test("normalizeSettings merges valid config over defaults", () => {
   assert.equal(settings.probeTimeoutMs, DEFAULT_SETTINGS.probeTimeoutMs);
   assert.equal(settings.liveAttachUrl, DEFAULT_SETTINGS.liveAttachUrl);
 });
+
+test("visual debugger defaults on and validates as boolean", () => {
+  assert.equal(DEFAULT_SETTINGS.visualDebugger, true);
+  assert.equal(normalizeSettings({}).visualDebugger, true);
+  assert.equal(
+    normalizeSettings({ visualDebugger: false }).visualDebugger, false);
+  assert.deepEqual(validateSetting("visualDebugger", false),
+    { key: "visualDebugger", value: false });
+  assert.equal(validateSetting("visualDebugger", "off"), undefined);
+  assert.equal(
+    normalizeSettings({ visualDebugger: "off" }).visualDebugger, true);
+});

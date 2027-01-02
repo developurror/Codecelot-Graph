@@ -408,7 +408,7 @@ function readSettings(context: vscode.ExtensionContext): GraphSettings {
   const config = vscode.workspace.getConfiguration("codecelotGraph");
   const raw: Record<string, unknown> = {};
   for (const key of [
-    "gridOn", "hideFilteredDefault", "liveRunSource", "liveBackendSource", "liveFrontendSource",
+    "visualDebugger", "gridOn", "hideFilteredDefault", "liveRunSource", "liveBackendSource", "liveFrontendSource",
     "liveComposeFile",
     "liveComposeService", "livePackageScript", "liveCommand",
     "liveAttachUrl", "liveBrowserUrl", "liveBrowserKind",
@@ -425,6 +425,34 @@ function readSettings(context: vscode.ExtensionContext): GraphSettings {
     raw.gridOn = context.workspaceState.get<boolean>("gridOn", true);
   }
   return normalizeSettings(raw);
+}
+
+// Visual debugger switch, read straight from configuration so
+// tracker handlers (which have no extension context) can gate
+// on it. Default on: it is the main feature.
+function visualDebuggerEnabled(): boolean {
+  return vscode.workspace.getConfiguration("codecelotGraph")
+    .get<boolean>("visualDebugger", true);
+}
+
+// Turning the visual debugger off mid-session: remove armed
+// logpoints and end our frontend browser session so nothing
+// of ours stays in the user's debugger. Their own sessions
+// and breakpoints are never touched.
+function disableVisualDebugger(): void {
+  if (liveSessions.isRunning("frontend")) {
+    liveSessions.stopSide("frontend");
+  }
+  if (browserArmedBreakpoints.length) {
+    vscode.debug.removeBreakpoints(browserArmedBreakpoints);
+    browserArmedBreakpoints = [];
+  }
+  browserArmedNodeIds = new Set();
+  browserHitCooldown.clear();
+  const session = browserDebugSession;
+  browserDebugSession = undefined;
+  if (session) void vscode.debug.stopDebugging(session);
+  postBreakpoints();
 }
 
 // True when the graph is visible somewhere (panel or sidebar).
@@ -1190,6 +1218,15 @@ async function startLiveChosen(
   const runBrowser = async (
     cb: SideCallbacks, mode: "launch" | "attach" = "launch",
   ): Promise<void> => {
+    if (!visualDebuggerEnabled()) {
+      cb.onState(false,
+        "Live browser: the visual debugger is off " +
+        "(Settings → Live run → Visual debugger), so no " +
+        "logpoints were armed and no browser session was " +
+        "started. The backend side is unaffected; graph, " +
+        "probe, and diff still work.");
+      return;
+    }
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) {
       cb.onState(false, "Live browser: no workspace folder is open.");
@@ -1953,15 +1990,23 @@ async function applySetting(
   if (valid.key === "gridOn") {
     await context.workspaceState.update("gridOn", valid.value);
   }
+  if (valid.key === "visualDebugger" && valid.value === false) {
+    disableVisualDebugger();
+  }
   const settings = readSettings(context);
   post({ type: "settingsChanged", settings });
   post({ type: "gridChanged", gridOn: settings.gridOn });
+  if (valid.key === "visualDebugger") postBreakpoints();
 }
 
 // Editor breakpoints mapped onto nodes, pushed to both surfaces.
 // VS Code owns breakpoint UI/state; the graph only visualizes it.
 function postBreakpoints(): void {
   if (!currentIndex) return;
+  if (!visualDebuggerEnabled()) {
+    post({ type: "breakpoints", counts: {} });
+    return;
+  }
   const entries = vscode.debug.breakpoints
     .filter((breakpoint): breakpoint is vscode.SourceBreakpoint =>
       breakpoint instanceof vscode.SourceBreakpoint)
@@ -1981,6 +2026,7 @@ function postBreakpoints(): void {
 // gutter, breakpoints view, and graph badge all follow from the
 // same vscode.debug state; nothing is duplicated here.
 function toggleNodeBreakpoint(nodeId: string): void {
+  if (!visualDebuggerEnabled()) return;
   const node = currentIndex?.nodes.find(
     (candidate) => candidate.id === nodeId);
   const folder = vscode.workspace.workspaceFolders?.[0];
@@ -2006,6 +2052,7 @@ function toggleNodeBreakpoint(nodeId: string): void {
 function handleArmedLogHit(
   session: vscode.DebugSession, nodeId: string,
 ): void {
+  if (!visualDebuggerEnabled()) return;
   const sessionIsOurs = session === browserDebugSession
     || session.name === BROWSER_SESSION_NAME;
   if (!sessionIsOurs || !browserArmedNodeIds.has(nodeId)) return;
@@ -2035,6 +2082,7 @@ function handleArmedLogHit(
 async function handleDebugStopped(
   session: vscode.DebugSession, threadId: number, reason: string,
 ): Promise<void> {
+  if (!visualDebuggerEnabled()) return;
   if (!currentIndex || !graphOpen()) return;
   const index = currentIndex;
   let frames: DapStackFrame[] = [];
@@ -2468,6 +2516,7 @@ export function activate(context: vscode.ExtensionContext): void {
       createDebugAdapterTracker(session) {
         return {
           onDidSendMessage(message: unknown) {
+            if (!visualDebuggerEnabled()) return;
             const logNodeId = parseArmedLogOutput(message);
             if (logNodeId) {
               handleArmedLogHit(session, logNodeId);
@@ -2488,7 +2537,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (session.name === BROWSER_SESSION_NAME) {
         browserDebugSession = session;
       }
-      if (graphOpen()) {
+      if (graphOpen() && visualDebuggerEnabled()) {
         postLiveState(
           `VS Code debug session "${session.name}" started; ` +
           "stopped frames will light on the graph.");
@@ -2540,8 +2589,14 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration("codecelotGraph") && graphOpen()) {
+      if (!event.affectsConfiguration("codecelotGraph")) return;
+      if (!visualDebuggerEnabled()
+        && (browserArmedBreakpoints.length || browserDebugSession)) {
+        disableVisualDebugger();
+      }
+      if (graphOpen()) {
         post({ type: "settingsChanged", settings: readSettings(context) });
+        postBreakpoints();
       }
     }),
     vscode.workspace.onDidSaveTextDocument((document) => {
