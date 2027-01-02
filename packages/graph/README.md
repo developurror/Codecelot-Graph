@@ -13,6 +13,56 @@ Move the cursor in code and the matching node highlights.
 
 Both surfaces show the same graph and stay in sync.
 
+## Setup checklist (read before frontend live)
+
+> **Frontend live needs source maps.** Without them, client
+> breakpoints cannot bind to your `.vue`/`.ts` files and few or
+> no client nodes will light. The extension checks before
+> starting and warns in a toast when the served bundle has no
+> source map, but it cannot create maps for you.
+
+- [ ] **App running first.** Browser live opens a browser
+  against your already-running app; it does not start your
+  dev server or container.
+- [ ] **Source maps, one of:**
+  - Vite **dev server** (usually `http://localhost:5173`):
+    maps are generated automatically, nothing to configure.
+  - **Production bundle served by your backend** (for example
+    a Docker container serving the built frontend on
+    `http://localhost:PORT`, your backend's port): add `build: { sourcemap: true }`
+    to `vite.config`, then **rebuild the app/container**
+    (`docker compose up --build`) so the served bundle carries
+    `sourceMappingURL`. This is the step most setups miss.
+- [ ] **Browser debugger available:**
+  - Chrome / Edge: built into VS Code (js-debug), nothing to
+    install.
+  - Opera / Brave / Chromium: built-in debugger plus the
+    browser installed; set the executable in Settings if it is
+    not on PATH.
+  - Firefox: install the **Debugger for Firefox** extension
+    (`firefox-devtools.vscode-firefox-debug`) — VS Code has no
+    built-in Firefox debugger. Firefox cannot use the CDP
+    attach fallback (Chromium only).
+- [ ] **Settings → Live run:** backend source and frontend
+  source configured (each can be off), browser kind picked,
+  Browser URL matches where the app actually answers, web
+  root is the folder holding `index.html` (e.g. `frontend/`,
+  auto-detected when empty).
+- [ ] **Docker-served frontend:** the container must serve the
+  rebuilt bundle with maps (above); the generated debug config
+  maps the app URL back to the web root (`pathMappings` on
+  Firefox, `pathMapping` on Chromium), so no `launch.json`
+  editing is needed.
+
+| Browser | Frontend source | Requirement |
+| --- | --- | --- |
+| Chrome | Browser debugger | Built into VS Code (js-debug) |
+| Edge | Browser debugger | Built into VS Code (`msedge`) |
+| Opera / Brave / Chromium | Browser debugger | Browser installed; executable setting if off PATH |
+| Firefox | Browser debugger | Debugger for Firefox extension |
+| Any Chromium family | Browser CDP attach | Browser started with `--remote-debugging-port=9222` |
+| Firefox | Browser CDP attach | Not possible: Firefox does not speak CDP |
+
 ## Modes
 
 - **Edition** — logic map: what calls what.
@@ -75,7 +125,7 @@ timeline, hits tagged backend/frontend, a frontend api call
 followed by its backend route reading as one chain. The picker
 button beside Start live overrides for one run: its first entry,
 **Use settings configuration**, shows the configured summary
-(e.g. Backend: Docker sample · Frontend: Browser
+(e.g. Backend: Docker your-service · Frontend: Browser
 localhost:3000); entries below add/restart one side, running
 sides are marked, and each running side has its own Stop entry.
 **Stop** stops all sessions and resets live state. Starting
@@ -150,18 +200,51 @@ points:
   with nothing on 9222) shows an error toast naming the fix,
   while the other side keeps running.
 
-### Frontend walkthrough (sample-app shape)
+  **Production bundle vs dev server.** If your backend serves
+  the built frontend (your-app on `http://localhost:PORT` —
+  whatever port your backend/container publishes, with no
+  Vite dev server involved), the
+  bundle is hashed `/assets/*.js` and client breakpoints only
+  bind when the build emitted source maps. Add
+  `build: { sourcemap: true }` to `vite.config` and rebuild
+  the app/container. Before frontend start the extension
+  fetches the app page and the main bundle and warns in the
+  toast when no `sourceMappingURL` is present, with that fix;
+  it still starts, with honest expectations. The generated
+  Firefox config carries `reAttach: true` and `pathMappings`
+  mapping the app URL (and `/src/`) to the web root folder
+  (your `frontend/` folder, for example); Chromium configs carry the js-debug
+  `pathMapping` equivalent. `pathMappings` is how the adapter
+  knows served bundle frames belong to files under the web
+  root — without it breakpoints stay grey/unbound.
 
-1. Start the app as usual (compose service, or `npm run dev` in
-   `client/` plus the server) and open it once to confirm it
-   answers at `http://localhost:3000`.
+  **Attach to an already-running Firefox (manual alternative).**
+  Launch mode opens a controlled Firefox profile. To debug in
+  your existing Firefox instead: set
+  `devtools.debugger.remote-enabled` and
+  `devtools.chrome.enabled` to `true` in `about:config`, quit
+  Firefox, relaunch with `firefox -start-debugger-server`, and
+  use a `launch.json` config `{ "type": "firefox", "request":
+  "attach", "url": "http://localhost:PORT", "webRoot":
+  "${workspaceFolder}/frontend" }`. The graph tracker lights
+  that session too; arming stays manual there for now.
+
+### Frontend walkthrough
+
+1. Start your app as usual (compose service, or `npm run dev`
+   in your frontend folder plus the server) and open it once
+   to confirm it answers at your Browser URL
+   (`http://localhost:PORT`).
 2. In the graph, **Start live → Browser (frontend)**. Your
    configured browser opens on the app; the toast reports how
    many client nodes are armed and under which web root.
-3. Click around: reload the feed, search, open a post. In
-   **File** scope on `Feed.vue`, `loadFeed` lights with its
-   user-action circle; `api.ts` functions light as requests go
-   out; store actions light when they run.
+3. Click around your app: navigate, submit a form, trigger a
+   fetch. In **File** scope on a view component, its handler
+   lights with its user-action circle; API helper functions
+   light as requests go out; store actions light when they
+   run. (Example: in a feed-style app, reloading the feed
+   lights the view's load handler, then the API helper, then
+   the server route.)
 4. Switch to **Debug** and scrub the timeline slider: each
    frontend hit is an event with tracked locals, same as server
    hits. Shift-click two nodes to filter to their chain.

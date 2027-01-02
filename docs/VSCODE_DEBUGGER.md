@@ -76,7 +76,7 @@ complement, not duplicate.
   user's own breakpoints, steps, and exceptions stay paused.
   Stop (or closing the browser) removes exactly the breakpoints
   we added. `webRoot` must be the folder the dev server serves
-  from (`client/` in sample-app); it is auto-detected from
+  from (your frontend folder, e.g. `frontend/`); auto-detected from
   `vite.config.*`/`index.html` or set explicitly, because a
   wrong webRoot maps frames outside the workspace and nothing
   lights. Frames js-debug cannot map back arrive as served URLs
@@ -92,6 +92,20 @@ complement, not duplicate.
   source maps. This covers forks without a working chrome
   debug type and browsers already running, at the cost of
   owning pause/resume ourselves.
+
+Generated configs: Firefox gets `reAttach: true` plus
+`pathMappings` (app URL and `/src/` → web root and
+webRoot/src); Chromium gets js-debug `pathMapping`
+(`"/"` and `"/src"` → same folders), which js-debug supports
+in its config defaults. Production bundles served by a
+backend (hashed `/assets/*.js` on your backend port) need
+`build: { sourcemap: true }` in vite.config plus a rebuild,
+or breakpoints cannot bind; a cached preflight fetch of the
+app HTML and bundle tail warns with that fix before frontend
+start and still starts. Attach-to-running-Firefox
+(about:config remote flags + `-start-debugger-server` +
+`request: "attach"`) works through the tracker manually;
+automatic arming there is future work.
 
 Limits: no headless Chrome in the build environment, so the
 browser paths are unit-tested (config, web root, Vite matching,

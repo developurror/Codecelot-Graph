@@ -5,9 +5,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { indexFiles } from "../../shared/src/indexer.ts";
 import {
-  buildBrowserDebugConfig, clientArmableNodes, detectWebRoot,
-  pickBrowserTarget, shouldAutoContinue, userActionNodesFor,
-  viteScriptMatchesFile,
+  assessSourceMaps, buildBrowserDebugConfig, clientArmableNodes,
+  detectWebRoot, firefoxPathMappings, frontendScriptUrls,
+  pickBrowserTarget, pickMainBundle, shouldAutoContinue,
+  userActionNodesFor, viteScriptMatchesFile,
 } from "../../shared/src/browserLive.ts";
 import { stackFrameNodes } from "../../shared/src/vscodeDebug.ts";
 import { normalizeSettings, validateSetting } from
@@ -227,4 +228,55 @@ test("browser kind configs: chromium family and firefox", () => {
   assert.equal(validateSetting("liveBrowserKind", "safari"), undefined);
   assert.equal(normalizeSettings({ liveBrowserKind: "opera" })
     .liveBrowserKind, "opera");
+});
+
+test("firefox config carries reAttach and pathMappings", () => {
+  const config = buildBrowserDebugConfig({
+    url: "http://localhost:3000/", webRoot: "/ws/client",
+    kind: "firefox",
+  });
+  assert.equal(config.reAttach, true);
+  assert.deepEqual(config.pathMappings, [
+    { url: "http://localhost:3000/", path: "/ws/client/" },
+    { url: "http://localhost:3000/src/", path: "/ws/client/src/" },
+  ]);
+  assert.deepEqual(
+    firefoxPathMappings("http://localhost:5173", "/ws/client/"),
+    [
+      { url: "http://localhost:5173/", path: "/ws/client/" },
+      { url: "http://localhost:5173/src/", path: "/ws/client/src/" },
+    ]);
+  const chrome = buildBrowserDebugConfig({
+    url: "http://localhost:3000", webRoot: "/ws/client",
+  });
+  assert.deepEqual(chrome.pathMapping, {
+    "/": "/ws/client", "/src": "/ws/client/src",
+  });
+  assert.equal(chrome.reAttach, undefined);
+});
+
+test("source-map preflight judges production bundles", () => {
+  const prodHtml = '<script type="module" crossorigin ' +
+    'src="/assets/index-a1b2c3.js"></script>';
+  const scripts = frontendScriptUrls(
+    prodHtml, "http://localhost:3000/");
+  assert.deepEqual(scripts,
+    ["http://localhost:3000/assets/index-a1b2c3.js"]);
+  assert.equal(pickMainBundle(scripts), scripts[0]);
+  const unmapped = assessSourceMaps(
+    prodHtml, "http://localhost:3000/", "console.log(1)");
+  assert.equal(unmapped.status, "unmapped");
+  assert.match(unmapped.warning ?? "", /sourcemap: true/);
+  assert.match(unmapped.warning ?? "", /rebuild/);
+  const mapped = assessSourceMaps(
+    prodHtml, "http://localhost:3000/",
+    "x();\n//# sourceMappingURL=index-a1b2c3.js.map");
+  assert.equal(mapped.status, "mapped");
+  assert.equal(mapped.warning, undefined);
+  const devHtml = '<script type="module" src="/@vite/client">' +
+    '</script><script type="module" src="/src/main.ts"></script>';
+  assert.equal(assessSourceMaps(
+    devHtml, "http://localhost:5173/").status, "dev");
+  assert.equal(assessSourceMaps(
+    "<html></html>", "http://localhost:3000/").status, "unknown");
 });
