@@ -145,7 +145,8 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
           onChange={(event) => onUpdate("liveFrontendSource", event.target.value)}
         >
           <option value="off">Off</option>
-          <option value="browser">Browser debugger (VS Code)</option>
+          <option value="browser">Browser debugger (VS Code, launches browser)</option>
+          <option value="browserAttach">Browser attach (running instance)</option>
           <option value="browserCdp">Browser CDP attach (Chromium only)</option>
         </select>
       </Row>
@@ -184,6 +185,29 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
       </Row>
       <Row label="Browser web root" description="Folder holding index.html (e.g. client); generated pathMappings point the app URL here. Empty auto-detects">
         {text("liveBrowserWebRoot", "client")}
+      </Row>
+      <Row
+        label="Browser attach port"
+        description="Debugger port of the running browser: 6000 for Firefox (firefox -start-debugger-server); Chromium attach uses 9222 unless changed"
+      >
+        <input
+          type="number"
+          className="settings-input"
+          defaultValue={settings.liveBrowserAttachPort}
+          key={settings.liveBrowserAttachPort}
+          min={1}
+          max={65535}
+          onBlur={(event) => {
+            const next = Number(event.target.value);
+            if (Number.isFinite(next)
+              && next !== settings.liveBrowserAttachPort) {
+              onUpdate("liveBrowserAttachPort", next);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.currentTarget.blur();
+          }}
+        />
       </Row>
       <Row label="Browser CDP URL" description="Chromium-only remote debugging address for the CDP fallback">
         {text("liveBrowserCdpUrl", "http://127.0.0.1:9222")}

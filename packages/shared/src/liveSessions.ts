@@ -10,7 +10,8 @@ export const LIVE_SIDES: LiveSide[] = ["backend", "frontend"];
 // Which side a picker choice belongs to. Backend choices are the
 // Node inspector routes; browser choices are the frontend.
 export function liveSideForChoice(kind: string): LiveSide {
-  return kind === "browser" || kind === "browserCdp"
+  return kind === "browser" || kind === "browserAttach"
+    || kind === "browserCdp"
     ? "frontend" : "backend";
 }
 

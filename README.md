@@ -59,6 +59,8 @@ Codecelot Graph is a VS Code extension (also works in VS Code forks). It shows y
 | Edge | Browser debugger | Built into VS Code (`msedge`) |
 | Opera / Brave / Chromium | Browser debugger | Browser installed; executable setting if off PATH |
 | Firefox | Browser debugger | Debugger for Firefox extension |
+| Firefox | Browser attach (running instance) | Debugger for Firefox extension + one-time `about:config` flags, Firefox relaunched with `firefox -start-debugger-server` (port 6000) |
+| Any Chromium family | Browser attach (running instance) | Browser started with `--remote-debugging-port=9222` |
 | Any Chromium family | Browser CDP attach | Browser started with `--remote-debugging-port=9222` |
 | Firefox | Browser CDP attach | Not possible: Firefox does not speak CDP |
 
@@ -77,6 +79,27 @@ still fails: check no other process holds port 6000, set
 path, or install the non-snap Firefox build (Mozilla apt
 repository / tarball) and point the setting at it. The
 backend side keeps running either way.
+
+**Convenient alternative: attach to your running Firefox.**
+Single-instance browsers (snap Firefox especially) collide
+with launch mode when your browser is already open. Pick
+**Frontend source: Browser attach (running instance)** in
+Settings instead: one-time, set
+`devtools.debugger.remote-enabled` and
+`devtools.chrome.enabled` to `true` in `about:config`, quit
+Firefox, relaunch with `firefox -start-debugger-server`
+(the snap build takes the same command), open your app at
+`http://localhost:PORT`, then Start live. The graph attaches
+to that window (debugger port 6000,
+`codecelotGraph.liveBrowserAttachPort`); Stop detaches only
+and Firefox keeps running. Chromium-family attach works the
+same way against `--remote-debugging-port=9222`.
+
+**Docker already running?** If your compose service is
+already up with the inspector published on 9229, the Docker
+starting point attaches to it instead of failing on the port
+collision, and Stop detaches only — the container keeps
+running.
 
 ## Layout
 

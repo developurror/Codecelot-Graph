@@ -10,7 +10,7 @@ export interface GraphSettings {
   // side together; the picker stays a one-run override.
   liveBackendSource:
     "auto" | "compose" | "package" | "command" | "attach" | "off";
-  liveFrontendSource: "off" | "browser" | "browserCdp";
+  liveFrontendSource: "off" | "browser" | "browserAttach" | "browserCdp";
   liveComposeFile: string;
   liveComposeService: string;
   livePackageScript: string;
@@ -23,6 +23,9 @@ export interface GraphSettings {
   liveBrowserDebugType: string;
   liveBrowserWebRoot: string;
   liveBrowserCdpUrl: string;
+  // Debugger port for Browser attach (running instance):
+  // 6000 is Firefox; Chromium attach uses 9222 unless changed.
+  liveBrowserAttachPort: number;
   probeTimeoutMs: number;
   mockDefaultView: "form" | "json";
 }
@@ -44,6 +47,7 @@ export const DEFAULT_SETTINGS: GraphSettings = {
   liveBrowserDebugType: "chrome",
   liveBrowserWebRoot: "",
   liveBrowserCdpUrl: "http://127.0.0.1:9222",
+  liveBrowserAttachPort: 6000,
   probeTimeoutMs: 5000,
   mockDefaultView: "form",
 };
@@ -78,11 +82,16 @@ export function validateSetting(
       return ["chrome", "edge", "opera", "brave", "chromium", "firefox"]
         .includes(value as string) ? { key, value } as never : undefined;
     case "liveFrontendSource":
-      return ["off", "browser", "browserCdp"].includes(value as string)
+      return ["off", "browser", "browserAttach", "browserCdp"].includes(value as string)
         ? { key, value } as never : undefined;
     case "mockDefaultView":
       return value === "form" || value === "json"
         ? { key, value } : undefined;
+    case "liveBrowserAttachPort": {
+      if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+      const clamped = Math.min(65535, Math.max(1, Math.round(value)));
+      return { key, value: clamped };
+    }
     case "probeTimeoutMs": {
       if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
       const clamped = Math.min(
