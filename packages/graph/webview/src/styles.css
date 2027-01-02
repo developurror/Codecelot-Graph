@@ -2370,3 +2370,53 @@ textarea:focus,
   padding: 8px;
   color: var(--vscode-descriptionForeground, #9d9d9d);
 }
+
+/* Zoom/fit overlay inside the graph viewport (Jan 2), like the
+   standalone version: frees the toolbar row. It lives in the
+   viewport, so the side panel is never covered. */
+.zoom-overlay {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 6;
+  max-width: calc(100% - 20px);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding: 3px;
+  border: 1px solid var(--vscode-panel-border, #444);
+  border-radius: 6px;
+  background: color-mix(
+    in srgb,
+    var(--vscode-editor-background, #1e1e1e) 88%,
+    transparent);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+  cursor: default;
+}
+.zoom-overlay .icon-button {
+  padding: 5px 7px;
+}
+.zoom-fit {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+/* State legend in the bottom info bar with counts/help (Jan 2). */
+.footer .state-legend {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.footer .legend-dot:first-child {
+  margin-left: 0;
+}
+@media (max-width: 520px) {
+  .zoom-overlay {
+    top: 6px;
+    right: 6px;
+    max-width: calc(100% - 12px);
+  }
+  .zoom-label {
+    min-width: 36px;
+  }
+}

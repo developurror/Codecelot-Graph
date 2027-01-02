@@ -1315,14 +1315,6 @@ export default function App() {
             <span className="codicon codicon-discard" aria-hidden="true" /> Reset layout
           </button>
         )}
-        {(mode === "debug" || liveRunning) && (
-          <span className="state-legend" title="Node state colours">
-            <span className="legend-dot legend-live" /> live hit
-            <span className="legend-dot legend-selected" /> selected
-            <span className="legend-dot legend-error" /> error
-            <span className="legend-dot legend-off" /> live off
-          </span>
-        )}
         {outsideLit.count > 0 && (
           <span
             className="outside-lit-chip"
@@ -1333,35 +1325,6 @@ export default function App() {
             {outsideLit.latest ? `: ${outsideLit.latest.name}` : ""}
           </span>
         )}
-        <span className="header-spacer" />
-        <div className="zoom-controls">
-          <button className="icon-button" title="Zoom out" aria-label="Zoom out" onClick={() => changeZoom(0.85)}>
-            <span className="codicon codicon-zoom-out" aria-hidden="true" />
-          </button>
-          <span className="zoom-label">{Math.round(zoom * 100)}%</span>
-          <button className="icon-button" title="Zoom in" aria-label="Zoom in" onClick={() => changeZoom(1.18)}>
-            <span className="codicon codicon-zoom-in" aria-hidden="true" />
-          </button>
-          <button
-            className="icon-button"
-            title="Fit view"
-            aria-label="Fit view"
-            onClick={fitView}
-          >
-            <span className="codicon codicon-screen-full" aria-hidden="true" />
-          </button>
-          <button
-            className="icon-button"
-            title="Reset pan and zoom"
-            aria-label="Reset pan and zoom"
-            onClick={() => {
-              setPan({ x: 0, y: 0 });
-              setZoom(1);
-            }}
-          >
-            <span className="codicon codicon-screen-normal" aria-hidden="true" />
-          </button>
-        </div>
       </div>
       </>)}
 
@@ -1388,6 +1351,39 @@ export default function App() {
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
         >
+          <div
+            className="zoom-controls zoom-overlay"
+            role="group"
+            aria-label="Graph view controls"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <button className="icon-button" title="Zoom out" aria-label="Zoom out" onClick={() => changeZoom(0.85)}>
+              <span className="codicon codicon-zoom-out" aria-hidden="true" />
+            </button>
+            <span className="zoom-label" aria-live="polite" title="Current zoom">{Math.round(zoom * 100)}%</span>
+            <button className="icon-button" title="Zoom in" aria-label="Zoom in" onClick={() => changeZoom(1.18)}>
+              <span className="codicon codicon-zoom-in" aria-hidden="true" />
+            </button>
+            <button
+              className="toolbar-button zoom-fit"
+              title="Fit the whole graph in the view"
+              aria-label="Fit view"
+              onClick={fitView}
+            >
+              <span className="codicon codicon-screen-full" aria-hidden="true" /> Fit view
+            </button>
+            <button
+              className="icon-button"
+              title="Reset pan and zoom"
+              aria-label="Reset pan and zoom"
+              onClick={() => {
+                setPan({ x: 0, y: 0 });
+                setZoom(1);
+              }}
+            >
+              <span className="codicon codicon-screen-normal" aria-hidden="true" />
+            </button>
+          </div>
           {!index || !view ? (
             <div className="empty-state">Waiting for index…</div>
           ) : view.nodes.length === 0 ? (
@@ -1686,6 +1682,14 @@ export default function App() {
           </>
         ) : (
           <span>No index yet</span>
+        )}
+        {!settingsOpen && (mode === "debug" || liveRunning) && (
+          <span className="state-legend" title="Node state colours">
+            <span className="legend-dot legend-live" /> live hit
+            <span className="legend-dot legend-selected" /> selected
+            <span className="legend-dot legend-error" /> error
+            <span className="legend-dot legend-off" /> live off
+          </span>
         )}
         {isDemo && <span className="badge" title="Preview data, not a real index">demo data</span>}
         <span className="header-spacer" />
