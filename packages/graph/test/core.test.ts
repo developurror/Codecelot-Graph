@@ -708,7 +708,10 @@ test("attach to a dead inspector reports plain instructions", async () => {
 // --- Scopes and hierarchy layout ---
 
 import { breadcrumbs, buildScopeView, scopeKey } from "../../shared/src/scope.ts";
-import { GRID_SIZE, depthsById, layoutHierarchy, snapToGrid } from "../../shared/src/layout.ts";
+import {
+  GRID_SIZE, NODE_MAX_WIDTH, NODE_WIDTH, cardWidthFor,
+  depthsById, layoutHierarchy, snapToGrid,
+} from "../../shared/src/layout.ts";
 import type { GraphIndex } from "../../shared/src/types.ts";
 
 const scopeIndex: GraphIndex = {
@@ -812,4 +815,33 @@ test("snapToGrid rounds to the dotted grid spacing", () => {
   assert.equal(snapToGrid(12), 22);
   assert.equal(snapToGrid(100), 110);
   assert.equal(snapToGrid(-30), -22);
+});
+
+test("card width grows for title room, capped, external fixed", () => {
+  assert.equal(cardWidthFor({ name: "dismiss", kind: "method" }),
+    NODE_WIDTH);
+  const wide = cardWidthFor({
+    name: "onDeletedNotification", kind: "method", entryPoint: true,
+  });
+  assert.ok(wide > NODE_WIDTH && wide <= NODE_MAX_WIDTH);
+  assert.equal(cardWidthFor({
+    name: "x".repeat(200), kind: "function",
+  }), NODE_MAX_WIDTH);
+  assert.equal(cardWidthFor({
+    name: "User action", kind: "external", entryPoint: true,
+  }), NODE_WIDTH);
+});
+
+test("layout spaces variable card widths without overlap", () => {
+  const nodes = [
+    { id: "a", name: "a", entryPoint: true, width: 340 },
+    { id: "b", name: "b", entryPoint: true, width: 236 },
+  ];
+  const layout = layoutHierarchy(nodes, []);
+  const a = layout.placed.find((placed) => placed.node.id === "a");
+  const b = layout.placed.find((placed) => placed.node.id === "b");
+  assert.ok(a && b);
+  assert.equal(a.width, 340);
+  assert.ok(b.x >= a.x + a.width);
+  assert.ok(layout.width >= b.x + b.width);
 });

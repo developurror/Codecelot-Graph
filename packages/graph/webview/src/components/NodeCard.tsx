@@ -14,6 +14,7 @@ interface Props {
   node: GraphNode | undefined;
   x: number;
   y: number;
+  width?: number;
   mode: GraphMode;
   calleeNames: string[];
   run: NodeRunResult | undefined;
@@ -77,7 +78,10 @@ export function NodeCard(props: Props) {
   return (
     <div
       className={classes}
-      style={{ left: props.x, top: props.y, width: NODE_WIDTH, height: NODE_HEIGHT }}
+      style={{
+        left: props.x, top: props.y,
+        width: props.width ?? NODE_WIDTH, height: NODE_HEIGHT,
+      }}
       title={`${display.name} — ${display.subtitle}${
         display.drill ? " · click to open" : ""} · drag to move`}
       onPointerDown={(event) => props.onDragStart(display, event)}

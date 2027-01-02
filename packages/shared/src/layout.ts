@@ -5,6 +5,26 @@
 
 export const NODE_WIDTH = 236;
 export const NODE_HEIGHT = 148;
+export const NODE_MAX_WIDTH = 380;
+
+// Responsive card width: enough room for the title on one
+// line beside its icon, badges, and kind label, so names
+// like onDeleted/dismiss never squash onto two lines.
+// Estimated from character count (14px semibold title);
+// ellipsis in CSS remains only for extreme names past the cap.
+export function cardWidthFor(options: {
+  name: string;
+  kind: string;
+  entryPoint?: boolean;
+}): number {
+  if (options.kind === "external") return NODE_WIDTH;
+  const title = options.name.length * 8.4;
+  const chrome = 24 /* padding */ + 22 /* icon+gaps */
+    + options.kind.length * 6.2 + 22 /* kind pill */
+    + (options.entryPoint ? 52 : 0);
+  return Math.min(NODE_MAX_WIDTH,
+    Math.max(NODE_WIDTH, Math.ceil(title + chrome)));
+}
 // Dotted canvas grid spacing; dragged nodes snap to it when shown.
 export const GRID_SIZE = 22;
 
@@ -24,6 +44,8 @@ export interface LayoutNode {
   id: string;
   name: string;
   entryPoint: boolean;
+  // Responsive card width; defaults to NODE_WIDTH.
+  width?: number;
 }
 
 export interface LayoutWire {
@@ -36,6 +58,7 @@ export interface Placed<T extends LayoutNode> {
   x: number;
   y: number;
   depth: number;
+  width: number;
 }
 
 export interface Layout<T extends LayoutNode> {
@@ -140,21 +163,26 @@ export function layoutHierarchy<T extends LayoutNode>(
     }
   }
 
-  // Centre narrower rows under the widest row.
-  const rowWidth = (count: number) =>
-    count * NODE_WIDTH + Math.max(count - 1, 0) * GAP_X;
-  const widest = Math.max(0, ...sortedRows.map(([, row]) => rowWidth(row.length)));
+  // Centre narrower rows under the widest row. Cards carry
+  // responsive widths, so rows sum real widths plus gaps.
+  const widthOf = (node: T) => node.width ?? NODE_WIDTH;
+  const rowWidth = (row: T[]) =>
+    row.reduce((sum, node) => sum + widthOf(node), 0)
+    + Math.max(row.length - 1, 0) * GAP_X;
+  const widest = Math.max(0, ...sortedRows.map(([, row]) => rowWidth(row)));
   const placed: Placed<T>[] = [];
   for (const [rowDepth, row] of sortedRows) {
-    const offset = PADDING + (widest - rowWidth(row.length)) / 2;
-    row.forEach((node, i) => {
+    let x = PADDING + (widest - rowWidth(row)) / 2;
+    for (const node of row) {
       placed.push({
         node,
-        x: offset + i * (NODE_WIDTH + GAP_X),
+        x,
         y: PADDING + rowDepth * (NODE_HEIGHT + GAP_Y),
         depth: rowDepth,
+        width: widthOf(node),
       });
-    });
+      x += widthOf(node) + GAP_X;
+    }
   }
   const maxDepth = sortedRows.length === 0
     ? 0
