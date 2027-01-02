@@ -2254,3 +2254,119 @@ textarea:focus,
 .node-error-text {
   animation: status-flash var(--highlight-ms, 600ms) ease-out;
 }
+
+/* --- Jan 2 round: group flash, toggle toolbar, nav split,
+   global search. --- */
+
+/* Lit beats selected: a selected group card (client at App
+   scope) must still flash green on member hits. Higher
+   specificity than .node-selected's infinite amber ring. */
+.node.node-lit {
+  border-color: var(--cc-green);
+  box-shadow: 0 0 0 2px var(--cc-green),
+    0 0 18px color-mix(in srgb, var(--cc-green) 55%, transparent);
+  animation: node-enter 180ms ease-out,
+    flash-green var(--highlight-ms, 600ms) ease-out 1;
+}
+.node.node-lit .node-head {
+  background: color-mix(in srgb, var(--cc-green) 14%, transparent);
+}
+
+/* Flash overlay, keyed by hit sequence in NodeCard: remounts on
+   every new hit inside the card, so group cards pulse again
+   even when the lit class stayed on through a reload burst.
+   This was the client-group dud: class on, animation long over,
+   nothing visibly happening while hits piled into the timeline. */
+.node-flash {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--cc-green) 26%, transparent);
+  animation: node-flash-fade var(--highlight-ms, 600ms) ease-out 1;
+}
+@keyframes node-flash-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+.node-external .node-flash {
+  border-radius: 50%;
+}
+
+/* Navigation row: scope levels left, breadcrumb history right,
+   separated and labelled so they read as two functions. */
+.scope-bar .breadcrumbs {
+  margin-left: auto;
+  padding-left: 12px;
+  border-left: 1px solid var(--cc-border, var(--vscode-panel-border, #3c3c3c));
+}
+.breadcrumb-label {
+  display: inline-flex;
+  align-items: center;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  margin-right: 2px;
+}
+
+/* Global search beside the filter, results dropdown below. */
+.global-search {
+  position: relative;
+}
+.global-search-results {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 40;
+  min-width: 340px;
+  max-width: min(520px, 90vw);
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--cc-border, var(--vscode-panel-border, #3c3c3c));
+  border-radius: 8px;
+  background: var(--vscode-editorWidget-background, #252526);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.global-search-result {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vscode-editor-foreground, #cccccc);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.global-search-active {
+  background: var(--vscode-list-activeSelectionBackground, #04395e);
+  color: var(--vscode-list-activeSelectionForeground, #ffffff);
+}
+.global-search-kind {
+  flex: none;
+  min-width: 52px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--cc-accent, #82b4e0);
+}
+.global-search-label {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.global-search-detail {
+  margin-left: auto;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.global-search-empty {
+  padding: 8px;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+}

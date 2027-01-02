@@ -29,6 +29,13 @@ interface Props {
   selected: boolean;
   highlighted: boolean;
   lit: boolean;
+  // Latest hit sequence inside this card; keys the flash overlay
+  // so a group re-pulses on every member hit, even while the lit
+  // class never leaves during a burst.
+  litSeq?: number;
+  // Live hits inside this card this session (durable feedback
+  // after the flash itself has expired).
+  memberHitCount?: number;
   // Debug mode with live monitoring off: muted 4th state.
   liveInactive?: boolean;
   // A member lit up while this card stands for many nodes.
@@ -102,6 +109,13 @@ export function NodeCard(props: Props) {
         props.onFocus(display);
       }}
     >
+      {props.lit && (
+        <span
+          key={props.litSeq ?? 0}
+          className="node-flash"
+          aria-hidden="true"
+        />
+      )}
       {isExternal ? (
         <ExternalBody {...props} />
       ) : (
@@ -232,7 +246,7 @@ function ExternalBody({ display, calleeNames, liveBadge }: Props) {
 }
 
 // Group/file card: member counts, side effects, diff aggregate.
-function GroupBody({ display, mode, changedCount, changedFileCount, lit, liveBadge }: Props) {
+function GroupBody({ display, mode, changedCount, changedFileCount, lit, liveBadge, memberHitCount }: Props) {
   return (
     <>
       <div className="node-line node-muted">
@@ -244,7 +258,9 @@ function GroupBody({ display, mode, changedCount, changedFileCount, lit, liveBad
               : "unchanged inside"
           : lit || liveBadge
             ? "running inside…"
-            : display.edge
+            : (memberHitCount ?? 0) > 0
+              ? `${memberHitCount} live hit(s) inside this session`
+              : display.edge
               ? "outside this scope · click to open"
               : "click to open"}
       </div>

@@ -36,9 +36,12 @@ import {
   layoutHierarchy, snapToGrid, wirePath,
 } from "./layout";
 import {
-  enqueueLitEntries, litNodeIdSet, liveSideStatus, liveVisualReset,
-  pruneLitEntries, type LitEntry,
+  enqueueLitEntries, litDisplayState, litNodeIdSet, liveSideStatus,
+  liveVisualReset, pruneLitEntries, type LitEntry,
 } from "../../../shared/src/liveSessions";
+import {
+  searchIndex, type SearchResult,
+} from "../../../shared/src/search";
 import { clampHighlightDurationMs } from "../../../shared/src/settings";
 import { getVsCodeApi, postToHost } from "./vscode";
 
@@ -73,6 +76,10 @@ export default function App() {
   const highlightMillis = clampHighlightDurationMs(
     settings.highlightDurationMs);
   const [search, setSearch] = useState("");
+  // Global search: whole-project jump-to, beside the filter.
+  const [globalQuery, setGlobalQuery] = useState("");
+  const [globalOpen, setGlobalOpen] = useState(false);
+  const [globalActive, setGlobalActive] = useState(0);
   const [hideFiltered, setHideFiltered] = useState(true);
   const [gridOn, setGridOn] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -590,6 +597,31 @@ export default function App() {
     if (next === "diff" && !isDemo) postToHost({ type: "requestDiff" });
   };
 
+  // Jump from a global-search result: open the file scope that
+  // contains the node, select it, reveal it in the editor. File
+  // results open their file scope. Filter/focus clear so the
+  // target is never hidden by the current view state.
+  const jumpToResult = (result: SearchResult) => {
+    setGlobalOpen(false);
+    setGlobalQuery("");
+    setSearch("");
+    setFocusId(null);
+    setSettingsOpen(false);
+    changeScope({ level: "file", path: result.file });
+    if (result.nodeId) {
+      setSelectedId(result.nodeId);
+      setSelectedDisplayId(result.nodeId);
+      setHighlightedId(result.nodeId);
+      if (!isDemo) postToHost({ type: "revealNode", nodeId: result.nodeId });
+    } else {
+      setSelectedId(null);
+      setSelectedDisplayId(null);
+    }
+  };
+  const globalResults = useMemo(
+    () => (index ? searchIndex(index, globalQuery) : []),
+    [index, globalQuery]);
+
   const runProbe = (nodeId: string, inputs: Record<string, string>) => {
     if (isDemo) {
       window.setTimeout(() => applyProbeResult(demoProbeResult(nodeId)), 150);
@@ -859,6 +891,11 @@ export default function App() {
     if (scrubLitId) ids.add(scrubLitId);
     return ids;
   }, [litEntries, scrubLitId]);
+  // Per-card lit state with latest hit sequence, so group cards
+  // re-pulse on every member hit in every mode (Edition too).
+  const litDisplays = useMemo(
+    () => litDisplayState(visibleNodes, litEntries, Date.now(), scrubLitId),
+    [visibleNodes, litEntries, scrubLitId]);
   // Hits outside the current scope still need feedback: count
   // them and name the latest, instead of flashing nowhere.
   const outsideLit = useMemo(() => {
@@ -918,57 +955,47 @@ export default function App() {
           {/* No logo/title here: the VS Code host bar above
               already reads "Codecelot: Graph" and the activity
               icon is the ocelot logo. Custom logo/title in that
-              host bar is not an extension API. */}
+              host bar is not an extension API. One Start/Stop
+              toggle on the left (Settings owns the starting
+              point; the picker lives in the command palette),
+              live indicators on the right. */}
+          <button
+            className={liveRunning
+              ? "live-button live-button-stop" : "live-button"}
+            title={liveRunning
+              ? `Stop live (${[
+                  liveSessions.backend.running ? "backend" : "",
+                  liveSessions.frontend.running ? "frontend" : "",
+                ].filter(Boolean).join(" + ") || "running"}) and reset live state`
+              : "Start live with the Settings configuration (backend + frontend together)"}
+            aria-pressed={liveRunning}
+            onClick={() => (liveRunning ? stopLive() : startLive("configured"))}
+          >
+            <span
+              className={`codicon ${liveRunning
+                ? "codicon-debug-stop" : "codicon-debug-start"}`}
+              aria-hidden="true"
+            />{" "}
+            {liveRunning ? "Stop" : "Start"}
+          </button>
           <span className="header-spacer" />
           <span className="live-status" aria-label="Live connection status">
-          {(["backend", "frontend"] as const).map((side) => {
-            const status = liveSideStatus(side, liveSessions[side]);
-            return (
-              <span
-                key={side}
-                className={`live-status-pill live-status-${status.tone}`}
-                title={liveSessions[side].note || status.label}
-              >
-                {status.tone === "live" ? "●"
-                  : status.tone === "warn" ? "◐"
-                  : status.tone === "error" ? "✖" : "○"}{" "}
-                {status.label}
-              </span>
-            );
-          })}
-        </span>
-        <button
-          className={liveRunning ? "live-button live-button-running" : "live-button"}
-          title={liveRunning
-            ? "Start configured sides / add the other side (backend and frontend can run together)"
-            : "Start live with the Settings configuration (backend + frontend together)"}
-          onClick={() => startLive("configured")}
-        >
-          <span className="codicon codicon-debug-start" aria-hidden="true" />{" "}
-          Start live
-          {(liveSessions.backend.running || liveSessions.frontend.running) && (
-            <span className="live-sides">
-              {liveSessions.backend.running ? " backend" : ""}
-              {liveSessions.frontend.running ? " frontend" : ""}
-            </span>
-          )}
-        </button>
-        <button
-          className="live-button"
-          title="Pick a starting point for one run (override)"
-          aria-label="Pick live starting point"
-          onClick={() => startLive("picker")}
-        >
-          <span className="codicon codicon-list-selection" aria-hidden="true" />
-        </button>
-        <button
-          className="live-button live-button-stop"
-          title="Stop all live sessions and reset live state"
-          onClick={stopLive}
-        >
-          <span className="codicon codicon-debug-stop" aria-hidden="true" />{" "}
-          Stop
-        </button>
+            {(["backend", "frontend"] as const).map((side) => {
+              const status = liveSideStatus(side, liveSessions[side]);
+              return (
+                <span
+                  key={side}
+                  className={`live-status-pill live-status-${status.tone}`}
+                  title={liveSessions[side].note || status.label}
+                >
+                  {status.tone === "live" ? "●"
+                    : status.tone === "warn" ? "◐"
+                    : status.tone === "error" ? "✖" : "○"}{" "}
+                  {status.label}
+                </span>
+              );
+            })}
+          </span>
         </div>
         <div className="header-tabs">
         <nav className="mode-buttons" aria-label="Graph mode">
@@ -1017,7 +1044,11 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <nav className="breadcrumbs" aria-label="Scope breadcrumb">
+        <span className="header-spacer" />
+        <nav className="breadcrumbs" aria-label="Scope breadcrumb history">
+          <span className="breadcrumb-label" title="Where you are in the scope hierarchy">
+            <span className="codicon codicon-history" aria-hidden="true" />
+          </span>
           {index && breadcrumbs(index, scope).map((crumb, i, trail) => (
             <span key={`${crumb.label}-${i}`}>
               {i > 0 && <span className="breadcrumb-sep">›</span>}
@@ -1052,6 +1083,82 @@ export default function App() {
             </button>
           )}
         </label>
+        <div className="global-search">
+          <label
+            className="search-box"
+            title="Search the whole project: file, function, variable, event. Enter jumps to it in the graph."
+          >
+            <span className="codicon codicon-search" aria-hidden="true" />
+            <input
+              type="text"
+              value={globalQuery}
+              placeholder="Search project…"
+              aria-label="Search project"
+              onChange={(event) => {
+                setGlobalQuery(event.target.value);
+                setGlobalActive(0);
+                setGlobalOpen(true);
+              }}
+              onFocus={() => setGlobalOpen(true)}
+              onBlur={() => {
+                // Delay so a result click lands before closing.
+                window.setTimeout(() => setGlobalOpen(false), 150);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  setGlobalOpen(true);
+                  setGlobalActive((at) => Math.min(
+                    at + 1, Math.max(0, globalResults.length - 1)));
+                } else if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setGlobalActive((at) => Math.max(0, at - 1));
+                } else if (event.key === "Enter") {
+                  const result = globalResults[globalActive]
+                    ?? globalResults[0];
+                  if (result) jumpToResult(result);
+                } else if (event.key === "Escape") {
+                  setGlobalOpen(false);
+                  setGlobalQuery("");
+                }
+              }}
+            />
+            {globalQuery && (
+              <button
+                className="icon-button"
+                title="Clear search"
+                aria-label="Clear search"
+                onClick={() => { setGlobalQuery(""); setGlobalOpen(false); }}
+              >
+                <span className="codicon codicon-close" aria-hidden="true" />
+              </button>
+            )}
+          </label>
+          {globalOpen && globalQuery.trim() !== "" && (
+            <div className="global-search-results" role="listbox">
+              {globalResults.length === 0 ? (
+                <div className="global-search-empty">
+                  No file, function, or variable matches.
+                </div>
+              ) : globalResults.map((result, at) => (
+                <button
+                  key={result.key}
+                  role="option"
+                  aria-selected={at === globalActive}
+                  className={at === globalActive
+                    ? "global-search-result global-search-active"
+                    : "global-search-result"}
+                  onMouseEnter={() => setGlobalActive(at)}
+                  onClick={() => jumpToResult(result)}
+                >
+                  <span className="global-search-kind">{result.kind}</span>
+                  <span className="global-search-label">{result.label}</span>
+                  <span className="global-search-detail">{result.detail}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
         <button
           className={hideFiltered ? "toolbar-button toolbar-button-active" : "toolbar-button"}
           title={hideFiltered
@@ -1096,7 +1203,7 @@ export default function App() {
             <span className="codicon codicon-discard" aria-hidden="true" /> Reset layout
           </button>
         )}
-        {mode === "debug" && (
+        {(mode === "debug" || liveRunning) && (
           <span className="state-legend" title="Node state colours">
             <span className="legend-dot legend-live" /> live hit
             <span className="legend-dot legend-selected" /> selected
@@ -1265,8 +1372,8 @@ export default function App() {
                 const realNode = display.realNodeId
                   ? nodeById.get(display.realNodeId)
                   : undefined;
-                const litInside = display.memberIds
-                  .some((id) => litIds.has(id));
+                const litState = litDisplays.get(display.id);
+                const litInside = litState?.lit ?? false;
                 return (
                   <NodeCard
                     key={display.id}
@@ -1306,6 +1413,9 @@ export default function App() {
                     highlighted={highlightedId !== null &&
                       display.memberIds.includes(highlightedId)}
                     lit={litInside}
+                    litSeq={litState?.latestSeq ?? -1}
+                    memberHitCount={display.memberIds.reduce(
+                      (sum, id) => sum + (liveHits[id] ?? 0), 0)}
                     liveInactive={mode === "debug" && !liveRunning}
                     liveBadge={litInside && !display.realNodeId}
                     dimmed={(!hideFiltered && isExcluded(display)) ||

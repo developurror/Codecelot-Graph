@@ -2784,6 +2784,14 @@ export function activate(context: vscode.ExtensionContext): void {
       "codecelotGraph.graph", new GraphViewProvider(context),
       { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.commands.registerCommand("codecelotGraph.open", () => openPanel(context)),
+    // The toolbar is a Start/Stop toggle using Settings; the
+    // one-run picker override lives here in the command palette.
+    vscode.commands.registerCommand(
+      "codecelotGraph.startLivePicker", () => {
+        if (currentIndex && !livePickerOpen) {
+          void startLiveChosen(context, "picker");
+        }
+      }),
     vscode.commands.registerCommand("codecelotGraph.refresh", () => {
       void refreshIndex(context).catch((error: unknown) => {
         post({

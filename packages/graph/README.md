@@ -140,8 +140,11 @@ the app. Backend and frontend sessions run **simultaneously**:
 configure both sides in Settings → Live run (Backend source,
 Frontend source) and Start live starts them together, one merged
 timeline, hits tagged backend/frontend, a frontend api call
-followed by its backend route reading as one chain. The picker
-button beside Start live overrides for one run: its first entry,
+followed by its backend route reading as one chain. The toolbar
+button is a **Start/Stop** toggle using the Settings
+configuration; backend/frontend indicators sit on the right.
+For a one-run override, run **Codecelot Graph: Start Live (Pick
+Starting Point)** from the command palette: its first entry,
 **Use settings configuration**, shows the configured summary
 (e.g. Backend: Docker your-service · Frontend: Browser
 localhost:3000); entries below add/restart one side, running
@@ -382,9 +385,13 @@ workspace.
 **Auto-layout** re-sorts and clears dragged positions,
 **Reset layout** forgets them.
 
-## Filter
+## Filter and search
 
 Type in the filter box to narrow the graph.
+**Search project** beside it searches the whole workspace —
+files, functions, components, routes, input variables, emitted
+events — and jumps to the result in the graph (arrow keys +
+Enter, or click).
 The **Hide filtered** switch hides non-matching nodes;
 turn it off to keep them visible, dimmed.
 Double-click a node to focus its chain.

@@ -396,3 +396,47 @@ export function litNodeIdSet(
   return new Set(pruneLitEntries(entries, now)
     .map((entry) => entry.nodeId));
 }
+
+// Which display cards a set of lit entries lights, with the
+// latest hit sequence per card. The sequence matters: a group
+// card stays "lit" through a whole reload burst, so a CSS class
+// alone never re-triggers its flash animation -- the webview
+// keys a flash overlay by this sequence so every new hit inside
+// the group visibly pulses again. Works in every mode; live
+// feedback is not Debug-only (Semy watched Edition at App scope:
+// server group flashed, client group looked dead).
+export interface LitDisplayState {
+  lit: boolean;
+  latestSeq: number;
+  hitCount: number;
+}
+
+export function litDisplayState(
+  displays: readonly { id: string; memberIds: readonly string[] }[],
+  entries: readonly LitEntry[],
+  now: number,
+  scrubLitId?: string | null,
+): Map<string, LitDisplayState> {
+  const live = pruneLitEntries(entries, now);
+  const byNode = new Map<string, LitEntry>();
+  for (const entry of live) byNode.set(entry.nodeId, entry);
+  const result = new Map<string, LitDisplayState>();
+  for (const display of displays) {
+    let latestSeq = -1;
+    let hitCount = 0;
+    for (const memberId of display.memberIds) {
+      const entry = byNode.get(memberId);
+      if (entry) {
+        hitCount += 1;
+        if (entry.seq > latestSeq) latestSeq = entry.seq;
+      } else if (scrubLitId && memberId === scrubLitId) {
+        hitCount += 1;
+        if (latestSeq < 0) latestSeq = 0;
+      }
+    }
+    result.set(display.id, {
+      lit: hitCount > 0, latestSeq, hitCount,
+    });
+  }
+  return result;
+}

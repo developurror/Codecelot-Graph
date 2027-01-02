@@ -41,6 +41,11 @@
         "icon": "$(type-hierarchy)"
       },
       {
+        "command": "codecelotGraph.startLivePicker",
+        "title": "Codecelot Graph: Start Live (Pick Starting Point)",
+        "icon": "$(debug-start)"
+      },
+      {
         "command": "codecelotGraph.refresh",
         "title": "Codecelot Graph: Refresh Index",
         "icon": "$(refresh)"
