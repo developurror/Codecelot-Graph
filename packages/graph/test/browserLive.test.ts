@@ -16,6 +16,7 @@ import {
   classifyFirefoxLock, firefoxProfilesIniPath,
   parseFirefoxProfilePath,
   parseParentLockPid, resolveFirefoxProfileDir,
+  resolveRealHomeDir,
   firefoxTmpDir, pickFirefoxExecutable,
   detectWebRoot, firefoxPathMappings, frontendScriptUrls,
   pickBrowserTarget, pickMainBundle, shouldAutoContinue,
@@ -589,4 +590,16 @@ test("firefox lock classification: stale vs live vs none", () => {
     lockPresent: true, pid: 123, pidAlive: false,
   }), "stale");
   assert.equal(classifyFirefoxLock({ lockPresent: true }), "stale");
+});
+
+test("resolveRealHomeDir strips snap/flatpak VS Code HOME", () => {
+  assert.equal(resolveRealHomeDir("/home/u"), "/home/u");
+  assert.equal(resolveRealHomeDir("/home/u/snap/code/common"),
+    "/home/u");
+  assert.equal(resolveRealHomeDir(
+    "/home/u/.var/app/com.visualstudio.code"), "/home/u");
+  assert.equal(firefoxProfilesIniPath({
+    kind: "snap",
+    homeDir: resolveRealHomeDir("/home/u/snap/code/common"),
+  }), "/home/u/snap/firefox/common/.mozilla/firefox/profiles.ini");
 });
