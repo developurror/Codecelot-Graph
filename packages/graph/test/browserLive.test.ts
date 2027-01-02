@@ -20,6 +20,8 @@ import {
   firefoxTmpDir, pickFirefoxExecutable,
   detectWebRoot, firefoxPathMappings, frontendScriptUrls,
   armedLogMessage, isWithinHitCooldown, parseArmedLogOutput,
+  ourArmedLogpoints, cleanupRetryTargets,
+  LOGPOINT_CLEANUP_RETRY_MS,
   pickBrowserTarget, pickMainBundle, shouldAutoContinue,
   userActionNodesFor, viteScriptMatchesFile,
 } from "../../shared/src/browserLive.ts";
@@ -759,4 +761,34 @@ test("hit cooldown throttles hot nodes only", () => {
   assert.equal(isWithinHitCooldown(1000, 1100), true);
   assert.equal(isWithinHitCooldown(1000, 1250), false);
   assert.equal(isWithinHitCooldown(1000, 2000), false);
+});
+
+test("logpoint cleanup targets ours only, never user breakpoints", () => {
+  const ours = { logMessage: armedLogMessage("client/src/api.ts:feed") };
+  const userBreakpoint = { logMessage: undefined };
+  const userLogpoint = { logMessage: "my own {value}" };
+  const editedOurs = { logMessage: "edited by the user" };
+  assert.deepEqual(
+    ourArmedLogpoints([ours, userBreakpoint, userLogpoint, editedOurs]),
+    [ours]);
+  assert.deepEqual(ourArmedLogpoints([]), []);
+});
+
+test("cleanup retry matches identity, spares newer session set", () => {
+  const oldSet = [
+    { logMessage: armedLogMessage("a") },
+    { logMessage: armedLogMessage("b") },
+  ];
+  // Newer session re-armed the same nodes: same messages, new
+  // objects. The old cleanup retry must not sweep them.
+  const newSet = [
+    { logMessage: armedLogMessage("a") },
+    { logMessage: armedLogMessage("b") },
+  ];
+  const listed = [oldSet[1], ...newSet];
+  assert.deepEqual(cleanupRetryTargets(oldSet, listed), [oldSet[1]]);
+  assert.deepEqual(cleanupRetryTargets(oldSet, newSet), []);
+  assert.deepEqual(cleanupRetryTargets([], listed), []);
+  assert.ok(LOGPOINT_CLEANUP_RETRY_MS.length >= 2);
+  assert.ok(LOGPOINT_CLEANUP_RETRY_MS.every((ms) => ms > 0));
 });

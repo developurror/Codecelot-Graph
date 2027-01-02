@@ -685,6 +685,34 @@ export function planArming<T extends { locationKey: string }>(
   return plan;
 }
 
+// Logpoint cleanup: ours are exactly the breakpoints carrying
+// our log-message prefix. A user breakpoint (no log message, or
+// their own logpoint text) is never a cleanup target, even at
+// an armed location or if it was once in a tracked list and
+// the user edited its message.
+export function ourArmedLogpoints<T extends { logMessage?: string }>(
+  breakpoints: readonly T[],
+): T[] {
+  return breakpoints.filter((bp) => isArmedLogMessage(bp.logMessage));
+}
+
+// Breakpoint removal in VS Code is eventually consistent: a
+// removed logpoint can still list for a beat (the linger Semy
+// saw after Stop). Cleanup therefore verifies and retries on
+// a short schedule instead of trusting one removeBreakpoints
+// call. Retries match by object identity, so a newer session's
+// fresh logpoints (same messages, new objects) are never
+// swept by an older session's cleanup.
+export const LOGPOINT_CLEANUP_RETRY_MS = [150, 500, 1500] as const;
+
+export function cleanupRetryTargets<T>(
+  removed: readonly T[],
+  currentlyListed: readonly T[],
+): T[] {
+  const removedSet = new Set(removed);
+  return currentlyListed.filter((bp) => removedSet.has(bp));
+}
+
 // Pick the page target from a Chrome /json/list answer: a page
 // whose URL matches the configured app URL origin wins, then any
 // page, never a service worker or extension background page.

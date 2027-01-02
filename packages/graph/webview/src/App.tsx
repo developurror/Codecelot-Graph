@@ -713,7 +713,8 @@ export default function App() {
   const stopLive = () => {
     clearLiveVisuals();
     if (!isDemo) postToHost({ type: "stopLive" });
-    showToast("info", "Live stopped. State reset.");
+    showToast("info",
+      "Live stopped. State reset; temporary logpoints removed.");
   };
 
   const setBudget = (nodeId: string, budgetMillis: number) => {

@@ -53,6 +53,8 @@ import {
   firefoxPathDiagnostic, resolveHomeDir,
   armedLogMessage, isArmedLogMessage, isWithinHitCooldown,
   parseArmedLogOutput, planArming,
+  ourArmedLogpoints, cleanupRetryTargets,
+  LOGPOINT_CLEANUP_RETRY_MS,
   shouldAutoContinue, userActionNodesFor, validateBrowserUrl,
   confinedFirefoxProfileDir, confinedRealFirefoxProfileDir,
   isFirefoxDevProfileDirName,
@@ -469,7 +471,90 @@ let browserAttachPort = 6000;
 // Stop landed while startDebugging was in flight and the
 // session had not surfaced yet: stop it the moment it does.
 let browserStopOnStartUntil = 0;
+// When the current logpoint set was armed; a terminating old
+// session must not sweep a newer set armed after it started.
+let browserArmedAt = 0;
 let probeSequence = 0;
+
+// Remove exactly these logpoints (ours only, by log-message
+// prefix -- a tracked breakpoint whose message the user edited
+// is theirs now), then verify against VS Code's eventually
+// consistent breakpoint list and retry the still-listed ones
+// on a short schedule. Identity matching keeps a newer
+// session's fresh logpoints safe from an older cleanup.
+// Returns how many were targeted.
+function removeLogpointSet(
+  targets: readonly vscode.SourceBreakpoint[],
+  reason: string,
+): number {
+  const ours = [...new Set(ourArmedLogpoints(targets))];
+  if (!ours.length) return 0;
+  vscode.debug.removeBreakpoints(ours);
+  // Immediate verify: one synchronous re-remove for the common
+  // case where the list has not caught up yet (also the only
+  // chance deactivate gets).
+  const stillListed = cleanupRetryTargets(
+    ours, vscode.debug.breakpoints);
+  if (stillListed.length) {
+    vscode.debug.removeBreakpoints(stillListed);
+  }
+  diagLog(
+    `logpoint cleanup (${reason}): removed=${ours.length} ` +
+    `still-listed=${cleanupRetryTargets(
+      ours, vscode.debug.breakpoints).length}`);
+  for (const delay of LOGPOINT_CLEANUP_RETRY_MS) {
+    const timer = setTimeout(() => {
+      const lingering = cleanupRetryTargets(
+        ours, vscode.debug.breakpoints);
+      if (!lingering.length) return;
+      vscode.debug.removeBreakpoints(lingering);
+      diagLog(
+        `logpoint cleanup retry (${reason}): ` +
+        `re-removed=${lingering.length} still-listed=` +
+        `${cleanupRetryTargets(ours, vscode.debug.breakpoints).length}`);
+      postBreakpoints();
+    }, delay);
+    timer.unref?.();
+  }
+  postBreakpoints();
+  return ours.length;
+}
+
+// Sweep every logpoint of ours currently listed (tracked set
+// plus orphans from a reload/reinstall/previous host) and
+// clear the armed state. User breakpoints never match the
+// prefix, so they are untouched. Returns how many were removed.
+function clearArmedLogpoints(reason: string): number {
+  const listed = vscode.debug.breakpoints.filter(
+    (bp): bp is vscode.SourceBreakpoint =>
+      bp instanceof vscode.SourceBreakpoint);
+  const removed = removeLogpointSet(
+    [...browserArmedBreakpoints, ...listed], reason);
+  browserArmedBreakpoints = [];
+  browserArmedNodeIds = new Set();
+  browserArmedLocations = new Map();
+  browserHitCooldown.clear();
+  browserArmedAt = 0;
+  diagLogpointSummary =
+    `logpoints-present=0 armed=0 (cleaned up: ${reason})`;
+  postBreakpoints();
+  return removed;
+}
+
+// Clear armed state only when it still belongs to this set: a
+// stale session stopping late must not wipe a newer session's
+// armed ids (its logpoints are removed by identity either way).
+function clearArmedStateIfCurrent(
+  added: readonly vscode.SourceBreakpoint[],
+): void {
+  if (browserArmedBreakpoints !== added) return;
+  browserArmedBreakpoints = [];
+  browserArmedNodeIds = new Set();
+  browserArmedLocations = new Map();
+  browserHitCooldown.clear();
+  browserArmedAt = 0;
+  diagLogpointSummary = "logpoints-present=0 armed=0 (cleaned up)";
+}
 
 // Open mock JSON editors, one per structured input. The document
 // object is tracked, not only its uri, so untitled save-as (which
@@ -703,16 +788,11 @@ function visualDebuggerEnabled(): boolean {
 // of ours stays in the user's debugger. Their own sessions
 // and breakpoints are never touched.
 function disableVisualDebugger(): void {
-  if (liveSessions.isRunning("frontend")) {
-    liveSessions.stopSide("frontend");
-  }
-  if (browserArmedBreakpoints.length) {
-    vscode.debug.removeBreakpoints(browserArmedBreakpoints);
-    browserArmedBreakpoints = [];
-  }
-  browserArmedNodeIds = new Set();
-  browserArmedLocations = new Map();
-  browserHitCooldown.clear();
+  // stopSide runs the registered stop (removes its logpoint
+  // set); the sweep after it catches in-flight arming and
+  // orphans so nothing of ours lingers with the switch off.
+  liveSessions.stopSide("frontend");
+  clearArmedLogpoints("visual debugger off");
   const session = browserDebugSession;
   browserDebugSession = undefined;
   if (session) void vscode.debug.stopDebugging(session);
@@ -1787,6 +1867,7 @@ async function startLiveChosen(
     // breakpoint stays theirs and that node is not armed.
     // Counting skipped locations as armed once gave "76 armed,
     // 0 logpoints added" and zero frontend hits.
+    if (cb.isCancelled()) return;
     const existingBps = vscode.debug.breakpoints
       .filter((bp): bp is vscode.SourceBreakpoint =>
         bp instanceof vscode.SourceBreakpoint);
@@ -1811,7 +1892,9 @@ async function startLiveChosen(
       && replaceKeys.has(
         `${bp.location.uri.toString()}:` +
         `${bp.location.range.start.line}`));
-    if (staleOurs.length) vscode.debug.removeBreakpoints(staleOurs);
+    if (staleOurs.length) {
+      removeLogpointSet(staleOurs, "replaced on re-arm");
+    }
     const added: vscode.SourceBreakpoint[] = [];
     const armedIds = new Set<string>();
     browserArmedLocations = new Map();
@@ -1832,7 +1915,9 @@ async function startLiveChosen(
     }
     browserArmedBreakpoints = added;
     browserArmedNodeIds = armedIds;
+    browserArmedAt = Date.now();
     vscode.debug.addBreakpoints(added);
+    postBreakpoints();
     // Verify what actually landed; armed means logpoints present.
     const present = vscode.debug.breakpoints.filter((bp) =>
       bp instanceof vscode.SourceBreakpoint
@@ -1858,11 +1943,8 @@ async function startLiveChosen(
         "view, or pick a Chromium-family browser in Settings " +
         "→ Live run → Frontend browser. The backend side is " +
         "unaffected.");
-      vscode.debug.removeBreakpoints(added);
-      browserArmedBreakpoints = [];
-      browserArmedNodeIds = new Set();
-      browserArmedLocations = new Map();
-        browserHitCooldown.clear();
+      removeLogpointSet(added, "frontend start cleanup");
+      clearArmedStateIfCurrent(added);
       return;
     }
     const debugType = stringSetting(
@@ -1911,11 +1993,8 @@ async function startLiveChosen(
       });
     const preflight = await frontendPreflight();
     if (cb.isCancelled()) {
-      vscode.debug.removeBreakpoints(added);
-      browserArmedBreakpoints = [];
-      browserArmedNodeIds = new Set();
-      browserArmedLocations = new Map();
-        browserHitCooldown.clear();
+      removeLogpointSet(added, "frontend start cleanup");
+      clearArmedStateIfCurrent(added);
       return;
     }
     cb.onState(true,
@@ -1960,11 +2039,8 @@ async function startLiveChosen(
       // Stop landed while the debugger was starting: the
       // session that just started is ours to stop, not a
       // running browser left behind with no owner.
-      vscode.debug.removeBreakpoints(added);
-      browserArmedBreakpoints = [];
-      browserArmedNodeIds = new Set();
-      browserArmedLocations = new Map();
-      browserHitCooldown.clear();
+      removeLogpointSet(added, "frontend start cleanup");
+      clearArmedStateIfCurrent(added);
       const session = browserDebugSession;
       browserDebugSession = undefined;
       if (started && session) {
@@ -1975,11 +2051,8 @@ async function startLiveChosen(
       return;
     }
     if (!started) {
-      vscode.debug.removeBreakpoints(added);
-      browserArmedBreakpoints = [];
-      browserArmedNodeIds = new Set();
-      browserArmedLocations = new Map();
-        browserHitCooldown.clear();
+      removeLogpointSet(added, "frontend start cleanup");
+      clearArmedStateIfCurrent(added);
       cb.onState(false, mode === "attach"
         ? browserAttachFailureGuidance({
           kind: browserKind, port: attachPort, url: browserUrl,
@@ -1999,26 +2072,34 @@ async function startLiveChosen(
           "--remote-debugging-port=9222 and pick it instead.");
       return;
     }
+    const ownSession = browserDebugSession;
     cb.register({
       stop: () => {
-        vscode.debug.removeBreakpoints(browserArmedBreakpoints);
-        browserArmedBreakpoints = [];
-        browserArmedNodeIds = new Set();
-        browserArmedLocations = new Map();
-        browserHitCooldown.clear();
-        const session = browserDebugSession;
-        browserDebugSession = undefined;
-        if (session) void vscode.debug.stopDebugging(session);
+        const removed = removeLogpointSet(added, "frontend stop");
+        clearArmedStateIfCurrent(added);
+        // A stale stop (refused late register) must not end a
+        // newer session: only stop the tracked session when it
+        // is this start's own (or had not surfaced at register
+        // time and no newer set has been armed since).
+        const session = ownSession
+          ? (browserDebugSession === ownSession
+            ? ownSession : undefined)
+          : (browserArmedAt > browserSessionStartedAt
+            ? undefined : browserDebugSession);
+        if (session) {
+          browserDebugSession = undefined;
+          void vscode.debug.stopDebugging(session);
+        }
         cb.onState(false, mode === "attach"
           ? "Live browser detached. The browser keeps running" +
             (autoLaunched
               ? " (we launched it; quit it when you are done)"
               : "") +
-            "; the breakpoints we added were removed and your " +
-            "own breakpoints are untouched."
-          : "Live browser stopped. Session ended and the " +
-            "breakpoints we added were removed; your own " +
-            "breakpoints are untouched.");
+            `; the ${removed} temporary logpoint(s) we added ` +
+            "were removed and your own breakpoints are untouched."
+          : `Live browser stopped. Session ended and the ` +
+            `${removed} temporary logpoint(s) we added were ` +
+            "removed; your own breakpoints are untouched.");
       },
     }, mode === "attach" ? "browserAttach" : "browser");
   };
@@ -2079,6 +2160,9 @@ async function startLiveChosen(
     }
     if (choice.kind === "stop") {
       const error = liveSessions.stopSide(choice.side);
+      if (choice.side === "frontend") {
+        clearArmedLogpoints("picker stop");
+      }
       liveSessions.setNote(choice.side, false,
         `Live ${choice.side} stopped.` +
         (error ? ` Stopping reported: ${error}` : ""));
@@ -2489,9 +2573,13 @@ function postBreakpoints(): void {
     post({ type: "breakpoints", counts: {} });
     return;
   }
+  // Badge counts are the user's breakpoints; our temporary
+  // logpoints would badge every armed node and linger in the
+  // count after Stop while VS Code's list catches up.
   const entries = vscode.debug.breakpoints
     .filter((breakpoint): breakpoint is vscode.SourceBreakpoint =>
-      breakpoint instanceof vscode.SourceBreakpoint)
+      breakpoint instanceof vscode.SourceBreakpoint
+      && !isArmedLogMessage(breakpoint.logMessage))
     .map((breakpoint) => ({
       file: vscode.workspace.asRelativePath(
         breakpoint.location.uri),
@@ -2515,9 +2603,12 @@ function toggleNodeBreakpoint(nodeId: string): void {
   if (!node || !folder) return;
   const uri = vscode.Uri.joinPath(folder.uri, node.range.file);
   const line = (node.range.bodyStartLine ?? node.range.startLine) - 1;
+  // Only the user's own breakpoints toggle; our armed
+  // logpoint at the same line is not theirs to remove here.
   const existing = vscode.debug.breakpoints.filter(
     (breakpoint): breakpoint is vscode.SourceBreakpoint =>
       breakpoint instanceof vscode.SourceBreakpoint
+      && !isArmedLogMessage(breakpoint.logMessage)
       && breakpoint.location.uri.toString() === uri.toString()
       && breakpoint.location.range.start.line === line);
   if (existing.length) vscode.debug.removeBreakpoints(existing);
@@ -2864,18 +2955,27 @@ async function handleMessageInner(
       livePickerCancellation?.cancel();
       if (message.side) {
         const error = liveSessions.stopSide(message.side);
+        const removed = message.side === "frontend"
+          ? clearArmedLogpoints("frontend side stop") : 0;
         liveSessions.setNote(message.side, false,
           `Live ${message.side} stopped. State reset.` +
+          (message.side === "frontend"
+            ? ` Temporary logpoints removed: ${removed} ` +
+              "(yours untouched)."
+            : "") +
           (error ? ` Stopping reported: ${error}` : ""));
         postLiveState(undefined, !liveSessions.anyRunning());
       } else {
         const error = liveSessions.stopAll();
+        const removed = clearArmedLogpoints("stop all");
         for (const side of ["backend", "frontend"] as const) {
           liveSessions.setNote(side, false, "");
         }
         postLiveState(error
-          ? `Live state reset. Stopping reported: ${error}`
-          : "Live stopped. State reset.", true);
+          ? `Live state reset. Temporary logpoints removed: ` +
+            `${removed}. Stopping reported: ${error}`
+          : `Live stopped. State reset. Temporary logpoints ` +
+            `removed: ${removed} (yours untouched).`, true);
       }
       break;
     }
@@ -2971,6 +3071,7 @@ function openPanel(context: vscode.ExtensionContext): void {
     panel = undefined;
     if (!graphOpen()) {
       liveSessions.stopAll();
+      clearArmedLogpoints("graph closed");
     }
   });
 }
@@ -2990,6 +3091,7 @@ class GraphViewProvider implements vscode.WebviewViewProvider {
       if (sidebarView === view) sidebarView = undefined;
       if (!graphOpen()) {
         liveSessions.stopAll();
+        clearArmedLogpoints("graph closed");
       }
     });
   }
@@ -3002,12 +3104,10 @@ export function activate(context: vscode.ExtensionContext): void {
     `activated version=${String(context.extension.packageJSON.version ?? "?")}`);
   // Our logpoints are temporary; any still listed at activation
   // are orphans from a reload/reinstall and would block re-arming.
-  const orphans = vscode.debug.breakpoints.filter((bp) =>
-    bp instanceof vscode.SourceBreakpoint
-    && isArmedLogMessage(bp.logMessage));
-  if (orphans.length) {
-    vscode.debug.removeBreakpoints(orphans);
-    diagLog(`removed ${orphans.length} orphaned logpoint(s) at activation`);
+  const orphanCount = clearArmedLogpoints("activation orphans");
+  if (orphanCount) {
+    diagLog(
+      `removed ${orphanCount} orphaned logpoint(s) at activation`);
   }
   probeClient = new ProbeClient({
     workerPath: path.join(context.extensionPath, "dist", "probeWorker.js"),
@@ -3091,13 +3191,11 @@ export function activate(context: vscode.ExtensionContext): void {
         // Browser window closed or session ended from the Run
         // and Debug view: clean up exactly what we added.
         browserDebugSession = undefined;
-        if (browserArmedBreakpoints.length) {
-          vscode.debug.removeBreakpoints(browserArmedBreakpoints);
-          browserArmedBreakpoints = [];
+        // A newer set armed after this session started belongs
+        // to the next session; only sweep our own era's set.
+        if (browserArmedAt <= browserSessionStartedAt) {
+          clearArmedLogpoints("browser session ended");
         }
-        browserArmedNodeIds = new Set();
-        browserArmedLocations = new Map();
-        browserHitCooldown.clear();
         if (liveSessions.isRunning("frontend")) {
           // Ended within seconds without a single hit: the
           // launch itself failed (Firefox snap confinement /
@@ -3134,7 +3232,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (!event.affectsConfiguration("codecelotGraph")) return;
       if (!visualDebuggerEnabled()
-        && (browserArmedBreakpoints.length || browserDebugSession)) {
+        && (browserArmedBreakpoints.length || browserDebugSession
+          || liveSessions.isRunning("frontend")
+          || liveSessions.isStarting("frontend"))) {
         disableVisualDebugger();
       }
       if (graphOpen()) {
@@ -3188,6 +3288,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export function deactivate(): void {
   liveSessions.stopAll();
+  // Synchronous sweep + immediate verify inside: deactivate
+  // gets no retry timers, and logpoints must not outlive us.
+  clearArmedLogpoints("deactivate");
   probeClient?.dispose();
   probeClient = undefined;
 }
