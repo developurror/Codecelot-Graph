@@ -60,8 +60,8 @@ Both surfaces show the same graph and stay in sync.
 | Edge | Browser debugger | Built into VS Code (`msedge`) |
 | Opera / Brave / Chromium | Browser debugger | Browser installed; executable setting if off PATH |
 | Firefox | Browser debugger | Debugger for Firefox extension |
-| Firefox | Browser attach (running instance) | Debugger for Firefox extension + one-time `about:config` flags, Firefox relaunched with `firefox -start-debugger-server` (port 6000) |
-| Any Chromium family | Browser attach (running instance) | Browser started with `--remote-debugging-port=9222` |
+| Firefox | Browser attach (running instance) | Debugger for Firefox extension + one-time `about:config` flags, Debugger for Firefox extension; the extension launches a separate dev-profile Firefox with `-start-debugger-server` itself (port 6000, flags seeded) |
+| Any Chromium family | Browser attach (running instance) | Nothing: the extension launches it with `--remote-debugging-port=9222` when no instance answers |
 | Any Chromium family | Browser CDP attach | Browser started with `--remote-debugging-port=9222` |
 | Firefox | Browser CDP attach | Not possible: Firefox does not speak CDP |
 
@@ -204,18 +204,35 @@ points:
   browsers (snap Firefox) and for keeping your session,
   tabs, and login state. Same arming, lighting, timeline,
   and auto-continue as Browser debugger; **Stop** detaches
-  only and the browser keeps running. One-time setup per
-  family: Firefox needs the Debugger for Firefox extension,
-  `devtools.debugger.remote-enabled` and
-  `devtools.chrome.enabled` set to `true` in `about:config`,
-  then Firefox relaunched with
-  `firefox -start-debugger-server` (snap takes the same
-  command; debugger port 6000, setting
-  `codecelotGraph.liveBrowserAttachPort`). Chromium family
-  needs the browser started with
-  `--remote-debugging-port=9222`. A preflight check names
-  these exact steps in a toast when nothing answers on the
-  debugger port, instead of arming into a dead session.
+  only and the browser keeps running. **Auto-launch** (on by
+  default, **Browser attach auto-launch** in Settings): when
+  nothing answers on the debugger port, the extension starts
+  the browser itself — Firefox in a **separate dev profile**
+  (`--profile … -no-remote -start-debugger-server`, port
+  from `codecelotGraph.liveBrowserAttachPort`, URL from the
+  Browser URL setting), Chromium family with
+  `--remote-debugging-port=9222` in a separate profile —
+  waits for the port, and attaches; no terminal needed, and
+  your normal Firefox window stays open beside the dev one,
+  untouched. The `about:config` debugger flags are
+  per-profile, so the dev profile gets them seeded in its
+  `prefs.js` automatically (snap: profile inside
+  `~/snap/firefox/common/`); your own profile needs no
+  changes, and the Debugger for Firefox extension is still
+  required. Fallback if a build ignores the separate
+  profile and forwards into the running instance anyway:
+  quit Firefox completely and Start live again; the toast
+  says so. Turn
+  auto-launch off for pure attach (you start the browser
+  yourself); a preflight toast then names the exact manual
+  steps instead of arming into a dead session.
+
+  **Security note:** the browser debugger server listens on
+  your machine only (127.0.0.1) while that browser runs.
+  Anything already running locally as you could connect to
+  it and control the browser; websites cannot. Everyday
+  browsing without the debugger flag is unaffected. Quit
+  the debugging browser after dev sessions.
 - **Browser CDP attach (9222, Chromium only)** — fallback when
   the editor has no working browser debug type: direct Chrome
   DevTools Protocol to a Chromium-family browser started with

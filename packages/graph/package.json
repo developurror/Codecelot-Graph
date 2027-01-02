@@ -148,6 +148,11 @@
           "maximum": 65535,
           "description": "Debugger port for Browser attach (running instance). 6000 is the Firefox debugger server (firefox -start-debugger-server after enabling devtools.debugger.remote-enabled and devtools.chrome.enabled in about:config); Chromium-family attach uses 9222 unless this is changed."
         },
+        "codecelotGraph.liveBrowserAutoLaunch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Browser attach (running instance): when nothing listens on the debugger port, launch the browser with its debugger server flag (Firefox -start-debugger-server, Chromium --remote-debugging-port) and attach to it. Off means pure attach: you start the browser yourself. The debugger server is local-only while the browser runs; quit the browser after dev sessions."
+        },
         "codecelotGraph.gridOn": {
           "type": "boolean",
           "default": true,

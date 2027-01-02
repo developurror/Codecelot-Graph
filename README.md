@@ -59,8 +59,8 @@ Codecelot Graph is a VS Code extension (also works in VS Code forks). It shows y
 | Edge | Browser debugger | Built into VS Code (`msedge`) |
 | Opera / Brave / Chromium | Browser debugger | Browser installed; executable setting if off PATH |
 | Firefox | Browser debugger | Debugger for Firefox extension |
-| Firefox | Browser attach (running instance) | Debugger for Firefox extension + one-time `about:config` flags, Firefox relaunched with `firefox -start-debugger-server` (port 6000) |
-| Any Chromium family | Browser attach (running instance) | Browser started with `--remote-debugging-port=9222` |
+| Firefox | Browser attach (running instance) | Debugger for Firefox extension + one-time `about:config` flags, Debugger for Firefox extension; the extension launches a separate dev-profile Firefox with `-start-debugger-server` itself (port 6000, flags seeded) |
+| Any Chromium family | Browser attach (running instance) | Nothing: the extension launches it with `--remote-debugging-port=9222` when no instance answers |
 | Any Chromium family | Browser CDP attach | Browser started with `--remote-debugging-port=9222` |
 | Firefox | Browser CDP attach | Not possible: Firefox does not speak CDP |
 
@@ -80,20 +80,37 @@ path, or install the non-snap Firefox build (Mozilla apt
 repository / tarball) and point the setting at it. The
 backend side keeps running either way.
 
-**Convenient alternative: attach to your running Firefox.**
-Single-instance browsers (snap Firefox especially) collide
-with launch mode when your browser is already open. Pick
-**Frontend source: Browser attach (running instance)** in
-Settings instead: one-time, set
-`devtools.debugger.remote-enabled` and
-`devtools.chrome.enabled` to `true` in `about:config`, quit
-Firefox, relaunch with `firefox -start-debugger-server`
-(the snap build takes the same command), open your app at
-`http://localhost:PORT`, then Start live. The graph attaches
-to that window (debugger port 6000,
-`codecelotGraph.liveBrowserAttachPort`); Stop detaches only
-and Firefox keeps running. Chromium-family attach works the
-same way against `--remote-debugging-port=9222`.
+**Convenient alternative: attach mode launches the browser
+for you.** Single-instance browsers (snap Firefox especially)
+collide with launch mode when your browser is already open.
+Pick **Frontend source: Browser attach (running instance)**
+in Settings, then Start live does the rest. If no debugger
+server answers on the attach port
+(`codecelotGraph.liveBrowserAttachPort`, 6000 for Firefox),
+the extension starts Firefox itself in a **separate dev
+profile** (`--profile … -no-remote -start-debugger-server`),
+preconfigured with your Browser URL setting and the attach
+port, waits for the port, and attaches — no terminal, and
+your normal Firefox window stays open beside it, untouched
+(like a compose override beside the base file). The
+`about:config` debugger flags are per-profile, so the dev
+profile gets them seeded automatically; your own profile
+needs no changes. Fallback if a build (some snap setups)
+ignores the separate profile and forwards into the running
+instance anyway: quit Firefox completely and Start live
+again; the toast says so. Stop detaches
+only and the browser keeps running; quit it when you are
+done. Chromium-family attach works the same way against
+`--remote-debugging-port=9222`, in a separate profile.
+Turn **Browser attach auto-launch** off in Settings for pure
+attach (you start the browser yourself).
+
+> **Security note:** the browser debugger server listens on
+> your machine only (127.0.0.1) while that browser runs.
+> Anything already running locally as you could connect to
+> it and control the browser; websites cannot. Everyday
+> browsing without the debugger flag is unaffected. Quit
+> the debugging browser after dev sessions.
 
 **Docker already running?** If your compose service is
 already up with the inspector published on 9229, the Docker

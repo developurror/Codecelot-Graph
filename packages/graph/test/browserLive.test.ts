@@ -6,9 +6,12 @@ import assert from "node:assert/strict";
 import { indexFiles } from "../../shared/src/indexer.ts";
 import {
   assessSourceMaps, browserAttachFailureGuidance,
-  buildBrowserAttachConfig, buildBrowserDebugConfig,
+  browserAutoLaunchFailureGuidance,
+  buildBrowserAttachConfig, buildBrowserAutoLaunchCommand,
+  buildBrowserDebugConfig, waitForPortListening,
   clientArmableNodes, resolveBrowserAttachPort,
   classifyFirefoxExecutable, firefoxLaunchFailureGuidance,
+  FIREFOX_DEV_PROFILE_PREFS, firefoxDevProfileDir,
   firefoxTmpDir, pickFirefoxExecutable,
   detectWebRoot, firefoxPathMappings, frontendScriptUrls,
   pickBrowserTarget, pickMainBundle, shouldAutoContinue,
@@ -417,4 +420,107 @@ test("browser attach settings validate and default", () => {
   assert.equal(normalizeSettings({
     liveFrontendSource: "browserAttach", liveBrowserAttachPort: 6002,
   }).liveFrontendSource, "browserAttach");
+});
+
+test("attach auto-launch command per browser family", () => {
+  assert.deepEqual(buildBrowserAutoLaunchCommand({
+    kind: "firefox", url: "http://localhost:3000", port: 6000,
+    executable: "/snap/bin/firefox",
+    profileDir: "/home/u/snap/firefox/common/codecelot-graph-dev-profile",
+  }), {
+    command: "/snap/bin/firefox",
+    args: [
+      "--profile",
+      "/home/u/snap/firefox/common/codecelot-graph-dev-profile",
+      "-no-remote",
+      "-start-debugger-server", "6000", "http://localhost:3000",
+    ],
+  });
+  // URL and port come from settings, not hardcoded.
+  const custom = buildBrowserAutoLaunchCommand({
+    kind: "firefox", url: "http://localhost:5173/app", port: 6001,
+  });
+  assert.ok(custom.args.includes("6001"));
+  assert.equal(custom.args[custom.args.length - 1],
+    "http://localhost:5173/app");
+  assert.equal(buildBrowserAutoLaunchCommand({
+    kind: "firefox", url: "http://localhost:3000", port: 6000,
+  }).command, "firefox");
+  const chrome = buildBrowserAutoLaunchCommand({
+    kind: "chrome", url: "http://localhost:3000", port: 9222,
+    userDataDir: "/tmp/profile",
+  });
+  assert.equal(chrome.command, "google-chrome");
+  assert.ok(chrome.args.includes("--remote-debugging-port=9222"));
+  assert.ok(chrome.args.includes("--user-data-dir=/tmp/profile"));
+  assert.equal(chrome.args[chrome.args.length - 1],
+    "http://localhost:3000");
+  assert.equal(buildBrowserAutoLaunchCommand({
+    kind: "edge", url: "http://localhost:3000", port: 9222,
+    executable: "/opt/msedge/msedge",
+  }).command, "/opt/msedge/msedge");
+});
+
+test("waitForPortListening polls until listening or deadline", async () => {
+  let checks = 0;
+  const ok = await waitForPortListening({
+    check: async () => ++checks >= 3,
+    timeoutMs: 1000, intervalMs: 1,
+    sleep: async () => {},
+  });
+  assert.equal(ok, true);
+  assert.equal(checks, 3);
+  const never = await waitForPortListening({
+    check: async () => false,
+    timeoutMs: 5, intervalMs: 1,
+    sleep: async () => new Promise((r) => setTimeout(r, 2)),
+  });
+  assert.equal(never, false);
+  const cancelled = await waitForPortListening({
+    check: async () => false,
+    isCancelled: () => true,
+    sleep: async () => {},
+  });
+  assert.equal(cancelled, false);
+});
+
+test("auto-launch failure guidance: running instance, flags, spawn", () => {
+  const firefox = browserAutoLaunchFailureGuidance({
+    kind: "firefox", port: 6000, url: "http://localhost:3000",
+  });
+  assert.match(firefox, /separate dev profile, -no-remote/);
+  assert.match(firefox, /should not need quitting/);
+  assert.match(firefox, /quit Firefox completely/);
+  const spawn = browserAutoLaunchFailureGuidance({
+    kind: "firefox", port: 6000, url: "http://localhost:3000",
+    executable: "/nope/firefox", spawnError: "spawn /nope/firefox ENOENT",
+  });
+  assert.match(spawn, /could not start Firefox/);
+  assert.match(spawn, /Frontend browser executable/);
+});
+
+test("auto-launch setting defaults on and validates", () => {
+  assert.equal(normalizeSettings({}).liveBrowserAutoLaunch, true);
+  assert.deepEqual(
+    validateSetting("liveBrowserAutoLaunch", false),
+    { key: "liveBrowserAutoLaunch", value: false });
+  assert.equal(validateSetting("liveBrowserAutoLaunch", "yes"), undefined);
+  assert.equal(normalizeSettings({ liveBrowserAutoLaunch: false })
+    .liveBrowserAutoLaunch, false);
+});
+
+test("firefox dev profile dir respects snap confinement, prefs seeded", () => {
+  assert.equal(firefoxDevProfileDir({
+    kind: "snap", globalStorageDir: "/home/u/.config/Code/User/globalStorage/x",
+    homeDir: "/home/u",
+  }), "/home/u/snap/firefox/common/codecelot-graph-dev-profile");
+  assert.equal(firefoxDevProfileDir({
+    kind: "native", globalStorageDir: "/storage", homeDir: "/home/u",
+  }), "/storage/firefox-dev-profile");
+  assert.match(FIREFOX_DEV_PROFILE_PREFS,
+    /devtools\.debugger\.remote-enabled", true/);
+  assert.match(FIREFOX_DEV_PROFILE_PREFS,
+    /devtools\.chrome\.enabled", true/);
+  assert.match(FIREFOX_DEV_PROFILE_PREFS,
+    /devtools\.debugger\.prompt-connection", false/);
 });

@@ -154,6 +154,140 @@ export function buildBrowserAttachConfig(options: {
   };
 }
 
+// --- Attach auto-launch ---------------------------------------
+// Attach mode should not send the user to a terminal: when
+// nothing listens on the debugger port, the extension starts
+// the browser itself with its debugger server flag, waits for
+// the port, then attaches as usual. The one thing it cannot
+// do is add a debugger server to a browser instance that is
+// already running without one (Firefox is single-instance:
+// the launch just opens a tab in the running window), and the
+// failure guidance says exactly that.
+
+export interface BrowserAutoLaunchCommand {
+  command: string;
+  args: string[];
+}
+
+// Default executable names for auto-launch when the user has
+// not configured one. Firefox detection (snap/native) happens
+// in the host and passes its pick as `executable`.
+const AUTO_LAUNCH_EXECUTABLES: Record<BrowserKind, string> = {
+  chrome: "google-chrome",
+  edge: "microsoft-edge",
+  opera: "opera",
+  brave: "brave-browser",
+  chromium: "chromium",
+  firefox: "firefox",
+};
+
+export function buildBrowserAutoLaunchCommand(options: {
+  kind: BrowserKind;
+  url: string;
+  port: number;
+  executable?: string;
+  // Chromium family only: separate profile so the debugging
+  // instance never clashes with the user's main browser.
+  userDataDir?: string;
+  // Firefox only: dedicated dev profile directory. With
+  // -no-remote it runs beside the user's normal Firefox
+  // window instead of forwarding into it, like a compose
+  // override beside the base file: same browser, separate
+  // configured instance, user's own window untouched.
+  profileDir?: string;
+}): BrowserAutoLaunchCommand {
+  const command = options.executable?.trim()
+    || AUTO_LAUNCH_EXECUTABLES[options.kind];
+  const url = options.url.trim() || "http://localhost:3000";
+  if (options.kind === "firefox") {
+    return {
+      command,
+      args: [
+        ...(options.profileDir
+          ? ["--profile", options.profileDir, "-no-remote"] : []),
+        "-start-debugger-server", String(options.port), url,
+      ],
+    };
+  }
+  return {
+    command,
+    args: [
+      `--remote-debugging-port=${options.port}`,
+      ...(options.userDataDir
+        ? [`--user-data-dir=${options.userDataDir}`] : []),
+      "--no-first-run",
+      url,
+    ],
+  };
+}
+
+// Poll until the debugger port listens or the deadline passes.
+// Check/sleep are injected so tests run without sockets or
+// real waiting; the host passes its TCP probe.
+export async function waitForPortListening(options: {
+  check: () => Promise<boolean>;
+  timeoutMs?: number;
+  intervalMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  isCancelled?: () => boolean;
+}): Promise<boolean> {
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const intervalMs = options.intervalMs ?? 400;
+  const sleep = options.sleep
+    ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (options.isCancelled?.()) return false;
+    if (await options.check()) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(intervalMs);
+  }
+}
+
+// Guidance when auto-launch ran but the port never opened. For
+// Firefox the usual cause is an instance already running
+// without the debugger server: single-instance forwarding
+// swallowed the launch. The about:config flags are the other
+// one-time requirement.
+export function browserAutoLaunchFailureGuidance(options: {
+  kind: BrowserKind;
+  port: number;
+  url: string;
+  executable?: string;
+  spawnError?: string;
+}): string {
+  const label = BROWSER_KIND_LABELS[options.kind];
+  if (options.spawnError) {
+    return `Live browser attach: could not start ${label}` +
+      (options.executable ? ` (${options.executable})` : "") +
+      `: ${options.spawnError}. Set Frontend browser ` +
+      "executable in Settings to the browser's real path, " +
+      "then Start live again. The backend side is unaffected.";
+  }
+  if (options.kind === "firefox") {
+    return "Live browser attach: started Firefox (separate " +
+      "dev profile, -no-remote) with -start-debugger-server, " +
+      "but no debugger server answered on " +
+      `127.0.0.1:${options.port}. Your normal Firefox window ` +
+      "should not need quitting: the dev profile runs beside " +
+      "it. If this build ignores the separate profile (some " +
+      "snap setups forward into the running instance anyway), " +
+      "the fallback is: quit Firefox completely, then Start " +
+      "live again. Also check no other process holds port " +
+      `${options.port}, and Frontend browser executable ` +
+      "points at a real Firefox. Nothing was armed; the " +
+      "backend side is unaffected.";
+  }
+  return `Live browser attach: started ${label} with ` +
+    `--remote-debugging-port=${options.port}, but nothing ` +
+    `answered on 127.0.0.1:${options.port}. A ${label} ` +
+    "instance may already be running with the same profile, " +
+    "or the executable in Settings is not a Chromium-family " +
+    "browser. Quit the browser (or fix the executable), " +
+    "then Start live again. Nothing was armed; the backend " +
+    "side is unaffected.";
+}
+
 // Exact steps when the attach preflight finds nothing listening
 // on the browser debugger port. Named per family because the
 // one-time setup differs completely.
@@ -171,9 +305,11 @@ export function browserAttachFailureGuidance(options: {
       "devtools.chrome.enabled = true, quit Firefox completely, " +
       "relaunch it with `firefox -start-debugger-server` " +
       "(the snap build takes the same command), open " +
-      `${options.url}, then Start live again. Stop live later ` +
-      "detaches only; Firefox keeps running. The backend side " +
-      "is unaffected.";
+      `${options.url}, then Start live again. (Or turn on ` +
+      "Browser attach auto-launch in Settings and the " +
+      "extension starts Firefox itself; the flags above are " +
+      "still one-time.) Stop live later detaches only; " +
+      "Firefox keeps running. The backend side is unaffected.";
   }
   const label = BROWSER_KIND_LABELS[options.kind];
   return "Live browser attach: could not reach a Chromium " +
@@ -182,8 +318,10 @@ export function browserAttachFailureGuidance(options: {
     `\`--remote-debugging-port=${options.port}\` (a separate ` +
     "--user-data-dir profile avoids clashing with your main " +
     `browser), open ${options.url}, then Start live again. ` +
-    "Stop live later detaches only; the browser keeps " +
-    "running. The backend side is unaffected.";
+    "(Or turn on Browser attach auto-launch in Settings and " +
+    "the extension starts it itself.) Stop live later " +
+    "detaches only; the browser keeps running. The backend " +
+    "side is unaffected.";
 }
 
 export interface WebRootCandidate {
@@ -534,6 +672,40 @@ export function firefoxTmpDir(options: {
   return `${options.globalStorageDir.replace(/\/+$/, "")}` +
     "/firefox-profile";
 }
+
+// Dedicated dev profile for attach auto-launch, same
+// confinement rules as the adapter tmpDir: snap gets a folder
+// inside its own common dir, flatpak a non-hidden home folder,
+// native extension global storage.
+export function firefoxDevProfileDir(options: {
+  kind: FirefoxInstallKind | undefined;
+  globalStorageDir: string;
+  homeDir: string;
+}): string {
+  const home = options.homeDir.replace(/\/+$/, "");
+  if (options.kind === "snap") {
+    return `${home}/snap/firefox/common/codecelot-graph-dev-profile`;
+  }
+  if (options.kind === "flatpak") {
+    return `${home}/codecelot-graph-dev-profile`;
+  }
+  return `${options.globalStorageDir.replace(/\/+$/, "")}` +
+    "/firefox-dev-profile";
+}
+
+// about:config flags are per-profile, so the dev profile gets
+// them seeded in prefs.js before first launch: the user never
+// sets them by hand for the auto-launched instance. The
+// prompt-connection pref stops Firefox asking "allow
+// connection?" on every attach. Host writes this only when
+// the profile has no prefs.js yet, so later user changes in
+// that profile stick.
+export const FIREFOX_DEV_PROFILE_PREFS = [
+  'user_pref("devtools.debugger.remote-enabled", true);',
+  'user_pref("devtools.chrome.enabled", true);',
+  'user_pref("devtools.debugger.prompt-connection", false);',
+  "",
+].join("\n");
 
 export function firefoxLaunchFailureGuidance(options: {
   executable?: string;

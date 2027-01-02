@@ -4,7 +4,7 @@
 // Stable VS Code APIs only, so forks can run the same extension.
 
 import * as vscode from "vscode";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
   writeFileSync,
@@ -32,10 +32,13 @@ import {
 import {
   BROWSER_KIND_LABELS, BROWSER_SESSION_NAME,
   assessSourceMaps, browserAttachFailureGuidance,
-  buildBrowserAttachConfig, buildBrowserDebugConfig,
+  browserAutoLaunchFailureGuidance,
+  buildBrowserAttachConfig, buildBrowserAutoLaunchCommand,
+  buildBrowserDebugConfig, waitForPortListening,
   clientArmableNodes, resolveBrowserAttachPort,
   detectWebRoot, pickMainBundle, frontendScriptUrls,
   FIREFOX_EXECUTABLE_CANDIDATES, firefoxLaunchFailureGuidance,
+  FIREFOX_DEV_PROFILE_PREFS, firefoxDevProfileDir,
   firefoxTmpDir, pickFirefoxExecutable,
   shouldAutoContinue, userActionNodesFor,
   type FirefoxInstallKind,
@@ -201,6 +204,7 @@ function readSettings(context: vscode.ExtensionContext): GraphSettings {
     "liveAttachUrl", "liveBrowserUrl", "liveBrowserKind",
     "liveBrowserExecutable", "liveBrowserDebugType",
     "liveBrowserWebRoot", "liveBrowserCdpUrl", "liveBrowserAttachPort",
+    "liveBrowserAutoLaunch",
     "probeTimeoutMs", "mockDefaultView",
   ]) {
     const inspected = config.inspect(key);
@@ -995,13 +999,100 @@ async function startLiveChosen(
     const browserLabel = BROWSER_KIND_LABELS[browserKind];
     const attachPort = resolveBrowserAttachPort(
       browserKind, settings.liveBrowserAttachPort);
+    let autoLaunched = false;
     if (mode === "attach") {
-      // Preflight: nothing listening means the one-time browser
-      // setup has not happened; name the exact steps instead
-      // of arming breakpoints into a session that cannot start.
-      const listening = await portInUse(attachPort);
+      // Preflight: nothing listening normally means the
+      // one-time browser setup has not happened. With
+      // auto-launch on (default) the extension starts the
+      // browser with its debugger server flag itself and
+      // waits for the port; the user never needs a terminal.
+      // Off means pure attach and the exact manual steps.
+      let listening = await portInUse(attachPort);
       if (cb.isCancelled()) return;
-      if (!listening) {
+      if (!listening && settings.liveBrowserAutoLaunch) {
+        const configured = settings.liveBrowserExecutable?.trim();
+        const detectedFirefox = browserKind === "firefox"
+          ? (configured
+            ? pickFirefoxExecutable([{
+              path: configured, exists: true,
+              realPath: safeRealpath(configured),
+            }])
+            : pickFirefoxExecutable(
+              FIREFOX_EXECUTABLE_CANDIDATES.map((candidate) => ({
+                path: candidate,
+                exists: existsSync(candidate),
+                realPath: safeRealpath(candidate),
+              }))))
+          : undefined;
+        const executable = browserKind === "firefox"
+          ? detectedFirefox?.path
+          : configured || undefined;
+        const userDataDir = browserKind === "firefox" ? undefined
+          : path.join(context.globalStorageUri.fsPath,
+            `browser-profile-${browserKind}`);
+        if (userDataDir) {
+          try {
+            mkdirSync(userDataDir, { recursive: true });
+          } catch { /* browser will report if it cannot use it */ }
+        }
+        // Firefox: dedicated dev profile with -no-remote, so
+        // it opens as a second window beside the user's
+        // normal Firefox instead of forwarding into it.
+        // URL and port come from Settings (Browser URL /
+        // Browser attach port). The about:config debugger
+        // flags are per-profile, so seed them in prefs.js on
+        // first use; later changes in that profile stick.
+        let profileDir: string | undefined;
+        if (browserKind === "firefox") {
+          profileDir = firefoxDevProfileDir({
+            kind: detectedFirefox?.kind,
+            globalStorageDir: context.globalStorageUri.fsPath,
+            homeDir: homedir(),
+          });
+          try {
+            mkdirSync(profileDir, { recursive: true });
+            const prefs = path.join(profileDir, "prefs.js");
+            if (!existsSync(prefs)) {
+              writeFileSync(prefs, FIREFOX_DEV_PROFILE_PREFS);
+            }
+          } catch { /* launch guidance covers a profile failure */ }
+        }
+        const launch = buildBrowserAutoLaunchCommand({
+          kind: browserKind, url: browserUrl, port: attachPort,
+          executable, userDataDir, profileDir,
+        });
+        cb.onState(true,
+          `Live browser attach: no debugger server on ` +
+          `127.0.0.1:${attachPort}, launching ${browserLabel} ` +
+          "with its debugger flag and waiting for the port…");
+        let spawnError: string | undefined;
+        try {
+          const child = spawn(launch.command, launch.args, {
+            detached: true, stdio: "ignore",
+          });
+          child.on("error", (error) => {
+            spawnError = error.message;
+          });
+          child.unref();
+        } catch (error) {
+          spawnError = error instanceof Error
+            ? error.message : String(error);
+        }
+        listening = !spawnError && await waitForPortListening({
+          check: () => portInUse(attachPort),
+          timeoutMs: 15_000,
+          isCancelled: () => cb.isCancelled() || !!spawnError,
+        });
+        if (cb.isCancelled()) return;
+        if (!listening) {
+          cb.onState(false, browserAutoLaunchFailureGuidance({
+            kind: browserKind, port: attachPort, url: browserUrl,
+            executable: launch.command, spawnError,
+          }));
+          return;
+        }
+        autoLaunched = true;
+      } else if (!listening) {
         cb.onState(false, browserAttachFailureGuidance({
           kind: browserKind, port: attachPort, url: browserUrl,
         }));
@@ -1107,8 +1198,11 @@ async function startLiveChosen(
     }
     cb.onState(true,
       (mode === "attach"
-        ? `Live browser: attaching to the running ${browserLabel} ` +
-          `instance on 127.0.0.1:${attachPort} for ${browserUrl} ` +
+        ? `Live browser: ${autoLaunched
+          ? `launched ${browserLabel} with its debugger server, ` +
+            "attaching to it"
+          : `attaching to the running ${browserLabel} instance`} ` +
+          `on 127.0.0.1:${attachPort} for ${browserUrl} ` +
           `through the VS Code debugger (${debugConfig.type}), `
         : `Live browser: launching ${browserLabel} on ${browserUrl} ` +
           `through the VS Code debugger (${debugConfig.type}), `) +
@@ -1117,8 +1211,12 @@ async function startLiveChosen(
       ". Click around the app; hit nodes light and the page " +
       "keeps running. " +
       (mode === "attach"
-        ? "Stop live detaches only; the browser keeps running " +
-          "and the breakpoints we added are removed."
+        ? "Stop live detaches only; the browser keeps running" +
+          (autoLaunched
+            ? " (we launched it; quit it when you are done, " +
+              "the debugger server is local-only while it runs)"
+            : "") +
+          " and the breakpoints we added are removed."
         : "Stop live ends the session and removes " +
           "the breakpoints we added.") +
       (preflight.warning ? ` ${preflight.warning}` : ""));
@@ -1164,9 +1262,12 @@ async function startLiveChosen(
         browserDebugSession = undefined;
         if (session) void vscode.debug.stopDebugging(session);
         cb.onState(false, mode === "attach"
-          ? "Live browser detached. The browser keeps running; " +
-            "the breakpoints we added were removed and your own " +
-            "breakpoints are untouched."
+          ? "Live browser detached. The browser keeps running" +
+            (autoLaunched
+              ? " (we launched it; quit it when you are done)"
+              : "") +
+            "; the breakpoints we added were removed and your " +
+            "own breakpoints are untouched."
           : "Live browser stopped. Session ended and the " +
             "breakpoints we added were removed; your own " +
             "breakpoints are untouched.");
