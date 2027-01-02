@@ -103,6 +103,7 @@ export type WebviewMessage =
   | { type: "setGrid"; gridOn: boolean }
   | { type: "updateSetting"; key: string; value: unknown }
   | { type: "requestDiff" }
+  | { type: "toggleBreakpoint"; nodeId: string }
   | { type: "openDiff"; nodeId: string }
   | { type: "openMockEditor"; nodeId: string; inputName: string; jsonText: string }
   | {
@@ -149,6 +150,8 @@ export type HostMessage =
     }
   | { type: "error"; message: string }
   | { type: "diff"; diff: DiffState }
+  // Editor breakpoints per node id (VS Code debugger sync).
+  | { type: "breakpoints"; counts: Record<string, number> }
   | {
       type: "mockEditorSync";
       nodeId: string;
