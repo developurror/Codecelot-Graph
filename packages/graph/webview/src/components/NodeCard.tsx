@@ -65,6 +65,7 @@ export function NodeCard(props: Props) {
     props.lit ? "node-lit" : "",
     props.dimmed ? "node-dimmed" : "",
     hasError ? "node-error" : "",
+    run?.status === "ok" ? "node-run-ok" : "",
     overBudget ? "node-over-budget" : "",
   ]
     .filter(Boolean)

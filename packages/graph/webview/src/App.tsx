@@ -17,6 +17,7 @@ import {
   type DisplayNode, type Scope,
 } from "../../../shared/src/scope";
 import { NodeCard } from "./components/NodeCard";
+import { OcelotMark } from "./components/OcelotMark";
 import { DiffPanel } from "./components/DiffPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { DEFAULT_SETTINGS } from "../../../shared/src/settings";
@@ -969,18 +970,3 @@ export default function App() {
   );
 }
 
-// Small ocelot mark: spotted cat head, drawn inline.
-function OcelotMark() {
-  return (
-    <svg className="ocelot-mark" viewBox="0 0 32 32" aria-hidden="true">
-      <path d="M6 4 L12 9 M26 4 L20 9" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
-      <circle cx="16" cy="17" r="11" fill="none" stroke="currentColor" strokeWidth="2" />
-      <circle cx="11.5" cy="15" r="1.4" fill="currentColor" />
-      <circle cx="20.5" cy="15" r="1.4" fill="currentColor" />
-      <path d="M14 20.5 Q16 22.5 18 20.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-      <circle cx="8.5" cy="20" r="1.1" fill="currentColor" opacity="0.7" />
-      <circle cx="23.5" cy="20" r="1.1" fill="currentColor" opacity="0.7" />
-      <circle cx="16" cy="9.5" r="1.1" fill="currentColor" opacity="0.7" />
-    </svg>
-  );
-}

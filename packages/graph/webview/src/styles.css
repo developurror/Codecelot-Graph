@@ -1094,3 +1094,573 @@ summary.mock-key {
   .settings-row { flex-direction: column; align-items: stretch; gap: 6px; }
   .settings-input { width: 100%; max-width: none; }
 }
+
+/* --- Standalone polish round ---
+   Brings the standalone Codecelot look back: its palette as accents
+   (purple #8b7cf6, amber #e0a83e, green #57c98a, red #e06c6c) over
+   the VS Code theme surfaces, 10px card radius, uniform 12px card
+   padding, and its highlight flashes (livePulse 1s ease-out x3,
+   statusFlash 0.6s ease-out). Animations touch transform, opacity
+   and box-shadow only, so large graphs stay smooth. */
+
+:root {
+  --cc-accent: #8b7cf6;
+  --cc-amber: #e0a83e;
+  --cc-green: #57c98a;
+  --cc-red: #e06c6c;
+  --cc-card-pad: 12px;
+  --cc-radius: 10px;
+  --cc-border: color-mix(
+    in srgb, var(--vscode-panel-border, #3c3c3c) 82%, var(--cc-accent));
+}
+
+/* Header, tabs, buttons */
+
+.header {
+  gap: 8px;
+  padding: 8px 14px;
+  background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--cc-accent) 7%, transparent),
+      transparent),
+    var(--vscode-sideBar-background, #252526);
+}
+
+.ocelot-mark {
+  width: 26px;
+  height: 26px;
+  color: var(--vscode-charts-orange, #d18616);
+}
+
+.header-title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.mode-buttons {
+  gap: 4px;
+  margin-left: 10px;
+}
+
+.mode-button,
+.live-button,
+.toolbar-button,
+.breadcrumb,
+.icon-button {
+  border-radius: 8px;
+  transition: background 140ms ease, color 140ms ease,
+    border-color 140ms ease, transform 100ms ease;
+}
+
+.mode-button {
+  padding: 5px 11px;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  border: 1px solid transparent;
+}
+
+.mode-button:hover,
+.toolbar-button:hover {
+  color: var(--vscode-editor-foreground, #cccccc);
+  background: color-mix(in srgb, var(--cc-accent) 12%, transparent);
+}
+
+.mode-button-active,
+.toolbar-button-active {
+  color: var(--vscode-editor-foreground, #cccccc);
+  background: color-mix(in srgb, var(--cc-accent) 22%, transparent);
+  border-color: color-mix(in srgb, var(--cc-accent) 65%, transparent);
+}
+
+.mode-button:active,
+.live-button:active,
+.toolbar-button:active {
+  transform: scale(0.97);
+}
+
+.live-button {
+  padding: 5px 12px;
+  border-color: var(--cc-border);
+  background: color-mix(in srgb, var(--cc-green) 10%, transparent);
+}
+
+.live-button:hover {
+  border-color: var(--cc-green);
+  background: color-mix(in srgb, var(--cc-green) 18%, transparent);
+}
+
+.live-button-running {
+  border-color: var(--cc-red);
+  color: var(--cc-red);
+  background: color-mix(in srgb, var(--cc-red) 12%, transparent);
+}
+
+.live-button-stop {
+  background: transparent;
+}
+
+.live-button-stop:hover {
+  border-color: var(--cc-red);
+  background: color-mix(in srgb, var(--cc-red) 14%, transparent);
+}
+
+/* Toolbar, scope bar, inputs */
+
+.toolbar,
+.scope-bar {
+  padding: 6px 14px;
+  gap: 8px;
+}
+
+.scope-buttons {
+  gap: 4px;
+}
+
+.scope-buttons .toolbar-button {
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 4px 12px;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+
+.scope-buttons .toolbar-button-active {
+  color: var(--vscode-editor-foreground, #cccccc);
+  border-color: color-mix(in srgb, var(--cc-accent) 65%, transparent);
+  background: color-mix(in srgb, var(--cc-accent) 20%, transparent);
+}
+
+.breadcrumbs {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 12px;
+}
+
+input,
+select,
+textarea,
+.search-box,
+.settings-input,
+.probe-json {
+  border-radius: 6px;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+input:focus,
+select:focus,
+textarea:focus,
+.search-box:focus-within,
+.settings-input:focus,
+.probe-json:focus {
+  border-color: var(--cc-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cc-accent) 28%, transparent);
+}
+
+.search-box {
+  padding: 0 6px 0 9px;
+}
+
+.search-box input {
+  box-shadow: none;
+}
+
+.primary-button {
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--cc-accent) 78%, #000);
+  transition: background 140ms ease, transform 100ms ease;
+}
+
+.primary-button:hover {
+  background: var(--cc-accent);
+}
+
+.primary-button:active {
+  transform: scale(0.98);
+}
+
+/* Cards: uniform padding on every side, header included. The header
+   strip bleeds to the card edges with the same 12px inset, so the
+   gap above the title matches the gap at the sides at any zoom. */
+
+.node {
+  padding: var(--cc-card-pad);
+  border-radius: var(--cc-radius);
+  border-color: var(--cc-border);
+  background: linear-gradient(
+      180deg,
+      color-mix(in srgb, #ffffff 3.5%, transparent),
+      transparent 55%),
+    var(--vscode-sideBar-background, #252526);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 color-mix(in srgb, #ffffff 5%, transparent);
+  animation: node-enter 180ms ease-out;
+  transition: opacity 150ms ease, border-color 150ms ease,
+    box-shadow 150ms ease, transform 150ms ease;
+}
+
+@keyframes node-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+}
+
+.node:hover {
+  border-color: color-mix(in srgb, var(--cc-accent) 70%, transparent);
+  transform: translateY(-1px);
+  box-shadow: 0 7px 20px rgba(0, 0, 0, 0.42),
+    0 0 0 1px color-mix(in srgb, var(--cc-accent) 35%, transparent);
+}
+
+.node:active {
+  transform: none;
+}
+
+.node-head {
+  margin: calc(-1 * var(--cc-card-pad)) calc(-1 * var(--cc-card-pad)) 0;
+  padding: 10px var(--cc-card-pad);
+  border-radius: var(--cc-radius) var(--cc-radius) 0 0;
+  border-bottom-color: var(--cc-border);
+  align-items: center;
+  min-height: 20px;
+}
+
+.node-name {
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.node-kind-label {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(
+    in srgb, var(--node-kind-color, var(--cc-accent)) 45%, transparent);
+  background: color-mix(
+    in srgb, var(--node-kind-color, var(--cc-accent)) 12%, transparent);
+}
+
+.node-file {
+  margin-top: 8px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+}
+
+.node-io {
+  margin-top: 6px;
+  line-height: 1.5;
+}
+
+.node-confidence {
+  margin-top: 6px;
+  color: var(--cc-amber);
+}
+
+.node-body {
+  margin-top: 8px;
+  line-height: 1.45;
+}
+
+.tag-row {
+  margin-top: 7px;
+  gap: 5px;
+}
+
+.badge,
+.tag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  line-height: 15px;
+}
+
+.badge-entry {
+  background: var(--cc-green);
+  color: #10241a;
+  font-weight: 700;
+}
+
+.badge-live {
+  background: var(--cc-green);
+  color: #10241a;
+  animation: badge-live-pulse 1s ease-in-out infinite alternate;
+}
+
+@keyframes badge-live-pulse {
+  from {
+    opacity: 0.75;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.tag {
+  border-color: color-mix(in srgb, var(--cc-amber) 70%, transparent);
+  color: var(--cc-amber);
+  background: color-mix(in srgb, var(--cc-amber) 10%, transparent);
+}
+
+/* Selection and highlight flashes, standalone timing:
+   live hit green, attention yellow, error red — 1s ease-out, 3
+   pulses, ring expanding to 14px and fading, edge held while fresh. */
+
+.node-selected {
+  border-color: var(--cc-amber);
+  animation: node-enter 180ms ease-out,
+    selected-ring 1.8s ease-in-out infinite alternate;
+}
+
+@keyframes selected-ring {
+  from {
+    box-shadow: 0 0 0 1.5px var(--cc-amber), 0 4px 14px rgba(0, 0, 0, 0.38);
+  }
+  to {
+    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--cc-amber) 65%, transparent),
+      0 4px 14px rgba(0, 0, 0, 0.38);
+  }
+}
+
+.node-highlighted,
+.node-over-budget {
+  border-color: var(--cc-amber);
+  animation: node-enter 180ms ease-out, flash-yellow 1s ease-out 3;
+}
+
+@keyframes flash-yellow {
+  0% {
+    box-shadow: 0 0 0 0 rgba(224, 168, 62, 0.8);
+  }
+  100% {
+    box-shadow: 0 0 0 14px rgba(224, 168, 62, 0);
+  }
+}
+
+.node-lit {
+  border-color: var(--cc-green);
+  animation: node-enter 180ms ease-out, flash-green 1s ease-out 3;
+}
+
+.node-run-ok {
+  border-color: color-mix(in srgb, var(--cc-green) 75%, transparent);
+  animation: node-enter 180ms ease-out, flash-green 1s ease-out 3;
+}
+
+@keyframes flash-green {
+  0% {
+    box-shadow: 0 0 0 0 rgba(87, 201, 138, 0.75);
+  }
+  100% {
+    box-shadow: 0 0 0 14px rgba(87, 201, 138, 0);
+  }
+}
+
+.node-error {
+  border-color: var(--cc-red);
+  animation: node-enter 180ms ease-out, flash-red 1s ease-out 3;
+}
+
+@keyframes flash-red {
+  0% {
+    box-shadow: 0 0 0 0 rgba(224, 108, 108, 0.8);
+  }
+  100% {
+    box-shadow: 0 0 0 14px rgba(224, 108, 108, 0);
+  }
+}
+
+/* A fresh value in the card body flashes like the standalone status
+   block: amber wash fading out over 0.6s. */
+.node-value,
+.node-error-text {
+  border-radius: 4px;
+  animation: status-flash 0.6s ease-out;
+}
+
+@keyframes status-flash {
+  from {
+    background: rgba(232, 185, 62, 0.25);
+  }
+  to {
+    background: transparent;
+  }
+}
+
+/* External Luna circles */
+
+.node-external {
+  padding: 0;
+  animation: node-enter 180ms ease-out;
+}
+
+.node-external:hover {
+  transform: none;
+  box-shadow: none;
+}
+
+.external-circle {
+  border-color: var(--cc-accent);
+  background: color-mix(
+    in srgb, var(--cc-accent) 16%, var(--vscode-editor-background, #1e1e1e));
+  color: var(--cc-accent);
+  transition: transform 150ms ease, box-shadow 150ms ease,
+    border-color 150ms ease;
+}
+
+.node-external:hover .external-circle {
+  transform: scale(1.06);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42),
+    0 0 0 2px color-mix(in srgb, var(--cc-accent) 45%, transparent);
+}
+
+.node-external.node-selected .external-circle {
+  border-color: var(--cc-amber);
+  box-shadow: 0 0 0 2px var(--cc-amber);
+}
+
+.node-external.node-lit .external-circle {
+  border-color: var(--cc-green);
+  animation: flash-green 1s ease-out 3;
+}
+
+.node-external.node-highlighted .external-circle {
+  border-color: var(--cc-amber);
+  animation: flash-yellow 1s ease-out 3;
+}
+
+.node-external.node-error .external-circle {
+  border-color: var(--cc-red);
+  animation: flash-red 1s ease-out 3;
+}
+
+.external-detail {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border-color: color-mix(in srgb, var(--cc-accent) 40%, transparent);
+}
+
+/* Wires: standalone purple, amber chain-hot, green live, dash flow
+   on hot/lit wires so direction of travel reads at a glance. */
+
+.wire {
+  stroke: color-mix(in srgb, var(--cc-accent) 72%, transparent);
+  stroke-width: 2;
+  opacity: 0.8;
+  transition: opacity 150ms ease, stroke 150ms ease;
+}
+
+.wire-arrow-head {
+  fill: color-mix(in srgb, var(--cc-accent) 85%, transparent);
+}
+
+.wire-dimmed {
+  opacity: 0.12;
+}
+
+.wire-hot {
+  stroke: var(--cc-amber);
+  stroke-width: 3;
+  opacity: 1;
+  stroke-dasharray: 7 5;
+  animation: wire-flow 0.7s linear infinite;
+}
+
+.wire-lit {
+  stroke: var(--cc-green);
+  stroke-width: 3;
+  opacity: 1;
+  stroke-dasharray: 7 5;
+  animation: wire-flow 0.7s linear infinite;
+}
+
+@keyframes wire-flow {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+
+/* Panels, toast, settings */
+
+.probe-panel {
+  padding: 12px 14px;
+  animation: panel-enter 180ms ease-out;
+}
+
+@keyframes panel-enter {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+}
+
+.probe-section {
+  color: color-mix(
+    in srgb, var(--cc-accent) 55%, var(--vscode-descriptionForeground, #9d9d9d));
+}
+
+.probe-result-row {
+  border-radius: 6px;
+  transition: background 120ms ease;
+}
+
+.mock-toggle button,
+.mock-add {
+  border-radius: 6px;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.mock-toggle-active {
+  background: color-mix(in srgb, var(--cc-accent) 30%, transparent);
+  color: var(--vscode-editor-foreground, #cccccc);
+}
+
+.toast {
+  padding: 10px 12px;
+  border-radius: var(--cc-radius);
+  border-color: var(--cc-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  animation: toast-enter 220ms ease-out;
+}
+
+.toast-error {
+  border-color: color-mix(in srgb, var(--cc-red) 70%, transparent);
+  color: var(--cc-red);
+}
+
+@keyframes toast-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+
+.settings-panel {
+  padding: 16px 20px 28px;
+  animation: panel-enter 180ms ease-out;
+}
+
+.settings-heading {
+  margin: 22px 0 6px;
+  font-size: 12px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: color-mix(
+    in srgb, var(--cc-accent) 60%, var(--vscode-descriptionForeground, #9d9d9d));
+}
+
+.settings-row {
+  padding: 10px 2px;
+  border-bottom-color: var(--cc-border);
+}
+
+.footer {
+  padding: 5px 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
