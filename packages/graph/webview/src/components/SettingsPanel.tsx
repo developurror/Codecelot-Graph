@@ -97,6 +97,16 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
         <span className="codicon codicon-debug-start" aria-hidden="true" /> Live run
       </h2>
       <Row
+        label="Visual debugger"
+        description="Main feature: debug sessions light the graph and frontend live arms temporary logpoints. Off leaves the regular VS Code debugger untouched; graph, probe, and diff still work"
+      >
+        <Toggle
+          on={settings.visualDebugger}
+          label="Toggle visual debugger"
+          onChange={(next) => onUpdate("visualDebugger", next)}
+        />
+      </Row>
+      <Row
         label="Backend source"
         description="Start live starts configured sides together; picker overrides one run"
       >

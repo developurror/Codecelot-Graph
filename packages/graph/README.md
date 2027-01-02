@@ -193,7 +193,12 @@ points:
   The logpoints appear in VS Code's Breakpoints list while live
   (there is no API to hide them) and **Stop** removes exactly
   the ones we added; your own breakpoints are untouched and
-  still pause normally in the Run and Debug view. The app itself must already
+  still pause normally in the Run and Debug view. The whole
+  visual debugger can be switched off in Settings → Live run
+  (or `codecelotGraph.visualDebugger`): no logpoints are armed,
+  debug sessions no longer light the graph, and the regular
+  VS Code debugger is untouched; graph, probe, and diff keep
+  working. It is on by default. The app itself must already
   be running (compose/package/your dev server); this only opens
   the browser against it. The web root (folder holding
   `index.html`, e.g. `client/`) is auto-detected from

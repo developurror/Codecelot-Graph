@@ -49,6 +49,11 @@
     "configuration": {
       "title": "Codecelot Graph",
       "properties": {
+        "codecelotGraph.visualDebugger": {
+          "type": "boolean",
+          "default": true,
+          "description": "Visual debugger (main feature): light graph nodes and record the timeline from VS Code debug sessions, and arm temporary logpoints for frontend live. Off means no armed breakpoints and no tracker lighting or auto-continue; the regular VS Code debugger is untouched and graph, probe, and diff still work."
+        },
         "codecelotGraph.liveCommand": {
           "type": "string",
           "default": "node src/server.ts",

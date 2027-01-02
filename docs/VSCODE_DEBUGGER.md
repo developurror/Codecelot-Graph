@@ -143,3 +143,15 @@ arming scope, auto-continue, target picking, DAP `.vue` frame
 mapping) and GUI-verified by hand; minified production bundles
 without source maps stay unarmed by name; a hot client function
 pauses briefly per hit on the DAP path (no cooldown there yet).
+
+## Visual debugger on/off
+
+`codecelotGraph.visualDebugger` (Settings tab toggle, default
+on) gates the whole integration: armed frontend logpoints,
+tracker lighting/timeline, auto-continue fallback, breakpoint
+badges and panel toggling. Off, the tracker returns before
+parsing any DAP message, frontend live refuses with a plain
+note instead of arming, and switching off mid-session removes
+armed logpoints and ends our browser session. The user's own
+debug sessions and breakpoints are never touched either way;
+graph, probe, and diff are unaffected.

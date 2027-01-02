@@ -3,6 +3,11 @@
 // would not accept from settings.json either.
 
 export interface GraphSettings {
+  // Main feature switch: graph lighting/timeline from VS Code
+  // debug sessions plus armed frontend logpoints. Off leaves
+  // the regular VS Code debugger completely untouched; graph,
+  // probe, and diff keep working.
+  visualDebugger: boolean;
   gridOn: boolean;
   hideFilteredDefault: boolean;
   liveRunSource: "auto" | "package" | "compose" | "command" | "browser";
@@ -35,6 +40,7 @@ export interface GraphSettings {
 }
 
 export const DEFAULT_SETTINGS: GraphSettings = {
+  visualDebugger: true,
   gridOn: true,
   hideFilteredDefault: true,
   liveRunSource: "auto",
@@ -73,6 +79,7 @@ export function validateSetting(
   key: string, value: unknown,
 ): { key: keyof GraphSettings; value: GraphSettings[keyof GraphSettings] } | undefined {
   switch (key) {
+    case "visualDebugger":
     case "gridOn":
     case "hideFilteredDefault":
     case "liveBrowserAutoLaunch":
