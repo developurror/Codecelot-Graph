@@ -26,6 +26,10 @@ import {
   inspectorListHasTarget, parseAttachUrl,
 } from "../../shared/src/liveAttach.ts";
 import {
+  breakpointCountsByNode, dapVariablesToValues, parseStoppedEvent,
+  stackFrameNodes, type DapStackFrame,
+} from "../../shared/src/vscodeDebug.ts";
+import {
   classifyComposeService, composeOverrideYaml, detectPackageScripts,
   findComposeFile, liveRunSourceOrder, parseComposeServices,
   type ComposeService, type NodeServiceClassification,
@@ -171,6 +175,7 @@ async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
     type: "index", index: currentIndex, budgets, layouts,
     gridOn: settings.gridOn, settings,
   });
+  postBreakpoints();
   await refreshDiff();
 }
 
@@ -966,6 +971,116 @@ async function applySetting(
   post({ type: "gridChanged", gridOn: settings.gridOn });
 }
 
+// Editor breakpoints mapped onto nodes, pushed to both surfaces.
+// VS Code owns breakpoint UI/state; the graph only visualizes it.
+function postBreakpoints(): void {
+  if (!currentIndex) return;
+  const entries = vscode.debug.breakpoints
+    .filter((breakpoint): breakpoint is vscode.SourceBreakpoint =>
+      breakpoint instanceof vscode.SourceBreakpoint)
+    .map((breakpoint) => ({
+      file: vscode.workspace.asRelativePath(
+        breakpoint.location.uri),
+      line: breakpoint.location.range.start.line + 1,
+      enabled: breakpoint.enabled,
+    }));
+  post({
+    type: "breakpoints",
+    counts: breakpointCountsByNode(currentIndex, entries),
+  });
+}
+
+// Toggle a VS Code breakpoint at a node's body start. The editor
+// gutter, breakpoints view, and graph badge all follow from the
+// same vscode.debug state; nothing is duplicated here.
+function toggleNodeBreakpoint(nodeId: string): void {
+  const node = currentIndex?.nodes.find(
+    (candidate) => candidate.id === nodeId);
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!node || !folder) return;
+  const uri = vscode.Uri.joinPath(folder.uri, node.range.file);
+  const line = (node.range.bodyStartLine ?? node.range.startLine) - 1;
+  const existing = vscode.debug.breakpoints.filter(
+    (breakpoint): breakpoint is vscode.SourceBreakpoint =>
+      breakpoint instanceof vscode.SourceBreakpoint
+      && breakpoint.location.uri.toString() === uri.toString()
+      && breakpoint.location.range.start.line === line);
+  if (existing.length) vscode.debug.removeBreakpoints(existing);
+  else {
+    vscode.debug.addBreakpoints([new vscode.SourceBreakpoint(
+      new vscode.Location(uri, new vscode.Position(line, 0)))]);
+  }
+}
+
+// The user's own VS Code debug session, visualized: a DAP stopped
+// event lights the stack-frame nodes and records timeline events
+// with top-frame locals. Variables/watch/call stack stay in the
+// Run and Debug view; this complements it, never duplicates it.
+async function handleDebugStopped(
+  session: vscode.DebugSession, threadId: number, reason: string,
+): Promise<void> {
+  if (!currentIndex || !graphOpen()) return;
+  let frames: DapStackFrame[] = [];
+  try {
+    const response = await session.customRequest("stackTrace", {
+      threadId, startFrame: 0, levels: 20,
+    }) as { stackFrames?: DapStackFrame[] };
+    frames = response.stackFrames ?? [];
+  } catch {
+    return; // Adapter cannot report a stack; VS Code UI still can.
+  }
+  const mapped = stackFrameNodes(currentIndex, frames, (absolute) => {
+    const relative = vscode.workspace.asRelativePath(absolute);
+    return relative === absolute ? undefined : relative;
+  });
+  if (!mapped.length) return;
+  // Top-frame local variables as tracked values, best-effort.
+  let values: Record<string, string> | undefined;
+  const topFrameId = mapped[0].frame.id;
+  if (topFrameId !== undefined) {
+    try {
+      const scopes = await session.customRequest("scopes", {
+        frameId: topFrameId,
+      }) as { scopes?: Array<{
+        name?: string; variablesReference?: number;
+        presentationHint?: string;
+      }> };
+      const local = scopes.scopes?.find(
+        (scope) => scope.presentationHint === "locals"
+          || /local/i.test(scope.name ?? ""));
+      if (local?.variablesReference) {
+        const variables = await session.customRequest("variables", {
+          variablesReference: local.variablesReference,
+        }) as { variables?: Array<{
+          name?: string; value?: string; type?: string;
+        }> };
+        values = dapVariablesToValues(variables.variables ?? []);
+      }
+    } catch {
+      values = undefined;
+    }
+  }
+  mapped.forEach(({ node }, depth) => {
+    post({
+      type: "liveEvent",
+      nodeId: node.id,
+      atMillis: Date.now(),
+      values: depth === 0 ? values : undefined,
+      source: "debugger",
+      label: depth === 0
+        ? `stopped (${reason})`
+        : `stack frame ${depth}`,
+    });
+  });
+  post({
+    type: "liveState",
+    running: false,
+    note: `VS Code debugger stopped in ${mapped[0].node.name} ` +
+      `(${reason}); ${mapped.length} stack node(s) lit. ` +
+      "Variables and watch stay in the Run and Debug view.",
+  });
+}
+
 // Handle one message coming from the webview. Failures are reported
 // to the webview as an error message, never an unhandled rejection
 // that leaves the panel silently stale.
@@ -1069,6 +1184,9 @@ async function handleMessageInner(
       post({ type: "liveState", running: false, note, reset: true });
       break;
     }
+    case "toggleBreakpoint":
+      toggleNodeBreakpoint(message.nodeId);
+      break;
     case "requestDiff":
       await refreshDiff();
       break;
@@ -1176,6 +1294,29 @@ export function activate(context: vscode.ExtensionContext): void {
             error instanceof Error ? error.message : String(error)}`,
         });
       });
+    }),
+    vscode.debug.registerDebugAdapterTrackerFactory("*", {
+      createDebugAdapterTracker(session) {
+        return {
+          onDidSendMessage(message: unknown) {
+            const stopped = parseStoppedEvent(message);
+            if (stopped) {
+              void handleDebugStopped(
+                session, stopped.threadId, stopped.reason);
+            }
+          },
+        };
+      },
+    }),
+    vscode.debug.onDidChangeBreakpoints(() => postBreakpoints()),
+    vscode.debug.onDidStartDebugSession((session) => {
+      if (graphOpen()) {
+        post({
+          type: "liveState", running: false,
+          note: `VS Code debug session "${session.name}" started; ` +
+            "stopped frames will light on the graph.",
+        });
+      }
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("codecelotGraph") && graphOpen()) {

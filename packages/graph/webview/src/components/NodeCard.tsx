@@ -21,6 +21,8 @@ interface Props {
   // Aggregates for group/file cards.
   changedCount: number;
   budgetMillis: number | undefined;
+  // Editor breakpoints inside this card (VS Code debugger sync).
+  breakpointCount?: number;
   selected: boolean;
   highlighted: boolean;
   lit: boolean;
@@ -99,6 +101,14 @@ export function NodeCard(props: Props) {
             {display.entryPoint && (
               <span className="badge badge-entry" title="Entry point">
                 entry
+              </span>
+            )}
+            {(props.breakpointCount ?? 0) > 0 && (
+              <span
+                className="badge badge-breakpoint"
+                title={`${props.breakpointCount} editor breakpoint(s) inside`}
+              >
+                ● {props.breakpointCount}
               </span>
             )}
             {props.liveBadge && (

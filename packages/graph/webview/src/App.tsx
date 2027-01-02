@@ -67,6 +67,8 @@ export default function App() {
   const [selectedDisplayId, setSelectedDisplayId] = useState<string | null>(null);
   // Live hits per node this session, for route/performance panels.
   const [liveHits, setLiveHits] = useState<Record<string, number>>({});
+  const [breakpointCounts, setBreakpointCounts] =
+    useState<Record<string, number>>({});
   // Debug timeline: recorded hits, scrub position (null follows
   // live), replay, and the shift-click multi-selection filtering it.
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
@@ -252,6 +254,9 @@ export default function App() {
           break;
         case "diff":
           setDiffState(message.diff);
+          break;
+        case "breakpoints":
+          setBreakpointCounts(message.counts);
           break;
         case "mockEditorSync":
           mockSyncSeq.current += 1;
@@ -1054,6 +1059,8 @@ export default function App() {
                     budgetMillis={display.realNodeId
                       ? budgets[display.realNodeId]
                       : undefined}
+                    breakpointCount={display.memberIds.reduce(
+                      (sum, id) => sum + (breakpointCounts[id] ?? 0), 0)}
                     selected={selectedDisplay?.id === display.id
                       || display.memberIds.some((id) => multiSelected.has(id))}
                     highlighted={highlightedId !== null &&
@@ -1130,6 +1137,11 @@ export default function App() {
               postToHost({ type: "openMockEditor", nodeId, inputName, jsonText })}
             mockSync={mockSync}
             mockDefaultView={settings.mockDefaultView}
+            breakpointCount={selectedDisplay.realNodeId
+              ? breakpointCounts[selectedDisplay.realNodeId] ?? 0
+              : undefined}
+            onToggleBreakpoint={isDemo ? undefined : (nodeId) =>
+              postToHost({ type: "toggleBreakpoint", nodeId })}
             timelineHit={scrubEvent
               && scrubEvent.nodeId === selectedDisplay.realNodeId
               ? scrubEvent : undefined}
