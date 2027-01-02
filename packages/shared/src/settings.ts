@@ -26,6 +26,10 @@ export interface GraphSettings {
   // Debugger port for Browser attach (running instance):
   // 6000 is Firefox; Chromium attach uses 9222 unless changed.
   liveBrowserAttachPort: number;
+  // Browser attach: when nothing listens on the debugger port,
+  // the extension launches the browser with its debugger
+  // server flag itself instead of asking for a terminal.
+  liveBrowserAutoLaunch: boolean;
   probeTimeoutMs: number;
   mockDefaultView: "form" | "json";
 }
@@ -48,6 +52,7 @@ export const DEFAULT_SETTINGS: GraphSettings = {
   liveBrowserWebRoot: "",
   liveBrowserCdpUrl: "http://127.0.0.1:9222",
   liveBrowserAttachPort: 6000,
+  liveBrowserAutoLaunch: true,
   probeTimeoutMs: 5000,
   mockDefaultView: "form",
 };
@@ -70,6 +75,7 @@ export function validateSetting(
   switch (key) {
     case "gridOn":
     case "hideFilteredDefault":
+    case "liveBrowserAutoLaunch":
       return typeof value === "boolean" ? { key, value } : undefined;
     case "liveRunSource":
       return value === "auto" || value === "package"

@@ -209,6 +209,16 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
           }}
         />
       </Row>
+      <Row
+        label="Browser attach auto-launch"
+        description="Attach mode: if no debugger server answers, the extension launches the browser itself — Firefox in a separate dev profile beside your normal window, flags seeded, URL/port from these settings. Off = pure attach, you start the browser"
+      >
+        <Toggle
+          on={settings.liveBrowserAutoLaunch}
+          label="Toggle browser attach auto-launch"
+          onChange={(next) => onUpdate("liveBrowserAutoLaunch", next)}
+        />
+      </Row>
       <Row label="Browser CDP URL" description="Chromium-only remote debugging address for the CDP fallback">
         {text("liveBrowserCdpUrl", "http://127.0.0.1:9222")}
       </Row>

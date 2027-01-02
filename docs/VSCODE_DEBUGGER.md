@@ -107,8 +107,22 @@ is a first-class frontend source: Firefox
 `request: "attach"` to the debugger server on port 6000
 (`liveBrowserAttachPort`; one-time about:config remote flags
 + `firefox -start-debugger-server`, snap included), Chromium
-family js-debug attach on 9222. A TCP preflight names those
-steps when nothing answers; arming, tracker lighting,
+family js-debug attach on 9222. Auto-launch
+(`liveBrowserAutoLaunch`, default on): when the TCP
+preflight finds nothing listening, the host spawns the
+detected browser detached with its debugger flag (Firefox
+`--profile <devProfile> -no-remote -start-debugger-server
+<port> <url>`, URL/port from Settings, dev profile seeded
+with the remote-debugger prefs and snap-safe location, so
+it runs beside the user's normal Firefox; Chromium
+`--remote-debugging-port` plus a globalStorage
+`--user-data-dir` profile), polls the port for up to 15s,
+then attaches; a port that never opens names the
+profile-forwarding fallback (quit Firefox, Start live).
+Stop detaches only and never kills the browser, including
+one we launched. With auto-launch off, the TCP preflight
+names the manual steps when nothing answers; arming,
+tracker lighting,
 timeline, and auto-continue match launch mode, and Stop
 detaches only — the browser keeps running. This is the
 convenient path for single-instance browsers whose launch
