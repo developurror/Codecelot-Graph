@@ -111,7 +111,7 @@ family js-debug attach on 9222. Auto-launch
 (`liveBrowserAutoLaunch`, default on): when the TCP
 preflight finds nothing listening, the host spawns the
 detected browser detached with its debugger flag (Firefox
-`-P codecelot-graph-dev --new-instance -start-debugger-server <port> <url>` on snap/flatpak (registered profile; `-no-remote` was removed in Firefox 131), `--profile <devProfile> --new-instance …` native, URL/port from Settings, dev profile seeded
+`-P codecelot-graph-dev --new-instance -start-debugger-server <port> <url>` on snap/flatpak (profile registered by editing profiles.ini directly — `-CreateProfile` silently does nothing while Firefox runs — with a one-time backup, existing sections and installs.ini untouched, re-read verified before launch; `-no-remote` was removed in Firefox 131), `--profile <devProfile> --new-instance …` native, URL/port from Settings, dev profile seeded
 with the remote-debugger prefs and snap-safe location, so
 it runs beside the user's normal Firefox; Chromium
 `--remote-debugging-port` plus a globalStorage

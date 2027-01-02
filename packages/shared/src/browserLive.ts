@@ -726,27 +726,128 @@ export const FIREFOX_DEV_PROFILE_PREFS = [
 ].join("\n");
 
 
-// Registered dev profile for confined installs (snap/flatpak).
-// Firefox creates it (-CreateProfile) and records it in
-// profiles.ini inside its own data folder, so launching by
-// name (-P) never passes an absolute path through snap/flatpak
-// path translation. An unregistered --profile path under
-// ~/snap/firefox/common made the snap build fall back to the
-// locked default profile: "Firefox is already running, but
-// is not responding" and no debugger server.
+// Registered dev profile for confined installs (snap/flatpak),
+// launched by name (-P) so no absolute path crosses snap/flatpak
+// path translation. Registration is done by editing
+// profiles.ini directly: asking Firefox to create it
+// (-CreateProfile) silently does nothing while Firefox is
+// already running (the request forwards to the running
+// instance), and an unregistered --profile path made the snap
+// build fall back to the locked default profile: "Firefox is
+// already running, but is not responding", no debugger server.
 export const FIREFOX_DEV_PROFILE_NAME = "codecelot-graph-dev";
+export const FIREFOX_DEV_PROFILE_PATH =
+  "codecelot-graph-dev.default";
 
-export function buildFirefoxCreateProfileCommand(options: {
-  executable?: string;
-  profileName?: string;
-}): BrowserAutoLaunchCommand {
-  return {
-    command: options.executable?.trim() || "firefox",
-    args: [
-      "--new-instance", "-CreateProfile",
-      options.profileName ?? FIREFOX_DEV_PROFILE_NAME,
-    ],
+export interface FirefoxProfileRegistration {
+  // Full profiles.ini text to write (unchanged input when the
+  // profile was already registered).
+  text: string;
+  changed: boolean;
+  // Path entry for the dev profile, relative to profiles.ini.
+  profilePath: string;
+}
+
+// Add the dev profile to profiles.ini text, preserving every
+// existing section byte-for-byte (default profile, [General],
+// [Install...] dedicated-profile sections, Profile Groups
+// metadata): append one [ProfileN] section, never mark it
+// Default, never touch installs.ini. Idempotent when the
+// profile is already registered; repairs a same-name section
+// that is missing its Path. A desired Path already used by a
+// different profile gets a numeric suffix instead of stealing
+// that profile's folder.
+export function registerFirefoxProfileInIni(
+  profilesIni: string,
+  profileName: string = FIREFOX_DEV_PROFILE_NAME,
+  desiredPath: string = FIREFOX_DEV_PROFILE_PATH,
+): FirefoxProfileRegistration {
+  const newline = profilesIni.includes("\r\n") ? "\r\n" : "\n";
+  const lines = profilesIni.split(/\r?\n/);
+  let maxProfileIndex = -1;
+  const usedPaths = new Set<string>();
+  let nameSectionStart = -1;
+  let nameLine = -1;
+  let sectionStart = -1;
+  let sectionName: string | undefined;
+  let sectionPath: string | undefined;
+  let registeredPath: string | undefined;
+  const flush = () => {
+    if (sectionPath) usedPaths.add(sectionPath);
+    if (sectionName === profileName) {
+      nameSectionStart = sectionStart;
+      if (sectionPath) registeredPath = sectionPath;
+    }
   };
+  let inProfileSection = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const header = /^\[Profile(\d+)\]$/.exec(line);
+    if (line.startsWith("[")) {
+      flush();
+      sectionStart = i;
+      sectionName = undefined;
+      sectionPath = undefined;
+      inProfileSection = header !== null;
+      if (header) {
+        maxProfileIndex = Math.max(
+          maxProfileIndex, Number(header[1]));
+      }
+      continue;
+    }
+    if (!inProfileSection) continue;
+    const eq = line.indexOf("=");
+    if (eq < 0) continue;
+    const key = line.slice(0, eq).trim();
+    const value = line.slice(eq + 1).trim();
+    if (key === "Name") {
+      sectionName = value;
+      if (value === profileName) nameLine = i;
+    } else if (key === "Path") sectionPath = value;
+  }
+  flush();
+  if (registeredPath) {
+    // Already registered: caller writes nothing.
+    return {
+      text: profilesIni, changed: false,
+      profilePath: registeredPath,
+    };
+  }
+  let profilePath = desiredPath;
+  for (let suffix = 1; usedPaths.has(profilePath); suffix++) {
+    profilePath = desiredPath.replace(
+      /\.default$/, `-${suffix}.default`);
+    if (profilePath === desiredPath) {
+      profilePath = `${desiredPath}-${suffix}`;
+    }
+  }
+  if (nameSectionStart >= 0) {
+    // Same-name section without a Path: repair it in place.
+    const insertAt = nameLine >= 0
+      ? nameLine + 1 : nameSectionStart + 1;
+    lines.splice(insertAt, 0,
+      "IsRelative=1", `Path=${profilePath}`);
+    return {
+      text: lines.join(newline), changed: true, profilePath,
+    };
+  }
+  let text = profilesIni;
+  if (text && !text.endsWith("\n")) text += newline;
+  if (text && !/\n\s*\n$/.test(text.replace(/\r\n/g, "\n"))) {
+    text += newline;
+  }
+  if (!text) {
+    text = ["[General]", "StartWithLastProfile=1", "Version=2",
+      "", ""].join(newline);
+  }
+  text += [
+    `[Profile${maxProfileIndex + 1}]`,
+    `Name=${profileName}`,
+    "IsRelative=1",
+    `Path=${profilePath}`,
+    "",
+  ].join(newline);
+  return { text, changed: true, profilePath };
 }
 
 // Where profiles.ini lives per install kind (host side).

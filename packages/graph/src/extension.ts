@@ -6,8 +6,9 @@
 import * as vscode from "vscode";
 import { execFile, spawn } from "node:child_process";
 import {
-  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync,
-  readlinkSync, realpathSync, rmSync, writeFileSync,
+  appendFileSync, copyFileSync, existsSync, mkdirSync,
+  readFileSync, readdirSync, readlinkSync, realpathSync,
+  renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { connect } from "node:net";
@@ -39,7 +40,7 @@ import {
   detectWebRoot, pickMainBundle, frontendScriptUrls,
   FIREFOX_EXECUTABLE_CANDIDATES, firefoxLaunchFailureGuidance,
   FIREFOX_DEV_PROFILE_NAME, FIREFOX_DEV_PROFILE_PREFS,
-  FIREFOX_PROFILE_LOCK_FILES, buildFirefoxCreateProfileCommand,
+  FIREFOX_PROFILE_LOCK_FILES, registerFirefoxProfileInIni,
   firefoxDevProfileDir, firefoxProfilesIniPath,
   classifyFirefoxLock, firefoxTmpDir,
   parseFirefoxProfilePath, parseParentLockPid,
@@ -113,6 +114,68 @@ function seedFirefoxDevPrefs(profileDir: string): string | undefined {
     return undefined;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
+  }
+}
+
+// Register the dev profile in profiles.ini ourselves.
+// Asking Firefox (-CreateProfile) silently does nothing while
+// Firefox is running, which left the profile unregistered and
+// the launch falling back to the locked default profile.
+// Manual registration works beside a running Firefox: append
+// one [ProfileN] section (existing sections, [Install...]
+// dedicated-profile entries and installs.ini untouched, the
+// dev profile never becomes Default), back the original up
+// once, write atomically, then re-read and verify the entry
+// is really there before launching by name. Any failure is
+// loud, with the exact path, instead of a doomed launch.
+function registerFirefoxDevProfile(
+  iniPath: string,
+): { profileDir: string } | { error: string } {
+  try {
+    if (!existsSync(iniPath)) {
+      return {
+        error: `profiles.ini not found at ${iniPath}; launch ` +
+          "Firefox once normally so it creates its profile " +
+          "folder, then Start live again",
+      };
+    }
+    const registration = registerFirefoxProfileInIni(
+      readFileSync(iniPath, "utf8"));
+    const profileDir = resolveFirefoxProfileDir(
+      iniPath, registration.profilePath);
+    mkdirSync(profileDir, { recursive: true });
+    if (registration.changed) {
+      const backupPath = `${iniPath}.codecelot-graph.bak`;
+      if (!existsSync(backupPath)) {
+        copyFileSync(iniPath, backupPath);
+      }
+      const tmpPath = `${iniPath}.codecelot-graph.tmp`;
+      writeFileSync(tmpPath, registration.text);
+      renameSync(tmpPath, iniPath);
+    }
+    const verified = parseFirefoxProfilePath(
+      readFileSync(iniPath, "utf8"), FIREFOX_DEV_PROFILE_NAME);
+    if (verified !== registration.profilePath) {
+      return {
+        error: `dev profile registration did not stick in ` +
+          `${iniPath} (expected Path=` +
+          `${registration.profilePath}, re-read found ` +
+          `${verified ?? "no entry"}); Firefox may have ` +
+          "rewritten profiles.ini, Start live again",
+      };
+    }
+    if (!existsSync(profileDir)) {
+      return {
+        error: `dev profile folder missing at ${profileDir} ` +
+          `after registering it in ${iniPath}`,
+      };
+    }
+    return { profileDir };
+  } catch (error) {
+    return {
+      error: `${iniPath}: ` +
+        (error instanceof Error ? error.message : String(error)),
+    };
   }
 }
 
@@ -1123,14 +1186,17 @@ async function startLiveChosen(
         // Firefox: dedicated dev profile with --new-instance
         // (-no-remote was removed in Firefox 131), so it opens
         // as a second window beside the user's normal Firefox.
-        // Confined installs (snap/flatpak) use a registered
-        // profile launched by name (-P): Firefox creates it
-        // inside its confinement, so no absolute --profile
-        // path crosses snap path translation -- that fallback
-        // to the locked default profile was the "already
-        // running" dialog. Native uses a profile folder.
-        // URL/port come from Settings; debugger prefs are
-        // per-profile, seeded without clobbering.
+        // Confined installs (snap/flatpak) use a profile
+        // registered in profiles.ini and launched by name
+        // (-P): no absolute --profile path crosses snap path
+        // translation. Registration edits profiles.ini
+        // directly because -CreateProfile silently does
+        // nothing while Firefox runs; if registration fails
+        // we stop loud instead of launching an unregistered
+        // path into the locked default profile. Native uses
+        // a profile folder. URL/port come from Settings;
+        // debugger prefs are per-profile, seeded without
+        // clobbering.
         let profileDir: string | undefined;
         let profileName: string | undefined;
         if (browserKind === "firefox") {
@@ -1139,33 +1205,18 @@ async function startLiveChosen(
             const iniPath = firefoxProfilesIniPath({
               kind, homeDir: resolveRealHomeDir(homedir()),
             });
-            const readProfileDir = (): string | undefined => {
-              try {
-                const entry = parseFirefoxProfilePath(
-                  readFileSync(iniPath, "utf8"),
-                  FIREFOX_DEV_PROFILE_NAME);
-                return entry
-                  ? resolveFirefoxProfileDir(iniPath, entry)
-                  : undefined;
-              } catch {
-                return undefined;
-              }
-            };
-            profileDir = readProfileDir();
-            if (!profileDir) {
-              const create = buildFirefoxCreateProfileCommand({
-                executable,
-              });
-              await new Promise<void>((resolve) => {
-                execFile(create.command, create.args,
-                  { timeout: 20_000 }, () => resolve());
-              });
-              if (cb.isCancelled()) return;
-              profileDir = readProfileDir();
+            const registered = registerFirefoxDevProfile(iniPath);
+            if ("error" in registered) {
+              cb.onState(false,
+                "Live browser attach: could not register the " +
+                "Firefox dev profile: " + registered.error +
+                ". Nothing was armed; the backend side is " +
+                "unaffected.");
+              return;
             }
-            if (profileDir) profileName = FIREFOX_DEV_PROFILE_NAME;
-          }
-          if (!profileName) {
+            profileDir = registered.profileDir;
+            profileName = FIREFOX_DEV_PROFILE_NAME;
+          } else {
             profileDir = firefoxDevProfileDir({
               kind,
               globalStorageDir: context.globalStorageUri.fsPath,
