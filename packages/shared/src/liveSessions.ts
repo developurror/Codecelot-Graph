@@ -24,6 +24,14 @@ export interface LiveSideState<S> {
   failed: boolean;
   note: string;
   generation: number;
+  // Generation that already reported a terminal (not running)
+  // note. A session registering after that -- the synchronous
+  // failure-then-register race -- must not resurrect running.
+  endedGeneration?: number;
+  // Generation of a start still in flight, for the double-start
+  // guard: a second start for the same side is refused while
+  // the first is between begin and register/failure.
+  startingGeneration?: number;
 }
 
 // A not-running note that reads as a failure. Configured sides
@@ -63,12 +71,67 @@ export class LiveSessionManager<S extends { stop: () => void }> {
     return this.state(side).generation === generation;
   }
 
-  setSession(side: LiveSide, session: S, choiceKind: string): void {
+  isStarting(side: LiveSide): boolean {
+    return this.state(side).startingGeneration !== undefined;
+  }
+
+  // Begin a start for one side: stop its old session, bump its
+  // generation, mark it starting. Returns the new generation,
+  // or undefined when a start for this side is already in
+  // flight (double start: the in-flight start is left alone,
+  // never stopped or replaced underneath itself).
+  beginStart(side: LiveSide): number | undefined {
     const entry = this.state(side);
+    if (entry.startingGeneration !== undefined) return undefined;
+    this.stopSide(side);
+    const generation = this.bumpGeneration(side);
+    entry.startingGeneration = generation;
+    entry.endedGeneration = undefined;
+    return generation;
+  }
+
+  // The start attempt finished (registered, failed, or gave
+  // up): the side may be started again. Only the matching
+  // generation clears the mark, so a stale finisher cannot
+  // unguard a newer start.
+  endStart(side: LiveSide, generation: number): void {
+    const entry = this.state(side);
+    if (entry.startingGeneration === generation) {
+      entry.startingGeneration = undefined;
+    }
+  }
+
+  // Register a started session. With a generation, a stale or
+  // already-ended start is refused and its session stopped:
+  // a starter that reported failure synchronously and only
+  // then registers must not flip the side back to running.
+  // Returns whether the session was accepted.
+  setSession(
+    side: LiveSide, session: S, choiceKind: string,
+    generation?: number,
+  ): boolean {
+    const entry = this.state(side);
+    if (generation !== undefined
+      && (generation !== entry.generation
+        || entry.endedGeneration === generation)) {
+      try {
+        session.stop();
+      } catch { /* refusing is the point; stop is best effort */ }
+      return false;
+    }
+    if (entry.session && entry.session !== session) {
+      const old = entry.session;
+      entry.session = undefined;
+      try {
+        old.stop();
+      } catch { /* replaced either way */ }
+    }
     entry.session = session;
     entry.choiceKind = choiceKind;
     entry.running = true;
     entry.failed = false;
+    entry.endedGeneration = undefined;
+    return true;
   }
 
   session(side: LiveSide): S | undefined {
@@ -81,12 +144,43 @@ export class LiveSessionManager<S extends { stop: () => void }> {
 
   setNote(side: LiveSide, running: boolean, note: string): void {
     const entry = this.state(side);
-    entry.running = running;
-    entry.note = redactSecrets(note);
-    entry.failed = !running && liveNoteIsError(note);
-    if (!running) {
-      entry.session = undefined;
-      entry.choiceKind = undefined;
+    if (running) {
+      // A running note after a terminal note for the same
+      // generation is a resurrection attempt; ignore it.
+      if (entry.endedGeneration === entry.generation) return;
+      entry.running = true;
+      entry.note = redactSecrets(note);
+      entry.failed = false;
+      return;
+    }
+    const alreadyEnded = entry.endedGeneration === entry.generation;
+    entry.running = false;
+    entry.endedGeneration = entry.generation;
+    entry.startingGeneration = undefined;
+    if (!alreadyEnded || !entry.note) {
+      entry.note = redactSecrets(note);
+      entry.failed = liveNoteIsError(note);
+    }
+    // A terminal note stops the session, not just forgets it:
+    // inspector-closed / session-ended reports used to leave
+    // the child process or compose service running. Cleared
+    // before stop so a stop that reports its own terminal
+    // note cannot recurse or overwrite the first note.
+    const session = entry.session;
+    entry.session = undefined;
+    entry.choiceKind = undefined;
+    if (session) {
+      try {
+        session.stop();
+      } catch (error) {
+        const message = error instanceof Error
+          ? error.message : String(error);
+        if (!entry.note.includes("Stopping reported")) {
+          entry.note = redactSecrets(
+            `${entry.note} Stopping reported: ${message}`.trim());
+          entry.failed = entry.failed || liveNoteIsError(entry.note);
+        }
+      }
     }
   }
 
@@ -133,6 +227,7 @@ export class LiveSessionManager<S extends { stop: () => void }> {
   // session's own stop reported one.
   stopSide(side: LiveSide): string {
     const entry = this.state(side);
+    entry.startingGeneration = undefined;
     this.bumpGeneration(side);
     const session = entry.session;
     entry.session = undefined;

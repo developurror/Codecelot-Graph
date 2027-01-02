@@ -7,9 +7,9 @@ import * as vscode from "vscode";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
-  appendFileSync, copyFileSync, existsSync, mkdirSync,
+  appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync,
   readFileSync, readdirSync, readlinkSync, realpathSync,
-  renameSync, rmSync, statSync, writeFileSync,
+  renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { connect } from "node:net";
@@ -48,7 +48,8 @@ import {
   firefoxPathDiagnostic, resolveHomeDir,
   armedLogMessage, isWithinHitCooldown, parseArmedLogOutput,
   shouldAutoContinue, userActionNodesFor, validateBrowserUrl,
-  confinedFirefoxProfileDir, isFirefoxDevProfileDirName,
+  confinedFirefoxProfileDir, confinedRealFirefoxProfileDir,
+  isFirefoxDevProfileDirName,
   parseFirefoxProfileEntry,
   type FirefoxInstallKind,
   type FrontendPreflight, type WebRootCandidate,
@@ -70,6 +71,7 @@ import {
   classifyComposeService, composeOverrideYaml, detectPackageScripts,
   findComposeFile, findConfiguredLiveEntry,
   isFlagLikeLiveName, liveRunSourceOrder, parseComposeServices,
+  parseNodeOptionsInspect,
   type ComposeService, type NodeServiceClassification,
   type PackageScript,
 } from "../../shared/src/liveRun.ts";
@@ -141,15 +143,77 @@ function detectFirefox(configured?: string) {
   }));
 }
 
+// Symlink confinement for a dev profile folder, checked
+// before seeding, creating, or recursively deleting it: the
+// folder itself or a component under the anchor (Profiles/)
+// being a symlink means the real folder is somewhere the
+// lexical name does not say, and writing/deleting through it
+// would touch that other place. The anchor itself may resolve
+// through a symlink (symlinked home). Returns an error string
+// or undefined when confined.
+function firefoxProfileSymlinkError(
+  profileDir: string, anchorDir?: string,
+): string | undefined {
+  const anchor = anchorDir ?? path.dirname(profileDir);
+  try {
+    // Every existing component below the anchor.
+    const relative = path.relative(anchor, profileDir);
+    if (relative.startsWith("..")) {
+      return `dev profile ${profileDir} is outside ${anchor}`;
+    }
+    let current = anchor;
+    for (const part of relative.split(path.sep).filter(Boolean)) {
+      current = path.join(current, part);
+      let stat;
+      try {
+        stat = lstatSync(current);
+      } catch {
+        break; // does not exist yet; nothing to follow
+      }
+      if (stat.isSymbolicLink()) {
+        return `dev profile path ${current} is a symlink to ` +
+          `${readlinkSync(current)}; refusing to seed or ` +
+          "delete through it. Remove the symlink, then " +
+          "Start live again";
+      }
+    }
+    const realProfile = existsSync(profileDir)
+      ? safeRealpath(profileDir) : undefined;
+    const realAnchor = existsSync(anchor)
+      ? safeRealpath(anchor) : undefined;
+    if (!confinedRealFirefoxProfileDir({
+      profileDir, realProfileDir: realProfile,
+      anchorDir: anchor, realAnchorDir: realAnchor,
+    })) {
+      return `dev profile ${profileDir} resolves to ` +
+        `${realProfile ?? "an unexpected place"}; refusing ` +
+        "to seed or delete through a redirected profile folder";
+    }
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 // Seed debugger prefs into a dev profile without clobbering
 // changes made inside it: append only the missing lines.
 function seedFirefoxDevPrefs(profileDir: string): string | undefined {
   if (!isFirefoxDevProfileDirName(profileDir)) {
     return `refusing to seed prefs in unexpected folder ${profileDir}`;
   }
+  const symlinkError = firefoxProfileSymlinkError(profileDir);
+  if (symlinkError) return symlinkError;
   try {
     mkdirSync(profileDir, { recursive: true });
+    const afterError = firefoxProfileSymlinkError(profileDir);
+    if (afterError) return afterError;
     const prefsPath = path.join(profileDir, "prefs.js");
+    try {
+      if (lstatSync(prefsPath).isSymbolicLink()) {
+        return `refusing to seed prefs through symlinked ` +
+          `${prefsPath}`;
+      }
+    } catch { /* no prefs.js yet */ }
     const existing = existsSync(prefsPath)
       ? readFileSync(prefsPath, "utf8") : "";
     const missing = FIREFOX_DEV_PROFILE_PREFS.split("\n")
@@ -214,7 +278,14 @@ function registerFirefoxDevProfile(
           "remove that profile entry, then Start live again",
       };
     }
+    const iniDir = path.dirname(iniPath);
+    const symlinkError = firefoxProfileSymlinkError(
+      profileDir, iniDir);
+    if (symlinkError) return { error: symlinkError };
     mkdirSync(profileDir, { recursive: true });
+    const afterError = firefoxProfileSymlinkError(
+      profileDir, iniDir);
+    if (afterError) return { error: afterError };
     if (registration.changed) {
       const backupPath = `${iniPath}.codecelot-graph.bak`;
       if (!existsSync(backupPath)) {
@@ -307,11 +378,22 @@ async function repairFirefoxDevProfile(
   // Recursive delete only ever targets a folder whose name is
   // provably our dev profile; anything else is hands off.
   if (!isFirefoxDevProfileDirName(profileDir)) return;
+  try {
+    if (lstatSync(profileDir).isSymbolicLink()) {
+      // Delete the link itself, never its target: a fresh
+      // real folder can be created in its place.
+      unlinkSync(profileDir);
+      return;
+    }
+  } catch { /* does not exist yet */ }
+  if (firefoxProfileSymlinkError(profileDir)) return;
   const state = firefoxLockState(profileDir);
   if (state !== "stale") return;
   if (!await anyFirefoxProcessRunning()) {
     try {
-      rmSync(profileDir, { recursive: true, force: true });
+      if (!firefoxProfileSymlinkError(profileDir)) {
+        rmSync(profileDir, { recursive: true, force: true });
+      }
     } catch { /* fall through to lock removal */ }
   }
   for (const name of FIREFOX_PROFILE_LOCK_FILES) {
@@ -372,6 +454,9 @@ let browserFirefoxExecutable: string | undefined;
 // notes differ — attach detaches only, browser keeps running.
 let browserAttachMode = false;
 let browserAttachPort = 6000;
+// Stop landed while startDebugging was in flight and the
+// session had not surfaced yet: stop it the moment it does.
+let browserStopOnStartUntil = 0;
 let probeSequence = 0;
 
 // Open mock JSON editors, one per structured input. The document
@@ -860,6 +945,7 @@ type LiveRunChoice =
 
 // Callbacks bound to one side and one start generation.
 interface SideCallbacks {
+  generation: number;
   onNode: (nodeId: string, values?: Record<string, string>) => void;
   onState: (running: boolean, note: string) => void;
   isCancelled: () => boolean;
@@ -883,13 +969,21 @@ async function startLiveChosen(
   const index = currentIndex;
   const config = vscode.workspace.getConfiguration("codecelotGraph");
   const settings = readSettings(context);
-  const callbacksFor = (side: LiveSide): SideCallbacks => {
+  const callbacksFor = (side: LiveSide): SideCallbacks | undefined => {
     // Starting a side replaces only that side: stop its old
     // session, bump its generation, leave the other running.
-    liveSessions.stopSide(side);
-    const generation = liveSessions.bumpGeneration(side);
+    // A second start for the same side while one is in flight
+    // is refused (undefined): the in-flight start is never
+    // stopped or replaced underneath itself.
+    const generation = liveSessions.beginStart(side);
+    if (generation === undefined) return undefined;
     const isCancelled = () => !liveSessions.isCurrent(side, generation);
+    // A terminal note ends this start: later notes/registers
+    // from the same starter (synchronous failure, then the
+    // session object registers) must not resurrect running.
+    let ended = false;
     return {
+      generation,
       isCancelled,
       onNode: (nodeId, values) => {
         if (isCancelled()) return;
@@ -905,13 +999,15 @@ async function startLiveChosen(
         }
       },
       onState: (running, note) => {
-        if (isCancelled()) return;
+        if (isCancelled() || ended) return;
+        if (!running) ended = true;
         liveSessions.setNote(side, running, note);
         postLiveState();
       },
       register: (session, choiceKind) => {
-        if (isCancelled()) { session.stop(); return; }
-        liveSessions.setSession(side, session, choiceKind);
+        if (isCancelled() || ended) { session.stop(); return; }
+        liveSessions.setSession(
+          side, session, choiceKind, generation);
       },
     };
   };
@@ -1009,11 +1105,17 @@ async function startLiveChosen(
         "script in package.json, then Start live again.");
       return;
     }
-    if (await portInUse(9229)) {
+    const existingInspect = parseNodeOptionsInspect(
+      process.env.NODE_OPTIONS);
+    const inspectPort = existingInspect.enabled
+      || existingInspect.inspectPortOnly
+      ? existingInspect.port : 9229;
+    if (inspectPort > 0 && await portInUse(inspectPort)) {
       cb.onState(false,
-        "Live package mode: port 9229 is already in use, so the " +
-        "inspector cannot bind there. Stop whatever holds it, or " +
-        "choose Attach if that is your app already running.");
+        `Live package mode: port ${inspectPort} is already in ` +
+        "use, so the inspector cannot bind there. Stop " +
+        "whatever holds it, or choose Attach if that is your " +
+        "app already running.");
       return;
     }
     if (cb.isCancelled()) return;
@@ -1615,10 +1717,20 @@ async function startLiveChosen(
     const started = await vscode.debug.startDebugging(
       folder, debugConfig as unknown as vscode.DebugConfiguration);
     if (cb.isCancelled()) {
+      // Stop landed while the debugger was starting: the
+      // session that just started is ours to stop, not a
+      // running browser left behind with no owner.
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
-        browserHitCooldown.clear();
+      browserHitCooldown.clear();
+      const session = browserDebugSession;
+      browserDebugSession = undefined;
+      if (started && session) {
+        void vscode.debug.stopDebugging(session);
+      } else if (started) {
+        browserStopOnStartUntil = Date.now() + 10_000;
+      }
       return;
     }
     if (!started) {
@@ -1705,15 +1817,26 @@ async function startLiveChosen(
       postLiveState();
       return;
     }
-    const cb = callbacksFor(liveSideForChoice(choice.kind));
-    switch (choice.kind) {
-      case "attach": runAttach(cb); break;
-      case "command": runCommand(cb); break;
-      case "package": await runPackage(choice.script, cb); break;
-      case "compose": await runCompose(choice.service, cb); break;
-      case "browser": await runBrowser(cb); break;
-      case "browserAttach": await runBrowser(cb, "attach"); break;
-      case "browserCdp": await runBrowserCdp(cb); break;
+    const side = liveSideForChoice(choice.kind);
+    const cb = callbacksFor(side);
+    if (!cb) {
+      postLiveState(
+        `Live ${side} is already starting; wait for it to ` +
+        "settle, or Stop live first.");
+      return;
+    }
+    try {
+      switch (choice.kind) {
+        case "attach": runAttach(cb); break;
+        case "command": runCommand(cb); break;
+        case "package": await runPackage(choice.script, cb); break;
+        case "compose": await runCompose(choice.service, cb); break;
+        case "browser": await runBrowser(cb); break;
+        case "browserAttach": await runBrowser(cb, "attach"); break;
+        case "browserCdp": await runBrowserCdp(cb); break;
+      }
+    } finally {
+      liveSessions.endStart(side, cb.generation);
     }
   };
 
@@ -2626,6 +2749,12 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.debug.onDidChangeBreakpoints(() => postBreakpoints()),
     vscode.languages.onDidChangeDiagnostics(() => postDiagnostics()),
     vscode.debug.onDidStartDebugSession((session) => {
+      if (session.name === BROWSER_SESSION_NAME
+        && Date.now() < browserStopOnStartUntil) {
+        browserStopOnStartUntil = 0;
+        void vscode.debug.stopDebugging(session);
+        return;
+      }
       if (session.name === BROWSER_SESSION_NAME) {
         browserDebugSession = session;
       }

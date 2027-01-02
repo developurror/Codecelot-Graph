@@ -8,6 +8,7 @@
 // numbers may not match TypeScript source lines.
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { connect } from "node:net";
 import type { GraphIndex, GraphNode } from "../../shared/src/types.js";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,7 +21,9 @@ import {
   decodeInlineSourceMap, decodeSourceMap, generatedPositionFor,
   sourceIndexForFile, type DecodedSourceMap,
 } from "../../shared/src/sourceMap.ts";
-import { appendNodeOptions } from "../../shared/src/liveRun.ts";
+import {
+  resolveNodeOptionsInspect,
+} from "../../shared/src/liveRun.ts";
 import {
   clientArmableNodes, pickBrowserTarget, viteScriptMatchesFile,
 } from "../../shared/src/browserLive.ts";
@@ -742,6 +745,51 @@ export interface StartLiveOptions {
   inspectPort?: number;
 }
 
+// True when something already listens on host:port. Used
+// before spawning with NODE_OPTIONS: an inspector answering
+// there before our process exists belongs to someone else,
+// and polling must never attach to that foreign process.
+function inspectorPortOccupied(
+  host: string, port: number,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host, port });
+    const done = (occupied: boolean) => {
+      socket.destroy();
+      resolve(occupied);
+    };
+    socket.setTimeout(400, () => done(false));
+    socket.on("connect", () => done(true));
+    socket.on("error", () => done(false));
+  });
+}
+
+// True when pid is the spawned child or one of its
+// descendants (npm run spawns the real Node app below it),
+// read from /proc where available. Undefined when the
+// platform cannot answer; the port precheck is the guard
+// there.
+function isSpawnedDescendant(
+  pid: number, childPid: number | undefined,
+): boolean | undefined {
+  if (!childPid) return undefined;
+  if (pid === childPid) return true;
+  let current = pid;
+  for (let depth = 0; depth < 32; depth++) {
+    let status: string;
+    try {
+      status = readFileSync(`/proc/${current}/status`, "utf8");
+    } catch {
+      return undefined;
+    }
+    const parent = Number(status.match(/^PPid:\s*(\d+)$/m)?.[1]);
+    if (!parent || parent === current) return false;
+    if (parent === childPid) return true;
+    current = parent;
+  }
+  return false;
+}
+
 // Spawn mode: run the command with the inspector attached.
 export function startLive(
   command: string,
@@ -767,13 +815,23 @@ export function startLive(
     if (name) envAssignments[name] = rest.join("=");
   }
   const isNode = parts[0] === "node" || parts[0].endsWith("/node");
-  const inspectPort = options.inspectPort ?? 9229;
+  const requestedPort = options.inspectPort ?? 9229;
   const env: NodeJS.ProcessEnv = { ...process.env, ...envAssignments };
-  if (options.nodeOptionsInspect) {
-    env.NODE_OPTIONS = appendNodeOptions(
+  // Existing NODE_OPTIONS inspect flags win: their port is the
+  // attach target, --inspect-brk/-wait pauses are ours to
+  // release, and a --require ./--inspect-hook value is not an
+  // inspect flag at all.
+  const resolvedInspect = options.nodeOptionsInspect
+    ? resolveNodeOptionsInspect(
       envAssignments.NODE_OPTIONS ?? process.env.NODE_OPTIONS,
-      `--inspect=127.0.0.1:${inspectPort}`);
-  }
+      requestedPort)
+    : undefined;
+  if (resolvedInspect) env.NODE_OPTIONS = resolvedInspect.nodeOptions;
+  const inspectPort = resolvedInspect?.port ?? requestedPort;
+  const inspectHost = resolvedInspect
+    && !["0.0.0.0", "::", "*"].includes(resolvedInspect.host)
+    ? resolvedInspect.host : "127.0.0.1";
+  const breakAtStart = resolvedInspect?.breakAtStart ?? false;
   // --inspect-brk pauses the app until the inspector connects and
   // breakpoints are armed, so one-shot scripts still light nodes
   // instead of finishing before the session attaches. Plain node
@@ -781,137 +839,212 @@ export function startLive(
   const args = isNode && !options.nodeOptionsInspect
     ? ["--inspect-brk=127.0.0.1:0", ...parts.slice(1)]
     : parts.slice(1);
-  const child: ChildProcess = options.argv?.length
-    ? spawn(options.argv[0], options.argv.slice(1), {
-        cwd,
-        detached: process.platform !== "win32",
-        env,
-      })
-    : isNode && !options.nodeOptionsInspect
-    ? spawn(parts[0], args, {
-        cwd,
-        detached: process.platform !== "win32",
-        env,
-      })
-    : spawn(command, {
-        cwd,
-        shell: true,
-        detached: process.platform !== "win32",
-        env,
-      });
+
+  let child: ChildProcess | undefined;
   let session: { detach: () => void } | null = null;
   let stopped = false;
   let stderrHead = "";
+  // Inspector ids our own child's stderr announced. A poll
+  // target with a different id is a foreign process.
+  const ownInspectorIds = new Set<string>();
 
-  child.stderr?.on("data", (chunk: Buffer) => {
-    const text = chunk.toString();
-    if (stderrHead.length < 4000) {
-      stderrHead = (stderrHead + text).slice(0, 4000);
-    }
-    if (/Waiting for the debugger to disconnect/.test(text)) {
-      // The spawned process ended while the inspector held it
-      // open. Say what ran and how it ended, then let it go.
+  const connectOwnInspector = (wsUrl: string) => {
+    if (session || stopped) return;
+    session = connectInspector(wsUrl, index, [], onNode,
+      () => onState(true,
+        "Live: Node inspector attached, breakpoints armed."),
+      () => {},
+      (note) => onState(true, note), cwd,
+      // This socket came from our own spawn, so an
+      // --inspect-brk/-wait initial pause is ours to release.
+      // Plain --inspect keeps foreign pauses foreign.
+      { runIfWaitingForDebugger:
+          breakAtStart || (isNode && !options.nodeOptionsInspect) });
+  };
+
+  const begin = () => {
+    if (stopped) return;
+    child = options.argv?.length
+      ? spawn(options.argv[0], options.argv.slice(1), {
+          cwd,
+          detached: process.platform !== "win32",
+          env,
+        })
+      : isNode && !options.nodeOptionsInspect
+      ? spawn(parts[0], args, {
+          cwd,
+          detached: process.platform !== "win32",
+          env,
+        })
+      : spawn(command, {
+          cwd,
+          shell: true,
+          detached: process.platform !== "win32",
+          env,
+        });
+    const spawned = child;
+    spawned.stderr?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString();
+      if (stderrHead.length < 4000) {
+        stderrHead = (stderrHead + text).slice(0, 4000);
+      }
+      if (/Waiting for the debugger to disconnect/.test(text)) {
+        // The spawned process ended while the inspector held it
+        // open. Say what ran and how it ended, then let it go.
+        if (!stopped) {
+          stopped = true;
+          session?.detach();
+          killTree(spawned);
+          onState(false, spawnExitMessage({
+            command, code: spawned.exitCode,
+            stderrLines: stderrHead.split("\n"),
+            waitingForDebugger: true,
+            inspectorAttached: session !== null,
+          }));
+        }
+        return;
+      }
+      const match = text.match(/ws:\/\/[^\s]+/);
+      if (match) {
+        try {
+          ownInspectorIds.add(new URL(match[0]).pathname.slice(1));
+        } catch { /* banner shape only */ }
+        if (isNode || options.nodeOptionsInspect) {
+          // Our child's own banner names its inspector exactly,
+          // custom/random port included.
+          let wsUrl = match[0];
+          try {
+            const parsed = new URL(match[0]);
+            wsUrl = rewriteWsHost(match[0], inspectHost,
+              Number(parsed.port) || inspectPort);
+          } catch { /* keep the banner url */ }
+          connectOwnInspector(wsUrl);
+        }
+      }
+    });
+    spawned.on("exit", (code) => {
       if (!stopped) {
         stopped = true;
-        session?.detach();
-        killTree(child);
         onState(false, spawnExitMessage({
-          command, code: child.exitCode,
+          command, code,
           stderrLines: stderrHead.split("\n"),
-          waitingForDebugger: true,
+          waitingForDebugger: false,
           inspectorAttached: session !== null,
         }));
       }
-      return;
-    }
-    const match = text.match(/ws:\/\/[^\s]+/);
-    if (match && !session && isNode) {
-      session = connectInspector(match[0], index, [], onNode,
-        () => onState(true,
-          "Live: Node inspector attached, breakpoints armed."),
-        () => {},
-        (note) => onState(true, note), cwd,
-        // This socket came from our own --inspect-brk spawn.
-        { runIfWaitingForDebugger: true });
-    }
-  });
-  child.on("exit", (code) => {
-    if (!stopped) {
-      stopped = true;
-      onState(false, spawnExitMessage({
-        command, code,
-        stderrLines: stderrHead.split("\n"),
-        waitingForDebugger: false,
-        inspectorAttached: session !== null,
-      }));
-    }
-  });
-  child.on("error", (error) => {
-    if (!stopped) {
-      stopped = true;
-      onState(false,
-        `Live spawn could not run "${command}": ${error.message}. ` +
-        "Check codecelotGraph.liveCommand, or choose Attach if the " +
-        "app already runs in Docker (publish 127.0.0.1:9229:9229, " +
-        "Node with --inspect=0.0.0.0:9229).");
-    }
-  });
-  if (options.nodeOptionsInspect) {
-    // The command runs as written; poll the inspector it opens
-    // through NODE_OPTIONS and attach when a target appears.
-    onState(true,
-      `Live: ran "${command}" with NODE_OPTIONS inspector on ` +
-      `${inspectPort}; waiting for the app to answer...`);
-    const deadline = Date.now() + 30000;
-    const poll = async (): Promise<void> => {
-      while (!stopped && !session && Date.now() < deadline) {
-        try {
-          const response = await fetch(
-            `http://127.0.0.1:${inspectPort}/json/list`,
-            { signal: AbortSignal.timeout(1000) });
-          if (response.ok) {
-            const payload: unknown = await response.json();
-            const targets = (Array.isArray(payload) ? payload : [])
-              .filter((target): target is {
-                type?: string; webSocketDebuggerUrl?: string;
-              } => target !== null && typeof target === "object");
-            if (inspectorListHasTarget(targets)) {
-              const target = targets.find((candidate) =>
-                candidate.webSocketDebuggerUrl
-                && (candidate.type === "node"
-                  || candidate.type === undefined))
-                ?? targets.find((c) => c.webSocketDebuggerUrl);
-              if (target?.webSocketDebuggerUrl && !stopped) {
-                session = connectInspector(
-                  rewriteWsHost(target.webSocketDebuggerUrl,
-                    "127.0.0.1", inspectPort),
-                  index, [], onNode,
-                  () => onState(true,
-                    "Live: Node inspector attached, breakpoints armed."),
-                  () => {},
-                  (note) => onState(true, note), cwd);
-                return;
+    });
+    spawned.on("error", (error) => {
+      if (!stopped) {
+        stopped = true;
+        onState(false,
+          `Live spawn could not run "${command}": ${error.message}. ` +
+          "Check codecelotGraph.liveCommand, or choose Attach if the " +
+          "app already runs in Docker (publish 127.0.0.1:9229:9229, " +
+          "Node with --inspect=0.0.0.0:9229).");
+      }
+    });
+    if (options.nodeOptionsInspect) {
+      // The command runs as written; poll the inspector it opens
+      // through NODE_OPTIONS and attach when our target appears.
+      onState(true,
+        `Live: ran "${command}" with NODE_OPTIONS inspector on ` +
+        `${inspectPort}; waiting for the app to answer...`);
+      const deadline = Date.now() + 30000;
+      const poll = async (): Promise<void> => {
+        while (!stopped && !session && Date.now() < deadline) {
+          // A random port (0) is only named by the stderr
+          // banner, which connects directly above.
+          if (inspectPort > 0) {
+            try {
+              const response = await fetch(
+                `http://${inspectHost}:${inspectPort}/json/list`,
+                { signal: AbortSignal.timeout(1000) });
+              if (response.ok) {
+                const payload: unknown = await response.json();
+                const targets = (Array.isArray(payload) ? payload : [])
+                  .filter((target): target is {
+                    id?: string;
+                    title?: string;
+                    type?: string;
+                    webSocketDebuggerUrl?: string;
+                  } => target !== null && typeof target === "object");
+                if (inspectorListHasTarget(targets)) {
+                  const target = targets.find((candidate) =>
+                    candidate.webSocketDebuggerUrl
+                    && (candidate.type === "node"
+                      || candidate.type === undefined))
+                    ?? targets.find((c) => c.webSocketDebuggerUrl);
+                  if (target?.webSocketDebuggerUrl && !stopped) {
+                    // Identity: the banner id when we have one,
+                    // else the target pid (node[pid] title)
+                    // must be our child or its descendant.
+                    const bannerKnown = ownInspectorIds.size > 0;
+                    const bannerMatches = target.id !== undefined
+                      && ownInspectorIds.has(target.id);
+                    const pid = Number(
+                      target.title?.match(/\[(\d+)\]/)?.[1]);
+                    const descendant = pid
+                      ? isSpawnedDescendant(pid, spawned.pid)
+                      : undefined;
+                    const foreign = (bannerKnown && !bannerMatches)
+                      || descendant === false;
+                    if (!foreign) {
+                      session = connectInspector(
+                        rewriteWsHost(target.webSocketDebuggerUrl,
+                          inspectHost, inspectPort),
+                        index, [], onNode,
+                        () => onState(true,
+                          "Live: Node inspector attached, " +
+                          "breakpoints armed."),
+                        () => {},
+                        (note) => onState(true, note), cwd,
+                        { runIfWaitingForDebugger: breakAtStart });
+                      return;
+                    }
+                  }
+                }
               }
+            } catch {
+              // App not up yet; keep polling until the deadline.
             }
           }
-        } catch {
-          // App not up yet; keep polling until the deadline.
+          await new Promise((resolve) => setTimeout(resolve, 500));
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        if (!stopped && !session) {
+          onState(true,
+            `Live: "${command}" is running but no inspector answered ` +
+            `on ${inspectPort} within 30s. If the script is not a ` +
+            "Node app (or sets its own NODE_OPTIONS without " +
+            "--inspect), lighting stays off; Stop live ends it.");
+        }
+      };
+      void poll();
+    } else if (!isNode) {
+      onState(true,
+        "Live: command started without inspector; lighting unavailable. " +
+        "Use a node command (or attach mode) for live lighting.");
+    }
+  };
+
+  if (options.nodeOptionsInspect && inspectPort > 0) {
+    // Port precheck: never spawn into a port a foreign
+    // inspector already holds, and never attach to it.
+    void (async () => {
+      if (await inspectorPortOccupied(inspectHost, inspectPort)) {
+        if (!stopped) {
+          stopped = true;
+          onState(false,
+            `Live: port ${inspectPort} is already in use, so ` +
+            "the inspector cannot bind there and nothing was " +
+            "started. Stop whatever holds it, or choose Attach " +
+            "if that is your app already running.");
+        }
+        return;
       }
-      if (!stopped && !session) {
-        onState(true,
-          `Live: "${command}" is running but no inspector answered ` +
-          `on ${inspectPort} within 30s. If the script is not a ` +
-          "Node app (or sets its own NODE_OPTIONS without " +
-          "--inspect), lighting stays off; Stop live ends it.");
-      }
-    };
-    void poll();
-  } else if (!isNode) {
-    onState(true,
-      "Live: command started without inspector; lighting unavailable. " +
-      "Use a node command (or attach mode) for live lighting.");
+      begin();
+    })();
+  } else {
+    begin();
   }
 
   return {
@@ -919,7 +1052,7 @@ export function startLive(
       if (stopped) return;
       stopped = true;
       session?.detach();
-      killTree(child);
+      if (child) killTree(child);
       onState(false, "Live stopped.");
     },
   };

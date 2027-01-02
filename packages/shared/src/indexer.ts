@@ -34,7 +34,6 @@ const CONFIG = {
 };
 
 const ROUTE_PATTERN = /\b(?:app|router|server|fastify|hono|instance)\.(get|post|put|patch|delete|all)\s*\(\s*['"`]([^'"`]+)['"`]/g;
-const ROUTE_CHAIN_PATTERN = /\b(?:app|router|server|fastify)\.route\s*\(\s*['"`]([^'"`]+)['"`]\s*\)\s*\.(get|post|put|patch|delete|all)\s*\(/g;
 const IMPORT_PATTERN = /import\s+(?:type\s+)?(?:\{([^}]+)\}|\*\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*)|([\p{L}_$][\p{L}\p{N}_$]*)(?:\s*,\s*(?:\{([^}]+)\}|\*\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*)))?)\s+from\s+['"`]([^'"`]+)['"`]/gu;
 const REEXPORT_PATTERN = /export\s+(type\s+)?\{([^}]+)\}\s+from\s+['"`]([^'"`]+)['"`]/g;
 const REQUIRE_PATTERN = /(?:const|let|var)\s+(\{[^{}]*\}|[\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*require\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/gu;
@@ -232,6 +231,46 @@ function paramNamesOf(paramText: string): Set<string> {
     }
   }
   return names;
+}
+
+// Names a binding pattern binds: {a, b: c, d = 1, ...rest},
+// [x, [y], {z}], plain names. Property keys and default-value
+// identifiers are not bindings.
+function bindingNamesOf(pattern: string): string[] {
+  const text = pattern.trim().replace(/^\.\.\./, "").trim();
+  if (text.startsWith("{") && text.endsWith("}")) {
+    const names: string[] = [];
+    for (const part of splitTopLevel(text.slice(1, -1), ",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith("...")) {
+        names.push(...bindingNamesOf(trimmed));
+        continue;
+      }
+      const colonParts = splitTopLevel(trimmed, ":");
+      if (colonParts.length > 1) {
+        names.push(...bindingNamesOf(
+          colonParts.slice(1).join(":").split("=")[0]));
+      } else {
+        const name = trimmed.split("=")[0].trim()
+          .match(/^[\p{L}_$][\p{L}\p{N}_$]*/u)?.[0];
+        if (name) names.push(name);
+      }
+    }
+    return names;
+  }
+  if (text.startsWith("[") && text.endsWith("]")) {
+    const names: string[] = [];
+    for (const part of splitTopLevel(text.slice(1, -1), ",")) {
+      if (part.trim()) {
+        names.push(...bindingNamesOf(part.split("=")[0]));
+      }
+    }
+    return names;
+  }
+  const name = text.split("=")[0].trim()
+    .match(/^[\p{L}_$][\p{L}\p{N}_$]*/u)?.[0];
+  return name ? [name] : [];
 }
 
 // Split an object type body into members on top-level ; , or
@@ -917,6 +956,28 @@ function findBlocks(
     return undefined;
   };
 
+  // Arrow/function wrapped in a React HOC: memo((props) => ...),
+  // React.forwardRef((props, ref) => ...), memo<Props>(...),
+  // nested memo(forwardRef(...)). The wrapped callable is the
+  // node; memo(ExistingComponent) has no arrow to index.
+  const readCallableOrHoc = (
+    at: number,
+  ): { paramText: string; body: BodySpan } | undefined => {
+    const direct = readCallable(at);
+    if (direct) return direct;
+    let valueAt = skipSpace(masked, at);
+    const wrapper = masked.slice(valueAt).match(
+      /^(?:React\s*\.\s*)?(?:memo|forwardRef)\b/);
+    if (!wrapper) return undefined;
+    valueAt = skipSpace(masked, valueAt + wrapper[0].length);
+    if (masked[valueAt] === "<") {
+      valueAt = skipSpace(
+        masked, matchingBracketMasked(masked, valueAt) + 1);
+    }
+    if (masked[valueAt] !== "(") return undefined;
+    return readCallableOrHoc(valueAt + 1);
+  };
+
   // 1. Function declarations, including nested ones and generators.
   const functionPattern =
     /(?:^|\n|;|\{|\})([ \t]*)(export\s+)?(default\s+)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([\p{L}_$][\p{L}\p{N}_$]*)/gu;
@@ -953,7 +1014,7 @@ function findBlocks(
       at = skipSpace(masked, consumeType(script, at + 1));
     }
     if (masked[at] !== "=" || masked[at + 1] === "=" || masked[at + 1] === ">") continue;
-    const callable = readCallable(at + 1);
+    const callable = readCallableOrHoc(at + 1);
     if (!callable) continue;
     addBlock({
       name, nameOffset,
@@ -1130,7 +1191,7 @@ function findBlocks(
       }
       if (masked[fieldAt] === "=" && masked[fieldAt + 1] !== ">"
         && !isAbstract) {
-        const callable = readCallable(fieldAt + 1);
+        const callable = readCallableOrHoc(fieldAt + 1);
         if (callable) {
           addBlock({
             name: memberName.replace(/^#/, ""), nameOffset,
@@ -1197,7 +1258,7 @@ function findBlocks(
       return;
     }
     if (masked[at] === ":") {
-      const callable = readCallable(at + 1);
+      const callable = readCallableOrHoc(at + 1);
       if (!callable) return;
       addBlock({
         name, nameOffset, declOffset, kind: "method",
@@ -1236,7 +1297,7 @@ function findBlocks(
       if (masked[fnAt] === "*") fnAt = skipSpace(masked, fnAt + 1);
       if (/^[\p{L}_$]/u.test(masked[fnAt] ?? "")) continue; // named
     }
-    const callable = readCallable(at);
+    const callable = readCallableOrHoc(at);
     if (!callable) continue;
     addBlock({
       name: "default", nameOffset: declOffset, declOffset,
@@ -1600,11 +1661,14 @@ export function normalizeRoutePath(raw: string): string {
 
 // Middleware and handler names in one route registration, in
 // order. callOpen is the offset of the registration's "(" in the
-// masked script; the first argument is the path and is skipped.
-// Named handlers keep their name, factory calls keep "name()",
-// inline arrows/functions read "handler (inline)".
+// masked script; the first argument is the path and is skipped,
+// except router.route(path).get(...) chain calls where every
+// argument is middleware/handler (skipFirstArg false). Array
+// arguments flatten in order. Named handlers keep their name,
+// factory calls keep "name()", inline arrows/functions read
+// "handler (inline)".
 export function parseRouteHandlerChain(
-  masked: string, callOpen: number,
+  masked: string, callOpen: number, skipFirstArg = true,
 ): string[] {
   if (masked[callOpen] !== "(") return [];
   const close = matchingBracketMasked(masked, callOpen);
@@ -1637,7 +1701,7 @@ export function parseRouteHandlerChain(
     }
     chain.push("handler (expression)");
   };
-  for (const arg of args.slice(1)) describe(arg);
+  for (const arg of args.slice(skipFirstArg ? 1 : 0)) describe(arg);
   return chain.slice(0, 12);
 }
 
@@ -1765,12 +1829,13 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
   const routeIds = new Set<string>();
   const addRoute = (
     context: FileContext, method: string, rawPath: string, at: number,
-    callOpen: number,
+    callOpen: number, skipFirstArg = true,
   ) => {
     const path = normalizeRoutePath(rawPath);
     const name = `${method} ${path}`;
     const line = lineAtOffset(context.offsets, at);
-    const handlerChain = parseRouteHandlerChain(context.masked, callOpen);
+    const handlerChain = parseRouteHandlerChain(
+      context.masked, callOpen, skipFirstArg);
     const node: GraphNode = {
       id: `${context.file.path}#route:${name}`, name, kind: "route",
       range: { file: context.file.path, startLine: line, endLine: line },
@@ -1783,21 +1848,62 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     nodes.push(node);
     routes.push({ node, method, path, order: routes.length });
   };
+  // Every registration, kept for handler wiring: direct
+  // app.get(path, ...) and each link of a
+  // router.route(path).all(mw).get(handler).post(handler)
+  // chain, middleware and array handlers included.
+  interface RouteRegistration {
+    context: FileContext;
+    method: string;
+    rawPath: string;
+    at: number;
+    callOpen: number;
+    skipFirstArg: boolean;
+  }
+  const routeRegistrations: RouteRegistration[] = [];
+  const addRegistration = (registration: RouteRegistration) => {
+    routeRegistrations.push(registration);
+    addRoute(registration.context, registration.method,
+      registration.rawPath, registration.at,
+      registration.callOpen, registration.skipFirstArg);
+  };
   for (const context of contexts.values()) {
     let routeMatch: RegExpExecArray | null;
     ROUTE_PATTERN.lastIndex = 0;
     while ((routeMatch = ROUTE_PATTERN.exec(context.script)) !== null) {
       if (insideSpans(context.spans, routeMatch.index)) continue;
-      addRoute(context, routeMatch[1].toUpperCase(), routeMatch[2],
-        routeMatch.index,
-        context.masked.indexOf("(", routeMatch.index));
+      addRegistration({
+        context,
+        method: routeMatch[1].toUpperCase(),
+        rawPath: routeMatch[2],
+        at: routeMatch.index,
+        callOpen: context.masked.indexOf("(", routeMatch.index),
+        skipFirstArg: true,
+      });
     }
-    ROUTE_CHAIN_PATTERN.lastIndex = 0;
-    while ((routeMatch = ROUTE_CHAIN_PATTERN.exec(context.script)) !== null) {
+    // Chain form: walk every .method(...) link after
+    // .route(path), not just the first.
+    const chainStart =
+      /\b(?:app|router|server|fastify|hono|instance)\.route\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/g;
+    while ((routeMatch = chainStart.exec(context.script)) !== null) {
       if (insideSpans(context.spans, routeMatch.index)) continue;
-      addRoute(context, routeMatch[2].toUpperCase(), routeMatch[1],
-        routeMatch.index,
-        routeMatch.index + routeMatch[0].length - 1);
+      const rawPath = routeMatch[1];
+      let at = routeMatch.index + routeMatch[0].length;
+      for (;;) {
+        const link = context.masked.slice(at).match(
+          /^\s*\.\s*(get|post|put|patch|delete|all)\s*\(/);
+        if (!link) break;
+        const callOpen = at + link[0].length - 1;
+        addRegistration({
+          context,
+          method: link[1].toUpperCase(),
+          rawPath,
+          at: routeMatch.index,
+          callOpen,
+          skipFirstArg: false,
+        });
+        at = matchingBracketMasked(context.masked, callOpen) + 1;
+      }
     }
   }
 
@@ -2233,12 +2339,66 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     const { file, script, masked, spans, offsets } = context;
     const imports = importsByFile.get(file.path) ?? new Map<string, ImportInfo>();
 
+    // A function declared inside a block is only visible to
+    // calls inside that same brace scope: the block-scoped
+    // const helper in one function must not steal helper()
+    // calls in another function (or after the block) from the
+    // imported helper. Top-level and method nodes stay visible.
+    const blockByNodeId = new Map(
+      context.blocks.map((block) => [block.node.id, block]));
+    const braceRanges: Array<{ start: number; end: number }> = [];
+    {
+      const stack: number[] = [];
+      for (let i = 0; i < masked.length; i++) {
+        if (masked[i] === "{") stack.push(i);
+        else if (masked[i] === "}") {
+          const start = stack.pop();
+          if (start !== undefined) {
+            braceRanges.push({ start, end: i + 1 });
+          }
+        }
+      }
+    }
+    const enclosingBraceByNodeId = new Map<
+      string, { start: number; end: number } | undefined>();
+    const candidateVisible = (
+      candidate: GraphNode, callOffset: number | undefined,
+    ): boolean => {
+      if (callOffset === undefined || candidate.kind !== "function") {
+        return true;
+      }
+      const candidateBlock = blockByNodeId.get(candidate.id);
+      if (!candidateBlock) return true;
+      if (!enclosingBraceByNodeId.has(candidate.id)) {
+        let enclosing: { start: number; end: number } | undefined;
+        for (const range of braceRanges) {
+          if (range.start < candidateBlock.nameOffset
+            && candidateBlock.nameOffset < range.end
+            && (!enclosing
+              || range.end - range.start
+                < enclosing.end - enclosing.start)) {
+            enclosing = range;
+          }
+        }
+        enclosingBraceByNodeId.set(candidate.id, enclosing);
+      }
+      const enclosing = enclosingBraceByNodeId.get(candidate.id);
+      if (!enclosing) return true; // top-level declaration
+      return enclosing.start <= callOffset
+        && callOffset < enclosing.end;
+    };
+
     // Resolve a plain name called in this file: local node,
     // local class constructor (new Svc()), or imported export
     // through aliases and barrels.
-    const resolveName = (name: string, callLine?: number): GraphNode | undefined => {
+    const resolveName = (
+      name: string, callLine?: number, callOffset?: number,
+    ): GraphNode | undefined => {
       const local = pickCandidate(
-        nodesByFileAndName.get(`${file.path}\u0000${name}`), callLine);
+        (nodesByFileAndName.get(`${file.path}\u0000${name}`) ?? [])
+          .filter((candidate) =>
+            candidateVisible(candidate, callOffset)),
+        callLine);
       if (local) return local;
       const cls = context.classes.find(
         (candidate) => candidate.bindingName === name
@@ -2369,11 +2529,244 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       if (block.node.kind === "component") continue;
       const body = block.bodyText;
       const lineOf = (at: number) => lineAtOffset(offsets, block.bodyOffset + at);
-      // Names declared as plain variables in the body shadow imports.
-      const localVars = new Set<string>();
-      for (const decl of body.matchAll(/\b(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu)) {
-        localVars.add(decl[1]);
+
+      // Shadow scopes in this body: a name bound by a local
+      // declaration, destructuring, catch clause, for-loop, or
+      // inline arrow/function parameter is not the imported or
+      // outer node of the same name inside that scope, so calls
+      // and callback refs there must not wire to it. Outside
+      // the scope the outer name wires again (block scope).
+      interface ShadowScope {
+        name: string;
+        start: number;
+        end: number;
+        blocksPlain: boolean;
+        blocksMember: boolean;
       }
+      const shadows: ShadowScope[] = [];
+      {
+        // Brace ranges and bracket matching for the body.
+        const braceRanges: Array<{ start: number; end: number }> = [];
+        const matching = new Map<number, number>();
+        const stack: Array<{ ch: string; at: number }> = [];
+        for (let i = 0; i < body.length; i++) {
+          const ch = body[i];
+          if ("([{".includes(ch)) stack.push({ ch, at: i });
+          else if (")]}".includes(ch)) {
+            const popped = stack.pop();
+            if (popped) {
+              matching.set(popped.at, i);
+              matching.set(i, popped.at);
+              if (popped.ch === "{") {
+                braceRanges.push({ start: popped.at, end: i + 1 });
+              }
+            }
+          }
+        }
+        const enclosingBrace = (at: number) => {
+          let best: { start: number; end: number } | undefined;
+          for (const range of braceRanges) {
+            if (range.start <= at && at < range.end
+              && (!best || range.end - range.start
+                < best.end - best.start)) {
+              best = range;
+            }
+          }
+          return best ?? { start: 0, end: body.length };
+        };
+        const addShadow = (
+          names: string[], start: number, end: number,
+          blocksPlain = true, blocksMember = true,
+        ) => {
+          for (const name of names) {
+            shadows.push({ name, start, end, blocksPlain, blocksMember });
+          }
+        };
+        // const/let/var declarators, destructured included.
+        const declPattern = /\b(const|let|var)\s+/g;
+        let declMatch: RegExpExecArray | null;
+        while ((declMatch = declPattern.exec(body)) !== null) {
+          const kind = declMatch[1];
+          let at = declMatch.index + declMatch[0].length;
+          // for (const x of ...) scopes to the loop, not the
+          // enclosing block.
+          let scope = kind === "var"
+            ? { start: 0, end: body.length }
+            : enclosingBrace(declMatch.index);
+          const beforeDecl = body.slice(
+            Math.max(0, declMatch.index - 16), declMatch.index);
+          if (/\bfor\s*\(\s*$/.test(beforeDecl)) {
+            const openParen = body.lastIndexOf("(", declMatch.index);
+            const closeParen = matching.get(openParen) ?? -1;
+            if (closeParen > 0) {
+              const after = skipSpace(body, closeParen + 1);
+              scope = body[after] === "{"
+                ? { start: declMatch.index,
+                    end: (matching.get(after) ?? body.length) + 1 }
+                : { start: declMatch.index, end: closeParen + 1 };
+            }
+          }
+          for (;;) {
+            at = skipSpace(body, at);
+            const patternStart = at;
+            let patternEnd: number;
+            let destructured = false;
+            if (body[at] === "{" || body[at] === "[") {
+              destructured = true;
+              patternEnd = (matching.get(at) ?? at) + 1;
+            } else {
+              const ident = body.slice(at)
+                .match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
+              if (!ident) break;
+              patternEnd = at + ident[0].length;
+            }
+            const names = bindingNamesOf(
+              body.slice(patternStart, patternEnd));
+            // Skip a type annotation to the initializer.
+            let cursor = skipSpace(body, patternEnd);
+            if (body[cursor] === ":") {
+              cursor = skipSpace(
+                body, consumeType(body, cursor + 1));
+            }
+            let initializer = "";
+            let declaratorEnd = cursor;
+            if (body[cursor] === "=" && body[cursor + 1] !== ">"
+              && body[cursor + 1] !== "=") {
+              const initStart = skipSpace(body, cursor + 1);
+              let depth = 0;
+              let i = initStart;
+              while (i < body.length) {
+                const ch = body[i];
+                if ("([{".includes(ch)) depth++;
+                else if (")]}".includes(ch)) {
+                  if (depth === 0) break;
+                  depth--;
+                } else if (depth === 0 && (ch === "," || ch === ";")) {
+                  break;
+                }
+                i++;
+              }
+              initializer = body.slice(initStart, i).trim();
+              declaratorEnd = i;
+            }
+            if (destructured) {
+              addShadow(names, scope.start, scope.end);
+            } else if (names.length === 1) {
+              const name = names[0];
+              const callableInit =
+                /^(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[\p{L}_$][\p{L}\p{N}_$]*\s*=>|(?:React\s*\.\s*)?(?:memo|forwardRef)\s*(?:<[^>]*>)?\s*\(|class\b)/u
+                  .test(initializer);
+              const localNode = callableInit && pickCandidate(
+                nodesByFileAndName.get(`${file.path}\u0000${name}`),
+                lineOf(declMatch.index));
+              if (!localNode) {
+                // Object literal / new / store receivers still
+                // resolve member calls; plain calls to them do
+                // not wire to an outer function of the name.
+                const receiverInit =
+                  /^(\{|new\s|use[A-Z][\w$]*Store\s*\()/.test(
+                    initializer);
+                addShadow([name], scope.start, scope.end,
+                  true, !receiverInit);
+              }
+            }
+            if (body[declaratorEnd] === ",") {
+              at = declaratorEnd + 1;
+              continue;
+            }
+            break;
+          }
+        }
+        // catch (error) / catch ({ helper }) scopes to its block.
+        const catchPattern = /\bcatch\s*\(/g;
+        let catchMatch: RegExpExecArray | null;
+        while ((catchMatch = catchPattern.exec(body)) !== null) {
+          const openParen = catchMatch.index
+            + catchMatch[0].length - 1;
+          const closeParen = matching.get(openParen);
+          if (closeParen === undefined) continue;
+          const names = bindingNamesOf(
+            body.slice(openParen + 1, closeParen));
+          const after = skipSpace(body, closeParen + 1);
+          const end = body[after] === "{"
+            ? (matching.get(after) ?? body.length) + 1
+            : closeParen + 1;
+          addShadow(names, catchMatch.index, end);
+        }
+        // Inline arrow parameters: (helper) => helper(),
+        // helper => helper(). Indexed arrows are blanked out
+        // of the parent body; inline callbacks are not.
+        let arrowAt = body.indexOf("=>");
+        while (arrowAt !== -1) {
+          let paramNames: string[] = [];
+          let paramStart = arrowAt;
+          let prev = arrowAt - 1;
+          while (prev >= 0 && /\s/.test(body[prev])) prev--;
+          if (body[prev] === ")") {
+            const openParen = matching.get(prev);
+            if (openParen !== undefined) {
+              paramStart = openParen;
+              paramNames = [...paramNamesOf(
+                body.slice(openParen + 1, prev))];
+              // Destructured params bind only the target names.
+              const paramText = body.slice(openParen + 1, prev);
+              if (paramText.includes("{") || paramText.includes("[")) {
+                paramNames = splitTopLevel(paramText, ",")
+                  .flatMap((part) => bindingNamesOf(
+                    splitTopLevel(part, ":")[0]));
+              }
+            }
+          } else {
+            const ident = body.slice(Math.max(0, prev - 64), prev + 1)
+              .match(/([\p{L}_$][\p{L}\p{N}_$]*)$/u);
+            if (ident) {
+              paramNames = [ident[1]];
+              paramStart = prev + 1 - ident[1].length;
+            }
+          }
+          const bodyAt = skipSpace(body, arrowAt + 2);
+          let end: number;
+          if (body[bodyAt] === "{") {
+            end = (matching.get(bodyAt) ?? body.length) + 1;
+          } else {
+            let depth = 0;
+            let i = bodyAt;
+            while (i < body.length) {
+              const ch = body[i];
+              if ("([{".includes(ch)) depth++;
+              else if (")]}".includes(ch)) {
+                if (depth === 0) break;
+                depth--;
+              } else if (depth === 0 && (ch === "," || ch === ";")) {
+                break;
+              }
+              i++;
+            }
+            end = i;
+          }
+          addShadow(paramNames, paramStart, end);
+          arrowAt = body.indexOf("=>", arrowAt + 2);
+        }
+        // Inline function expressions: function (helper) { ... }
+        const fnPattern =
+          /\bfunction\s*\*?\s*(?:[\p{L}_$][\p{L}\p{N}_$]*)?\s*\(/gu;
+        let fnMatch: RegExpExecArray | null;
+        while ((fnMatch = fnPattern.exec(body)) !== null) {
+          const openParen = fnMatch.index + fnMatch[0].length - 1;
+          const closeParen = matching.get(openParen);
+          if (closeParen === undefined) continue;
+          const after = skipSpace(body, closeParen + 1);
+          if (body[after] !== "{") continue;
+          addShadow(
+            [...paramNamesOf(body.slice(openParen + 1, closeParen))],
+            fnMatch.index, (matching.get(after) ?? body.length) + 1);
+        }
+      }
+      const shadowed = (
+        name: string, at: number, member: boolean,
+      ): boolean => shadows.some((shadow) =>
+        shadow.name === name && shadow.start <= at && at < shadow.end
+        && (member ? shadow.blocksMember : shadow.blocksPlain));
 
       // Member calls first: a.b.c(), ns.helper(), this.save(),
       // and optional chains api?.save(), api.save?.().
@@ -2392,6 +2785,8 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         }
         if (!isCallAt(body, after)) continue;
         if (NOT_CALLS.has(method)) continue;
+        if (parts[0] !== "this"
+          && shadowed(parts[0], memberMatch.index, true)) continue;
         const resolved = resolveMember(
           parts[0], receiver, method, block, lineOf(memberMatch.index));
         if (resolved && resolved.node.id !== block.node.id) {
@@ -2433,14 +2828,12 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
           }
         }
         if (block.paramNames.has(calleeName)) continue; // shadowed
+        if (shadowed(calleeName, callMatch.index, false)) continue;
         const callLine = lineOf(callMatch.index);
-        const target = resolveName(calleeName, callLine);
+        const target = resolveName(
+          calleeName, callLine, block.bodyOffset + callMatch.index);
         if (target) {
           if (target.id === block.node.id) continue;
-          // A local variable with this name and no local node at
-          // the call site means the import is shadowed.
-          if (localVars.has(calleeName)
-            && target.range.file !== file.path) continue;
           calledIds.add(target.id);
           addWire(block.node.id, target.id, "resolved");
         } else if (imports.has(calleeName)
@@ -2465,18 +2858,72 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         }
       }
 
-      // Callback references: items.map(helper), setInterval(tick, 50)
-      const callbackPattern =
-        /(?:\.(?:map|filter|forEach|find|findIndex|some|every|reduce|sort|then|catch)|\b(?:setTimeout|setInterval|requestAnimationFrame|queueMicrotask|addEventListener))\s*\(\s*(?:'[^']*'|"[^"]*"\s*,\s*)?([\p{L}_$][\p{L}\p{N}_$]*)\s*[,)]/gu;
-      let callbackMatch: RegExpExecArray | null;
-      const maskedBody = body;
-      while ((callbackMatch = callbackPattern.exec(maskedBody)) !== null) {
-        const name = callbackMatch[1];
-        if (NOT_CALLS.has(name) || block.paramNames.has(name)) continue;
-        const target = resolveName(name, lineOf(callbackMatch.index));
-        if (target && target.id !== block.node.id) {
-          calledIds.add(target.id);
-          addWire(block.node.id, target.id, "resolved");
+      // Callback references: items.map(helper),
+      // setInterval(tick, 50), el.addEventListener('click',
+      // onClick), emitter.on('save', api.save),
+      // promise.then(api.load, onError), setTimeout(this.tick).
+      const callbackContainers = new Set([
+        "map", "filter", "forEach", "find", "findIndex", "some",
+        "every", "reduce", "reduceRight", "sort", "then", "catch",
+        "finally", "on", "once", "addListener", "addEventListener",
+        "removeEventListener", "subscribe", "setTimeout",
+        "setInterval", "requestAnimationFrame", "queueMicrotask",
+      ]);
+      const eventContainers = new Set([
+        "on", "once", "addListener", "addEventListener",
+        "removeEventListener",
+      ]);
+      const containerPattern =
+        /(?:\.\s*|\b)(map|filter|forEach|find|findIndex|some|every|reduce|reduceRight|sort|then|catch|finally|on|once|addListener|addEventListener|removeEventListener|subscribe|setTimeout|setInterval|requestAnimationFrame|queueMicrotask)\s*\(/g;
+      let containerMatch: RegExpExecArray | null;
+      while ((containerMatch = containerPattern.exec(body)) !== null) {
+        const container = containerMatch[1];
+        if (!callbackContainers.has(container)) continue;
+        const openParen = containerMatch.index
+          + containerMatch[0].length - 1;
+        const closeParen = matchingBracketMasked(body, openParen);
+        if (closeParen <= openParen) continue;
+        const args = splitTopLevel(
+          body.slice(openParen + 1, closeParen), ",");
+        const callbackArgs = eventContainers.has(container)
+          ? args.slice(1)
+          : container === "then" ? args.slice(0, 2)
+          : args.slice(0, 1);
+        for (const rawArg of callbackArgs) {
+          let arg = rawArg.trim()
+            .replace(/\?\./g, ".");
+          const bindMatch = arg.match(
+            /^([\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)*|this(?:\.[\p{L}_$][\p{L}\p{N}_$]*)+)\.bind\s*\([\s\S]*\)$/u);
+          if (bindMatch) arg = bindMatch[1];
+          const ref = arg.match(
+            /^(this|[\p{L}_$][\p{L}\p{N}_$]*)((?:\.[\p{L}_$][\p{L}\p{N}_$]*)*)$/u);
+          if (!ref) continue;
+          const parts = [ref[1],
+            ...ref[2].split(".").filter(Boolean)];
+          const at = containerMatch.index;
+          if (parts.length === 1) {
+            const name = parts[0];
+            if (NOT_CALLS.has(name) || block.paramNames.has(name)
+              || shadowed(name, at, false)) continue;
+            const target = resolveName(
+              name, lineOf(at), block.bodyOffset + at);
+            if (target && target.id !== block.node.id) {
+              calledIds.add(target.id);
+              addWire(block.node.id, target.id, "resolved");
+            }
+          } else {
+            if (parts[0] !== "this"
+              && (block.paramNames.has(parts[0])
+                || shadowed(parts[0], at, true))) continue;
+            const resolved = resolveMember(
+              parts[0], parts[parts.length - 2],
+              parts[parts.length - 1], block, lineOf(at));
+            if (resolved && resolved.node.id !== block.node.id) {
+              calledIds.add(resolved.node.id);
+              addWire(block.node.id, resolved.node.id,
+                resolved.confidence);
+            }
+          }
         }
       }
 
@@ -2494,6 +2941,11 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
           continue;
         }
         const componentName = jsxMatch[2] ?? jsxMatch[1];
+        if (!jsxMatch[2]
+          && (block.paramNames.has(componentName)
+            || shadowed(componentName, jsxMatch.index, false))) {
+          continue;
+        }
         let target: GraphNode | undefined;
         if (jsxMatch[2]) {
           const rootImport = imports.get(jsxMatch[1]);
@@ -2501,7 +2953,9 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
             target = resolveExported(rootImport.file, componentName);
           }
         } else {
-          target = resolveName(componentName, lineOf(jsxMatch.index))
+          target = resolveName(
+            componentName, lineOf(jsxMatch.index),
+            block.bodyOffset + jsxMatch.index)
             ?? componentByName.get(componentName);
         }
         if (target && target.id !== block.node.id
@@ -2514,38 +2968,39 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     }
 
     // Route -> every named middleware/handler in the registration.
-    for (const pattern of [ROUTE_PATTERN, ROUTE_CHAIN_PATTERN]) {
-      let routeMatch: RegExpExecArray | null;
-      pattern.lastIndex = 0;
-      while ((routeMatch = pattern.exec(script)) !== null) {
-        if (insideSpans(spans, routeMatch.index)) continue;
-        const chained = pattern === ROUTE_CHAIN_PATTERN;
-        const method = (chained ? routeMatch[2] : routeMatch[1]).toUpperCase();
-        const rawPath = chained ? routeMatch[1] : routeMatch[2];
-        const name = `${method} ${normalizeRoutePath(rawPath)}`;
-        const routeNode = routeNodeByFileAndName.get(`${file.path}\u0000${name}`);
-        if (!routeNode) continue;
-        for (const entry of routeNode.handlerChain ?? []) {
-          const handlerName = entry.replace(/\(\)$/, "");
-          if (handlerName.startsWith("handler (")
-            || ["req", "res", "next"].includes(handlerName)) continue;
-          let handler: GraphNode | undefined;
-          if (handlerName.includes(".")) {
-            const [root, member] = handlerName.split(".");
-            const rootImport = imports.get(root);
-            if (rootImport) {
-              handler = pickCandidate(
-                nodesByFileAndName.get(`${rootImport.file}\u0000${member}`));
-            }
+    for (const registration of routeRegistrations) {
+      if (registration.context !== context) continue;
+      const name = `${registration.method} ` +
+        normalizeRoutePath(registration.rawPath);
+      const routeNode = routeNodeByFileAndName.get(
+        `${file.path}\u0000${name}`);
+      if (!routeNode) continue;
+      const chain = parseRouteHandlerChain(
+        masked, registration.callOpen, registration.skipFirstArg);
+      for (const entry of chain) {
+        const handlerName = entry.replace(/\(\)$/, "");
+        if (handlerName.startsWith("handler (")
+          || ["req", "res", "next"].includes(handlerName)) continue;
+        let handler: GraphNode | undefined;
+        if (handlerName.includes(".")) {
+          const [root, member] = handlerName.split(".");
+          const rootImport = imports.get(root);
+          if (rootImport) {
+            handler = pickCandidate(
+              nodesByFileAndName.get(`${rootImport.file}\u0000${member}`));
           } else {
-            handler = resolveName(
-              handlerName, lineAtOffset(offsets, routeMatch.index));
+            handler = pickCandidate(
+              (nodesByFileAndName.get(`${file.path}\u0000${member}`) ?? [])
+                .filter((node) => node.ownerName === root));
           }
-          if (handler
-            && (handler.kind === "function" || handler.kind === "method")) {
-            calledIds.add(handler.id);
-            addWire(routeNode.id, handler.id, "resolved");
-          }
+        } else {
+          handler = resolveName(
+            handlerName, lineAtOffset(offsets, registration.at));
+        }
+        if (handler
+          && (handler.kind === "function" || handler.kind === "method")) {
+          calledIds.add(handler.id);
+          addWire(routeNode.id, handler.id, "resolved");
         }
       }
     }
@@ -2581,6 +3036,70 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     collectHttp(HTTP_VERB_WRAPPER_PATTERN, (m) => ({
       method: m[1].toUpperCase(), path: m[2],
     }));
+    // Segment-pattern match between a route path and a call
+    // path: a route :param (or *) segment matches one literal
+    // call segment, literal segments must be equal, and an
+    // exact literal route outscores a param route for the same
+    // call. Alignments: full, route-as-suffix (baseURL split),
+    // call-as-suffix. Method: exact beats app.all.
+    const segmentsOf = (path: string): string[] =>
+      path.split("/").filter(Boolean);
+    const isParamSegment = (segment: string): boolean =>
+      segment.startsWith(":") || segment === "*";
+    const alignmentScore = (
+      route: RouteNode, callPath: string,
+      callMethod: string | undefined,
+    ): number | undefined => {
+      if (callMethod && route.method !== callMethod
+        && route.method !== "ALL") return undefined;
+      const routeSegs = segmentsOf(route.path);
+      const callSegs = segmentsOf(callPath);
+      const scoreAt = (
+        routeAt: number, callAt: number, count: number,
+      ): number | undefined => {
+        let score = 0;
+        for (let i = 0; i < count; i++) {
+          const routeSeg = routeSegs[routeAt + i];
+          const callSeg = callSegs[callAt + i];
+          if (routeSeg === "*") {
+            score += 1;
+          } else if (isParamSegment(routeSeg)) {
+            score += isParamSegment(callSeg) ? 3 : 2;
+          } else if (routeSeg === callSeg) {
+            score += 4;
+          } else {
+            return undefined;
+          }
+        }
+        return score;
+      };
+      let best: number | undefined;
+      const consider = (score: number | undefined, bonus: number) => {
+        if (score === undefined) return;
+        const total = bonus + score * 10
+          + (callMethod && route.method === callMethod ? 2 : 0);
+        if (best === undefined || total > best) best = total;
+      };
+      if (routeSegs.length === callSegs.length) {
+        consider(scoreAt(0, 0, routeSegs.length), 100);
+      }
+      // Trailing wildcard swallows the rest of the call path.
+      if (routeSegs[routeSegs.length - 1] === "*"
+        && callSegs.length >= routeSegs.length - 1) {
+        consider(scoreAt(0, 0, routeSegs.length - 1), 90);
+      }
+      if (routeSegs.length < callSegs.length) {
+        consider(scoreAt(0, callSegs.length - routeSegs.length,
+          routeSegs.length), 40);
+      }
+      if (callSegs.length < routeSegs.length) {
+        consider(scoreAt(routeSegs.length - callSegs.length, 0,
+          callSegs.length), 40);
+      }
+      return best;
+    };
+    const paramRoutes = routes.filter((route) =>
+      segmentsOf(route.path).some(isParamSegment));
     for (const call of httpCalls) {
       const line = lineAtOffset(offsets, call.index);
       const owner = enclosingBlock(context, line);
@@ -2588,34 +3107,54 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       if (!owner.node.sideEffects.includes("network")) {
         owner.node.sideEffects.push("network");
       }
-      const exact = call.method
-        ? pickRoute(routesByPath, call.path, call.method) : undefined;
-      const paramMatch = exact
-        ?? pickRoute(routesByKey, routeKey(call.path), call.method);
-      let suffix: RouteNode | undefined;
-      if (!paramMatch) {
-        // Route longer than the call (call path is its suffix), or
-        // call longer (a route path is the call's suffix); both
-        // for the raw path and the parameter-erased key. Earliest
-        // registered candidate wins, as the old linear scan did.
-        const candidates: RouteNode[] = [];
-        const addCandidate = (route: RouteNode | undefined) => {
-          if (route && !candidates.includes(route)) candidates.push(route);
-        };
-        addCandidate(pickRoute(routesByPathSuffix, call.path, call.method));
-        addCandidate(pickRoute(routesByKeySuffix, routeKey(call.path), call.method));
-        for (const part of suffixesOf(call.path)) {
-          addCandidate(pickRoute(routesByPath, part, call.method));
-        }
-        for (const part of suffixesOf(routeKey(call.path))) {
-          addCandidate(pickRoute(routesByKey, part, call.method));
-        }
-        suffix = candidates.sort((a, b) => a.order - b.order)[0];
+      interface RouteCandidate {
+        route: RouteNode;
+        score: number;
+        exact: boolean;
       }
-      const target = exact ?? paramMatch ?? suffix;
-      if (!target) continue;
-      calledIds.add(target.node.id);
-      addWire(owner.node.id, target.node.id, exact ? "resolved" : "guessed");
+      const candidates: RouteCandidate[] = [];
+      const addCandidate = (
+        route: RouteNode | undefined, exact: boolean,
+      ) => {
+        if (!route) return;
+        const score = alignmentScore(route, call.path, call.method);
+        if (score === undefined) return;
+        const existing = candidates.find(
+          (candidate) => candidate.route === route);
+        if (existing) {
+          existing.score = Math.max(existing.score, score);
+          existing.exact = existing.exact || exact;
+        } else {
+          candidates.push({ route, score, exact });
+        }
+      };
+      // Literal exact and suffix routes through the maps;
+      // param routes by pattern scan (fetch('/users/123')
+      // against GET /users/:id, app.all included).
+      addCandidate(pickRoute(routesByPath, call.path, call.method),
+        true);
+      addCandidate(pickRoute(routesByKey, routeKey(call.path),
+        call.method), false);
+      addCandidate(pickRoute(routesByPathSuffix, call.path,
+        call.method), false);
+      addCandidate(pickRoute(routesByKeySuffix, routeKey(call.path),
+        call.method), false);
+      for (const part of suffixesOf(call.path)) {
+        addCandidate(pickRoute(routesByPath, part, call.method),
+          false);
+      }
+      for (const part of suffixesOf(routeKey(call.path))) {
+        addCandidate(pickRoute(routesByKey, part, call.method),
+          false);
+      }
+      for (const route of paramRoutes) addCandidate(route, false);
+      candidates.sort((a, b) =>
+        b.score - a.score || a.route.order - b.route.order);
+      const picked = candidates[0];
+      if (!picked) continue;
+      calledIds.add(picked.route.node.id);
+      addWire(owner.node.id, picked.route.node.id,
+        picked.exact ? "resolved" : "guessed");
     }
 
     // Pinia useXStore() at setup top level belongs to the component.

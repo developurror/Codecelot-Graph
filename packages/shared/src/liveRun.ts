@@ -33,77 +33,252 @@ export interface ComposeService {
   nodeOptions?: string;
 }
 
+// Strip a trailing " # comment" from an unquoted YAML value.
+// A # inside quotes or glued to the value (a#b) stays.
+function stripYamlComment(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const quote = trimmed[0];
+    for (let i = 1; i < trimmed.length; i++) {
+      if (quote === '"' && trimmed[i] === "\\") i++;
+      else if (trimmed[i] === quote) {
+        if (quote === "'" && trimmed[i + 1] === "'") i++;
+        else {
+          const rest = trimmed.slice(i + 1).trim();
+          // "true": is a quoted key, not a quoted value with a
+          // comment; only a # rest is a comment to strip.
+          return rest === "" || rest.startsWith("#")
+            ? trimmed.slice(0, i + 1) : trimmed;
+        }
+      }
+    }
+    return trimmed;
+  }
+  const at = trimmed.search(/\s+#/);
+  return at === -1 ? trimmed : trimmed.slice(0, at).trimEnd();
+}
+
+function unquote(text: string): string {
+  const trimmed = stripYamlComment(text);
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')
+    && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed === "string") return parsed;
+    } catch { /* fall through to the plain slice */ }
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")
+    && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+// Split a YAML flow body on top-level commas, respecting
+// quotes and nested flow collections: {a: 1, b: {c: 2}}, [x, y].
+function splitFlowParts(body: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (quote) {
+      if (quote === '"' && ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "{" || ch === "[") depth++;
+    else if (ch === "}" || ch === "]") depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+// NODE_OPTIONS out of a flow environment value:
+// {NODE_OPTIONS: "--max=512", PORT: "3000"} or
+// [NODE_OPTIONS=--max=512, PORT=3000].
+function flowEnvironmentNodeOptions(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+    return undefined;
+  }
+  const body = trimmed.slice(1, trimmed.lastIndexOf(
+    trimmed.startsWith("{") ? "}" : "]"));
+  for (const part of splitFlowParts(body)) {
+    const map = part.match(/^NODE_OPTIONS\s*:\s*(.*)$/);
+    if (map) return unquote(map[1]);
+    const list = part.match(/^NODE_OPTIONS=(.*)$/);
+    if (list) return unquote(list[1]);
+  }
+  return undefined;
+}
+
+// True when a flow value's brackets balance (quotes aside), so
+// a multi-line flow environment can be accumulated first.
+function flowBalanced(value: string): boolean {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (quote) {
+      if (quote === '"' && ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "{" || ch === "[") depth++;
+    else if (ch === "}" || ch === "]") depth--;
+  }
+  return depth <= 0;
+}
+
 // Minimal compose reader: service names under the top-level
 // `services:` key, plus each service's image, command/entrypoint
-// (string or list form), build context/dockerfile/target, and
-// NODE_OPTIONS environment entry (list or map form). Enough to
-// decide node-ness and build an override; it is not a YAML parser
-// and does not try to be one.
+// (string, list, or flow list form), build context/dockerfile/
+// target (string, map, or flow form; build.args never overwrites
+// them), and NODE_OPTIONS environment entry (list, map, or flow
+// form). Any consistent indent works (2, 3, 4 spaces): the
+// service indent and each service's property indent are read
+// from the file, never assumed. Trailing comments on structural
+// lines (services: # our apps) are ignored. It is not a YAML
+// parser and does not try to be one.
 export function parseComposeServices(text: string): ComposeService[] {
   const services: ComposeService[] = [];
   let inServices = false;
   let current: ComposeService | undefined;
   let serviceIndent = -1;
-  let inEnvironment = false;
-  let inCommandList = false;
-  let inEntrypointList = false;
-  let inBuild = false;
-  for (const rawLine of text.split(/\r\n|\r|\n/)) {
-    const line = rawLine.replace(/\t/g, "  ");
+  let propertyIndent = -1;
+  let section: "environment" | "command" | "entrypoint" | "build"
+    | undefined;
+  let sectionChildIndent = -1;
+  let flowBuffer: string | undefined;
+  const lines = text.split(/\r\n|\r|\n/);
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex].replace(/\t/g, "  ");
+    if (flowBuffer !== undefined) {
+      flowBuffer += ` ${line.trim()}`;
+      if (flowBalanced(flowBuffer)) {
+        if (current) {
+          const value = flowEnvironmentNodeOptions(flowBuffer);
+          if (value !== undefined) current.nodeOptions = value;
+        }
+        flowBuffer = undefined;
+      }
+      continue;
+    }
     if (!line.trim() || line.trim().startsWith("#")) continue;
     const indent = line.length - line.trimStart().length;
     const content = line.trim();
     if (indent === 0) {
-      inServices = content === "services:";
+      inServices = stripYamlComment(content) === "services:";
       current = undefined;
       serviceIndent = -1;
+      propertyIndent = -1;
+      section = undefined;
       continue;
     }
     if (!inServices) continue;
     if (serviceIndent === -1) serviceIndent = indent;
     if (indent === serviceIndent) {
-      const name = content.match(/^['"]?([^'":]+)['"]?:\s*$/)?.[1]?.trim();
-      current = name ? { name } : undefined;
+      const nameLine = stripYamlComment(content);
+      const name = nameLine
+        .match(/^(?:"([^"]+)"|'([^']+)'|([^'":\s][^'":]*?)):\s*(?:\{\})?$/) ;
+      const rawName = name?.[1] ?? name?.[2] ?? name?.[3];
+      current = rawName ? { name: unquote(rawName.trim()) } : undefined;
       if (current) services.push(current);
-      inEnvironment = false;
-      inCommandList = false;
-      inEntrypointList = false;
-      inBuild = false;
+      propertyIndent = -1;
+      section = undefined;
+      sectionChildIndent = -1;
       continue;
     }
-    if (!current) continue;
-    if (indent === serviceIndent + 2) {
-      inEnvironment = content === "environment:";
-      inCommandList = content === "command:";
-      inEntrypointList = content === "entrypoint:";
-      inBuild = content === "build:";
-      const image = content.match(/^image:\s*(.+)$/)?.[1];
-      if (image) current.image = unquote(image.trim());
-      const command = content.match(/^command:\s*(.+)$/)?.[1];
-      if (command) current.command = unquote(command.trim());
-      const entrypoint = content.match(/^entrypoint:\s*(.+)$/)?.[1];
-      if (entrypoint) current.entrypoint = unquote(entrypoint.trim());
-      const build = content.match(/^build:\s*(.+)$/)?.[1];
-      if (build) current.build = { context: unquote(build.trim()) };
-      else if (inBuild) current.build = {};
-      continue;
-    }
-    if (inBuild && indent > serviceIndent + 2) {
-      current.build ??= {};
-      const context = content.match(/^context:\s*(.+)$/)?.[1];
-      if (context) current.build.context = unquote(context.trim());
-      const dockerfile = content.match(/^dockerfile:\s*(.+)$/)?.[1];
-      if (dockerfile) {
-        current.build.dockerfile = unquote(dockerfile.trim());
+    if (!current || indent < serviceIndent) continue;
+    if (propertyIndent === -1) propertyIndent = indent;
+    // Indentless sequences: list items at the property indent
+    // still belong to the open section.
+    const isListItem = content === "-" || content.startsWith("- ");
+    if (indent === propertyIndent && !(isListItem && section
+      && section !== "build")) {
+      section = undefined;
+      sectionChildIndent = -1;
+      const property = content.match(
+        /^([A-Za-z0-9_-]+):(?:\s+(.*))?$/);
+      if (!property) continue;
+      const key = property[1];
+      const value = property[2] === undefined
+        ? undefined : stripYamlComment(property[2]);
+      if (key === "image" && value) current.image = unquote(value);
+      else if (key === "command" || key === "entrypoint") {
+        if (value) {
+          const joined = value.startsWith("[")
+            ? splitFlowParts(value.slice(1, value.lastIndexOf("]")))
+              .map(unquote).join(" ")
+            : unquote(value);
+          if (key === "command") current.command = joined;
+          else current.entrypoint = joined;
+        } else {
+          section = key;
+        }
+      } else if (key === "environment") {
+        if (value) {
+          if (flowBalanced(value)) {
+            const found = flowEnvironmentNodeOptions(value);
+            if (found !== undefined) current.nodeOptions = found;
+          } else {
+            flowBuffer = value;
+          }
+        } else {
+          section = "environment";
+        }
+      } else if (key === "build") {
+        if (value && value.startsWith("{")) {
+          current.build = {};
+          const body = value.slice(1, value.lastIndexOf("}"));
+          for (const part of splitFlowParts(body)) {
+            const field = part.match(
+              /^(context|dockerfile|target)\s*:\s*(.*)$/);
+            if (field) {
+              current.build[field[1] as keyof ComposeBuild] =
+                unquote(field[2]);
+            }
+          }
+        } else if (value) {
+          current.build = { context: unquote(value) };
+        } else {
+          current.build = {};
+          section = "build";
+        }
       }
-      const target = content.match(/^target:\s*(.+)$/)?.[1];
-      if (target) current.build.target = unquote(target.trim());
       continue;
     }
-    if ((inCommandList || inEntrypointList)
-      && content.startsWith("- ")) {
-      const part = unquote(content.slice(2).trim());
-      if (inCommandList) {
+    if (!section || indent < propertyIndent) continue;
+    if (sectionChildIndent === -1 && indent > propertyIndent) {
+      sectionChildIndent = indent;
+    }
+    if (section === "build") {
+      // Only direct build children count: build.args entries
+      // named context/dockerfile/target are build arguments,
+      // not the build fields, and must not overwrite them.
+      if (indent !== sectionChildIndent) continue;
+      current.build ??= {};
+      const field = content.match(
+        /^(context|dockerfile|target):(?:\s+(.*))?$/);
+      if (field && field[2] !== undefined) {
+        current.build[field[1] as keyof ComposeBuild] =
+          unquote(stripYamlComment(field[2]));
+      }
+      continue;
+    }
+    if (section === "command" || section === "entrypoint") {
+      if (!isListItem) continue;
+      const part = unquote(content.replace(/^-\s*/, ""));
+      if (section === "command") {
         current.command = current.command
           ? `${current.command} ${part}` : part;
       } else {
@@ -112,22 +287,15 @@ export function parseComposeServices(text: string): ComposeService[] {
       }
       continue;
     }
-    if (inEnvironment) {
-      const listForm = content.match(/^-\s*NODE_OPTIONS=(.*)$/)?.[1];
-      const mapForm = content.match(/^NODE_OPTIONS:\s*(.*)$/)?.[1];
-      const value = listForm ?? mapForm;
-      if (value !== undefined) current.nodeOptions = unquote(value.trim());
-    }
+    // environment children: list or map form, direct children
+    // only (indentless list items sit at the property indent).
+    if (indent !== sectionChildIndent && !isListItem) continue;
+    const listForm = content.match(/^-\s*NODE_OPTIONS=(.*)$/)?.[1];
+    const mapForm = content.match(/^NODE_OPTIONS:\s*(.*)$/)?.[1];
+    const value = listForm ?? mapForm;
+    if (value !== undefined) current.nodeOptions = unquote(value);
   }
   return services;
-}
-
-function unquote(text: string): string {
-  if ((text.startsWith('"') && text.endsWith('"'))
-    || (text.startsWith("'") && text.endsWith("'"))) {
-    return text.slice(1, -1);
-  }
-  return text;
 }
 
 export type NodeServiceStatus = "node" | "unknown" | "non-node";
@@ -421,33 +589,267 @@ export function isNodeService(
   return classifyComposeService(service, dockerfileText).status === "node";
 }
 
+// One NODE_OPTIONS token with its span in the original string,
+// so flag rewriting never disturbs quoted values around it.
+interface NodeOptionToken {
+  text: string;
+  start: number;
+  end: number;
+}
+
+// Shell-like tokenization: quotes group, backslash escapes
+// inside double quotes. --require "./--inspect-hook.js" is two
+// tokens and the second is a value, never an inspect flag.
+function nodeOptionTokens(existing: string): NodeOptionToken[] {
+  const tokens: NodeOptionToken[] = [];
+  let i = 0;
+  while (i < existing.length) {
+    while (i < existing.length && /\s/.test(existing[i])) i++;
+    if (i >= existing.length) break;
+    const start = i;
+    let text = "";
+    let quote = "";
+    while (i < existing.length) {
+      const ch = existing[i];
+      if (quote) {
+        if (ch === quote) quote = "";
+        else if (ch === "\\" && quote === '"'
+          && i + 1 < existing.length) {
+          text += existing[++i];
+        } else text += ch;
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        i++;
+        continue;
+      }
+      if (/\s/.test(ch)) break;
+      text += ch;
+      i++;
+    }
+    tokens.push({ text, start, end: i });
+  }
+  return tokens;
+}
+
+// Flags whose value is the next token, so that value is never
+// read as a flag itself.
+const NODE_OPTION_VALUE_FLAGS = new Set([
+  "--require", "-r", "--import", "--loader",
+  "--experimental-loader", "--conditions", "-C", "--env-file",
+  "--input-type", "--title", "--max-old-space-size",
+  "--stack-trace-limit", "--trace-event-categories",
+]);
+
+export interface NodeOptionsInspect {
+  // An enabling flag (--inspect / -brk / -wait) is present.
+  enabled: boolean;
+  // --inspect-brk / --inspect-wait: pauses until a debugger
+  // attaches, so the attacher must release the initial pause.
+  breakAtStart: boolean;
+  host: string;
+  // 0 means a random port was requested; only the process's
+  // own stderr banner can name the real one.
+  port: number;
+  // --inspect-port without an enabling flag: the port the
+  // user asked the inspector to use once enabled.
+  inspectPortOnly: boolean;
+}
+
+function parseInspectValue(
+  value: string | undefined,
+): { host: string; port: number } {
+  if (!value) return { host: "127.0.0.1", port: 9229 };
+  const bracketed = value.match(/^\[([^\]]+)\](?::(\d+))?$/);
+  if (bracketed) {
+    return {
+      host: bracketed[1],
+      port: bracketed[2] ? Number(bracketed[2]) : 9229,
+    };
+  }
+  const colon = value.lastIndexOf(":");
+  if (colon > 0 && /^\d+$/.test(value.slice(colon + 1))) {
+    return {
+      host: value.slice(0, colon),
+      port: Number(value.slice(colon + 1)),
+    };
+  }
+  if (/^\d+$/.test(value)) {
+    return { host: "127.0.0.1", port: Number(value) };
+  }
+  return { host: value, port: 9229 };
+}
+
+interface InspectFlagHit {
+  token: NodeOptionToken;
+  name: string;
+  value?: string;
+}
+
+// Inspect-related flag tokens in order. Exact flag names only:
+// --inspect-hook, --require ./--inspect-hook, and a quoted
+// "--inspect" passed as a value are not inspector flags.
+// Node applies these left to right, last one wins.
+function inspectFlagHits(existing: string): InspectFlagHit[] {
+  const tokens = nodeOptionTokens(existing);
+  const hits: InspectFlagHit[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (NODE_OPTION_VALUE_FLAGS.has(token.text)) {
+      i++; // skip its value token
+      continue;
+    }
+    const flag = token.text.match(
+      /^--(inspect|inspect-brk|inspect-wait|inspect-port|debug-port)(?:=(.*))?$/);
+    if (flag) hits.push({ token, name: flag[1], value: flag[2] });
+  }
+  return hits;
+}
+
+// What inspector NODE_OPTIONS already asks for, if anything.
+export function parseNodeOptionsInspect(
+  existing: string | undefined,
+): NodeOptionsInspect {
+  const result: NodeOptionsInspect = {
+    enabled: false, breakAtStart: false,
+    host: "127.0.0.1", port: 9229, inspectPortOnly: false,
+  };
+  let inspectPort: { host: string; port: number } | undefined;
+  for (const hit of inspectFlagHits(existing ?? "")) {
+    if (hit.name === "inspect-port" || hit.name === "debug-port") {
+      inspectPort = parseInspectValue(hit.value);
+      if (result.enabled) {
+        result.host = inspectPort.host;
+        result.port = inspectPort.port;
+      }
+      continue;
+    }
+    const parsed = parseInspectValue(hit.value);
+    result.enabled = true;
+    result.breakAtStart = hit.name !== "inspect";
+    result.host = parsed.host;
+    result.port = parsed.port;
+    inspectPort = undefined;
+  }
+  if (!result.enabled && inspectPort) {
+    result.inspectPortOnly = true;
+    result.host = inspectPort.host;
+    result.port = inspectPort.port;
+  }
+  return result;
+}
+
+export interface ResolvedNodeOptionsInspect
+  extends NodeOptionsInspect {
+  nodeOptions: string;
+  alreadyEnabled: boolean;
+}
+
+// Merge an inspector into existing NODE_OPTIONS, preserving
+// whatever the user set: an existing --inspect/-brk/-wait (and
+// its port) is respected exactly, an existing --inspect-port
+// becomes the attach target, and only a plain absence gets
+// the requested host:port appended. The returned host/port
+// are where the inspector will actually listen.
+export function resolveNodeOptionsInspect(
+  existing: string | undefined,
+  requestedPort: number,
+  requestedHost = "127.0.0.1",
+): ResolvedNodeOptionsInspect {
+  const base = (existing ?? "").trim();
+  const parsed = parseNodeOptionsInspect(base);
+  if (parsed.enabled) {
+    return { ...parsed, nodeOptions: base, alreadyEnabled: true };
+  }
+  const host = parsed.inspectPortOnly ? parsed.host : requestedHost;
+  const port = parsed.inspectPortOnly ? parsed.port : requestedPort;
+  const flag = `--inspect=${host}:${port}`;
+  return {
+    enabled: true,
+    breakAtStart: false,
+    host,
+    port,
+    inspectPortOnly: parsed.inspectPortOnly,
+    nodeOptions: base ? `${base} ${flag}` : flag,
+    alreadyEnabled: false,
+  };
+}
+
 // Append an inspector flag to NODE_OPTIONS, preserving whatever
-// the user already set and never duplicating --inspect.
+// the user already set and never duplicating --inspect. The
+// flag argument names the requested host:port; an existing
+// inspect flag or --inspect-port in the base wins over it.
 export function appendNodeOptions(
   existing: string | undefined, inspectFlag: string,
 ): string {
-  const base = (existing ?? "").trim();
-  if (base.includes("--inspect")) return base;
-  return base ? `${base} ${inspectFlag}` : inspectFlag;
+  const requested = parseInspectValue(
+    inspectFlag.replace(/^--inspect(?:-brk|-wait)?=?/, "") || undefined);
+  return resolveNodeOptionsInspect(
+    existing, requested.port, requested.host).nodeOptions;
+}
+
+// Rewrite the host (and a random port) of existing inspect
+// flags in place, token by token: compose publishing forwards
+// to the container address, so an inspector bound to the
+// container's loopback only would never answer. The port the
+// user chose is preserved.
+function rewriteInspectHost(
+  existing: string, host: string, fallbackPort: number,
+): string {
+  const hits = inspectFlagHits(existing);
+  let out = existing;
+  for (const hit of [...hits].reverse()) {
+    const parsed = parseInspectValue(hit.value);
+    const port = parsed.port === 0 ? fallbackPort : parsed.port;
+    const replacement = `--${hit.name}=${host}:${port}`;
+    out = out.slice(0, hit.token.start) + replacement
+      + out.slice(hit.token.end);
+  }
+  return out;
+}
+
+// Service names YAML would read as a boolean/null/number when
+// unquoted (true, on, 123) must stay quoted in the override,
+// or compose sees a different service than the one named.
+function composeServiceKey(name: string): string {
+  const reserved = /^(?:true|false|null|yes|no|on|off|y|n|~)$/i;
+  return /^[A-Za-z0-9_-]+$/.test(name) && !reserved.test(name)
+    && !/^\d/.test(name)
+    ? name : JSON.stringify(name);
 }
 
 // Temporary override compose content: publish the inspector on
 // localhost and inject it through NODE_OPTIONS, so the service
-// command (watch mode included) runs exactly as written.
+// command (watch mode included) runs exactly as written. An
+// existing NODE_OPTIONS is merged, never overwritten: its
+// flags stay, its inspect port is the container port the
+// published host port forwards to.
 export function composeOverrideYaml(
   service: ComposeService, port = 9229,
 ): string {
-  const name = /^[A-Za-z0-9_-]+$/.test(service.name)
-    ? service.name : JSON.stringify(service.name);
-  const nodeOptions = appendNodeOptions(
-    service.nodeOptions, `--inspect=0.0.0.0:${port}`);
+  const name = composeServiceKey(service.name);
+  const existing = (service.nodeOptions ?? "").trim();
+  const parsed = parseNodeOptionsInspect(existing);
+  let nodeOptions: string;
+  let containerPort: number;
+  if (parsed.enabled) {
+    containerPort = parsed.port === 0 ? port : parsed.port;
+    nodeOptions = rewriteInspectHost(existing, "0.0.0.0", port);
+  } else {
+    const resolved = resolveNodeOptionsInspect(
+      existing, port, "0.0.0.0");
+    nodeOptions = resolved.nodeOptions;
+    containerPort = resolved.port === 0 ? port : resolved.port;
+  }
   return [
     "# Generated by Codecelot Graph for live lighting.",
     "# Temporary override; your compose file is not modified.",
     "services:",
     `  ${name}:`,
     "    ports:",
-    `      - "127.0.0.1:${port}:${port}"`,
+    `      - "127.0.0.1:${port}:${containerPort}"`,
     "    environment:",
     `      NODE_OPTIONS: ${JSON.stringify(nodeOptions)}`,
     "",

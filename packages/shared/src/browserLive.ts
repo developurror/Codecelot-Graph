@@ -1144,6 +1144,43 @@ export function isFirefoxDevProfileDirName(dir: string): boolean {
     || base === "firefox-dev-profile";
 }
 
+// Realpath confinement for the dev profile folder, checked by
+// the host before seeding prefs or recursively deleting: the
+// lexical path can carry the right name while a symlink (the
+// folder itself, or a parent component like Profiles/) points
+// the real folder somewhere else entirely. The real folder
+// must be exactly where the lexical path says, allowing only
+// the anchor directory itself to resolve through a symlink
+// (a symlinked home folder is legitimate).
+export function confinedRealFirefoxProfileDir(options: {
+  profileDir: string;
+  // realpath(profileDir) when it exists.
+  realProfileDir?: string;
+  // Directory the profile path is anchored to (the
+  // profiles.ini folder, or the profile's parent).
+  anchorDir?: string;
+  // realpath(anchorDir) when it exists.
+  realAnchorDir?: string;
+}): boolean {
+  const lexical = normalizePosixPath(
+    options.profileDir.replace(/\\/g, "/"));
+  if (!isFirefoxDevProfileDirName(lexical)) return false;
+  if (!options.realProfileDir) return true;
+  const real = normalizePosixPath(
+    options.realProfileDir.replace(/\\/g, "/"));
+  const base = lexical.slice(lexical.lastIndexOf("/") + 1);
+  if (real.slice(real.lastIndexOf("/") + 1) !== base) return false;
+  const anchorDir = options.anchorDir
+    ? normalizePosixPath(options.anchorDir.replace(/\\/g, "/"))
+    : lexical.slice(0, lexical.lastIndexOf("/"));
+  const realAnchor = options.realAnchorDir
+    ? normalizePosixPath(options.realAnchorDir.replace(/\\/g, "/"))
+    : anchorDir;
+  if (!lexical.startsWith(`${anchorDir}/`)) return false;
+  const relative = lexical.slice(anchorDir.length + 1);
+  return real === `${realAnchor}/${relative}`;
+}
+
 // .parentlock on Linux is a symlink like "127.0.1.1:+12345";
 // the pid says whether a dev-profile instance still holds it.
 // A lock whose pid is dead is stale (failed launch) and safe

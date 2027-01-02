@@ -286,6 +286,85 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
       OriginalSharedArrayBuffer, 'SharedArrayBuffer')
     : null;
 
+  // transfer()/transferToFixedLength() allocate a fresh buffer
+  // of a caller-chosen size: without a cap they walk straight
+  // past the constructor budget. Patch both the capped
+  // prototype and the original one (typed-array .buffer and
+  // other intrinsic buffers carry the original prototype).
+  // slice() copies and resize() grows the same way.
+  (function patchBufferAllocation() {
+    var proto = OriginalArrayBuffer.prototype;
+    var patch = function (name, chargeFor) {
+      var original = proto[name];
+      if (typeof original !== 'function') return;
+      var capped = function () {
+        var args = Array.prototype.slice.call(arguments);
+        chargeFor(this, args);
+        return reflectApply(original, this, args);
+      };
+      try {
+        objectDefineProperty(proto, name, {
+          value: capped, writable: true, configurable: true,
+        });
+      } catch (ignored) {}
+      try {
+        objectDefineProperty(CappedArrayBuffer.prototype, name, {
+          value: capped, writable: true, configurable: true,
+        });
+      } catch (ignored) {}
+    };
+    var transferCharge = function (self, args) {
+      var wanted = args[0] === undefined
+        ? self.byteLength : Number(args[0]);
+      if (isFinite(wanted) && wanted > 0) charge(wanted);
+    };
+    patch('transfer', transferCharge);
+    patch('transferToFixedLength', transferCharge);
+    patch('resize', function (self, args) {
+      var wanted = Number(args[0]);
+      if (isFinite(wanted) && wanted > self.byteLength) {
+        charge(wanted - self.byteLength);
+      }
+    });
+    patch('slice', function (self, args) {
+      var length = self.byteLength;
+      var begin = args[0] === undefined ? 0 : Number(args[0]);
+      var end = args[1] === undefined ? length : Number(args[1]);
+      if (begin < 0) begin = Math.max(0, length + begin);
+      if (end < 0) end = Math.max(0, length + end);
+      charge(Math.max(0, Math.min(end, length) - begin));
+    });
+    if (OriginalSharedArrayBuffer
+      && typeof OriginalSharedArrayBuffer.prototype.grow
+        === 'function') {
+      var originalGrowShared =
+        OriginalSharedArrayBuffer.prototype.grow;
+      var cappedGrowShared = function (newLength) {
+        var wanted = Number(newLength);
+        if (isFinite(wanted) && wanted > this.byteLength) {
+          charge(wanted - this.byteLength);
+        }
+        return reflectApply(originalGrowShared, this, [newLength]);
+      };
+      try {
+        objectDefineProperty(
+          OriginalSharedArrayBuffer.prototype, 'grow', {
+            value: cappedGrowShared,
+            writable: true, configurable: true,
+          });
+      } catch (ignored) {}
+      if (CappedSharedArrayBuffer) {
+        try {
+          objectDefineProperty(
+            CappedSharedArrayBuffer.prototype, 'grow', {
+              value: cappedGrowShared,
+              writable: true, configurable: true,
+            });
+        } catch (ignored) {}
+      }
+    }
+  })();
+
   function typedEstimate(args, bytesPerElement) {
     var first = args[0];
     if (typeof first === 'number') return first * bytesPerElement;
@@ -350,18 +429,31 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
   var CappedUint8Array = cappedTyped.Uint8Array;
 
   var CappedWasmMemory = null;
+  var CappedWasmTable = null;
+  var wasmShim = null;
   if (OriginalWebAssembly
     && typeof OriginalWebAssembly.Memory === 'function') {
     var OriginalMemory = OriginalWebAssembly.Memory;
-    CappedWasmMemory = function (descriptor) {
-      var pages = descriptor && descriptor.initial
+    var TABLE_ELEMENT_BYTES = 16;
+    // Reserve the declared maximum when there is one: wasm
+    // code can grow memory/table itself (memory.grow inside
+    // the module never passes through the JS grow patch), so
+    // the maximum is the honest charge. No maximum charges
+    // the initial size; JS-side grow is patched below.
+    var reservePages = function (descriptor) {
+      var initial = descriptor && descriptor.initial !== undefined
         ? Number(descriptor.initial) : 0;
-      charge(pages * 65536);
-      var instance = reflectConstruct(
-        OriginalMemory, [descriptor], CappedWasmMemory);
-      return instance;
+      var maximum = descriptor && descriptor.maximum !== undefined
+        ? Number(descriptor.maximum) : initial;
+      return Math.max(initial || 0, maximum || 0);
     };
-    CappedWasmMemory.prototype = Object.create(OriginalMemory.prototype);
+    CappedWasmMemory = function (descriptor) {
+      charge(reservePages(descriptor) * 65536);
+      return reflectConstruct(
+        OriginalMemory, [descriptor], CappedWasmMemory);
+    };
+    CappedWasmMemory.prototype =
+      Object.create(OriginalMemory.prototype);
     objectDefineProperty(CappedWasmMemory.prototype, 'constructor',
       { value: CappedWasmMemory, writable: true, configurable: true });
     try {
@@ -369,15 +461,233 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
         { value: CappedWasmMemory, writable: true, configurable: true });
     } catch (ignored) {}
     objectDefineProperty(CappedWasmMemory, 'name', { value: 'Memory' });
-    var originalGrow = OriginalMemory.prototype.grow;
+    var originalMemoryGrow = OriginalMemory.prototype.grow;
+    var cappedMemoryGrow = function (delta) {
+      charge(Number(delta || 0) * 65536);
+      return reflectApply(originalMemoryGrow, this, [delta]);
+    };
     objectDefineProperty(CappedWasmMemory.prototype, 'grow', {
-      value: function (delta) {
-        charge(Number(delta || 0) * 65536);
-        return reflectApply(originalGrow, this, [delta]);
-      },
-      writable: true, configurable: true,
+      value: cappedMemoryGrow, writable: true, configurable: true,
     });
+    // Exported memories (instance.exports.mem) carry the
+    // original prototype, so patch it too or their grow is
+    // uncapped.
+    try {
+      objectDefineProperty(OriginalMemory.prototype, 'grow', {
+        value: cappedMemoryGrow, writable: true, configurable: true,
+      });
+    } catch (ignored) {}
     Object.setPrototypeOf(CappedWasmMemory, Function.prototype);
+
+    if (typeof OriginalWebAssembly.Table === 'function') {
+      var OriginalTable = OriginalWebAssembly.Table;
+      CappedWasmTable = function (descriptor) {
+        charge(reservePages(descriptor) * TABLE_ELEMENT_BYTES);
+        return reflectConstruct(
+          OriginalTable, [descriptor], CappedWasmTable);
+      };
+      CappedWasmTable.prototype =
+        Object.create(OriginalTable.prototype);
+      objectDefineProperty(CappedWasmTable.prototype, 'constructor',
+        { value: CappedWasmTable, writable: true, configurable: true });
+      try {
+        objectDefineProperty(OriginalTable.prototype, 'constructor',
+          { value: CappedWasmTable, writable: true, configurable: true });
+      } catch (ignored) {}
+      objectDefineProperty(CappedWasmTable, 'name', { value: 'Table' });
+      var originalTableGrow = OriginalTable.prototype.grow;
+      var cappedTableGrow = function (delta, value) {
+        charge(Number(delta || 0) * TABLE_ELEMENT_BYTES);
+        // Passing an explicit undefined value is invalid for
+        // function tables; forward only what was given.
+        return arguments.length > 1
+          ? reflectApply(originalTableGrow, this, [delta, value])
+          : reflectApply(originalTableGrow, this, [delta]);
+      };
+      objectDefineProperty(CappedWasmTable.prototype, 'grow', {
+        value: cappedTableGrow, writable: true, configurable: true,
+      });
+      try {
+        objectDefineProperty(OriginalTable.prototype, 'grow', {
+          value: cappedTableGrow, writable: true, configurable: true,
+        });
+      } catch (ignored) {}
+      Object.setPrototypeOf(CappedWasmTable, Function.prototype);
+    }
+
+    // --- Module-declared memory/table charge -----------------
+    // A module can declare (memory 2000) or (table 10000000
+    // funcref) and instantiation allocates it without any JS
+    // constructor running. Read the table/memory sections (and
+    // imported memory/table maxima) out of the binary and
+    // charge/reject before the original sees the bytes.
+    // Malformed bytes are left for the original to reject:
+    // they allocate nothing.
+    var wasmBytesOf = function (input) {
+      if (input instanceof OriginalArrayBuffer
+        || (OriginalSharedArrayBuffer
+          && input instanceof OriginalSharedArrayBuffer)) {
+        return new OriginalUint8Array(input);
+      }
+      if (OriginalArrayBuffer.isView(input)) {
+        return new OriginalUint8Array(
+          input.buffer, input.byteOffset, input.byteLength);
+      }
+      return null;
+    };
+    var chargeWasmModule = function (input) {
+      var bytes = wasmBytesOf(input);
+      if (!bytes || bytes.length < 8) return;
+      if (bytes[0] !== 0 || bytes[1] !== 0x61
+        || bytes[2] !== 0x73 || bytes[3] !== 0x6d) return;
+      var pos = 8;
+      var readVar = function () {
+        var result = 0;
+        var shift = 0;
+        while (pos < bytes.length) {
+          var byte = bytes[pos++];
+          result += (byte & 0x7f) * Math.pow(2, shift);
+          if (!(byte & 0x80)) return result;
+          shift += 7;
+          if (shift > 63) return Infinity;
+        }
+        return Infinity;
+      };
+      var readLimits = function () {
+        var flags = readVar();
+        var initial = readVar();
+        var maximum = (flags & 1) ? readVar() : undefined;
+        return { flags: flags, initial: initial, maximum: maximum };
+      };
+      var readElemType = function () {
+        var byte = bytes[pos++];
+        // (ref null $t) / (ref $t) carry a heap type after.
+        if (byte === 0x63 || byte === 0x64) readVar();
+      };
+      while (pos < bytes.length) {
+        var sectionId = bytes[pos++];
+        var sectionSize = readVar();
+        var sectionEnd = pos + sectionSize;
+        if (!isFinite(sectionEnd) || sectionEnd > bytes.length) {
+          return;
+        }
+        if (sectionId === 4 || sectionId === 5) {
+          var count = readVar();
+          for (var i = 0; i < count; i++) {
+            if (sectionId === 4) readElemType();
+            var limits = readLimits();
+            var reserve = limits.maximum !== undefined
+              ? Math.max(limits.initial, limits.maximum)
+              : limits.initial;
+            charge(reserve * (sectionId === 5
+              ? 65536 : TABLE_ELEMENT_BYTES));
+          }
+        } else if (sectionId === 2) {
+          var importCount = readVar();
+          for (var j = 0; j < importCount; j++) {
+            pos += readVar(); // module name
+            pos += readVar(); // import name
+            var kind = bytes[pos++];
+            if (kind === 0 || kind === 4) {
+              if (kind === 4) pos++; // tag attribute
+              readVar();
+            } else if (kind === 1) {
+              readElemType();
+              var tableLimits = readLimits();
+              if (tableLimits.maximum !== undefined
+                && tableLimits.maximum * TABLE_ELEMENT_BYTES
+                  > BUDGET) {
+                throw new RangeError(
+                  'Probe sandbox allocation budget exceeded: ' +
+                  'imported WebAssembly table maximum is too ' +
+                  'large.');
+              }
+            } else if (kind === 2) {
+              var memoryLimits = readLimits();
+              if (memoryLimits.maximum !== undefined
+                && memoryLimits.maximum * 65536 > BUDGET) {
+                throw new RangeError(
+                  'Probe sandbox allocation budget exceeded: ' +
+                  'imported WebAssembly memory maximum is too ' +
+                  'large.');
+              }
+            } else if (kind === 3) {
+              var valueType = bytes[pos++];
+              if (valueType === 0x63 || valueType === 0x64) {
+                readVar(); // heap type
+              }
+              pos++; // mutability
+            } else {
+              return; // unknown kind: original rejects it
+            }
+          }
+        }
+        pos = sectionEnd;
+      }
+    };
+
+    var OriginalModule = OriginalWebAssembly.Module;
+    var CappedWasmModule = function (bytes, options) {
+      chargeWasmModule(bytes);
+      return reflectConstruct(
+        OriginalModule, [bytes, options], CappedWasmModule);
+    };
+    CappedWasmModule.prototype =
+      Object.create(OriginalModule.prototype);
+    objectDefineProperty(CappedWasmModule.prototype, 'constructor',
+      { value: CappedWasmModule, writable: true, configurable: true });
+    try {
+      objectDefineProperty(OriginalModule.prototype, 'constructor',
+        { value: CappedWasmModule, writable: true, configurable: true });
+    } catch (ignored) {}
+    objectDefineProperty(CappedWasmModule, 'name', { value: 'Module' });
+    ['customSections', 'exports', 'imports'].forEach(function (name) {
+      if (typeof OriginalModule[name] === 'function') {
+        CappedWasmModule[name] = function () {
+          return reflectApply(
+            OriginalModule[name], OriginalModule, arguments);
+        };
+      }
+    });
+    Object.setPrototypeOf(CappedWasmModule, Function.prototype);
+
+    wasmShim = {};
+    Object.getOwnPropertyNames(OriginalWebAssembly)
+      .forEach(function (key) {
+        wasmShim[key] = OriginalWebAssembly[key];
+      });
+    var lockWasm = function (name, value) {
+      objectDefineProperty(wasmShim, name, {
+        value: value, writable: false, configurable: false,
+      });
+    };
+    lockWasm('Memory', CappedWasmMemory);
+    if (CappedWasmTable) lockWasm('Table', CappedWasmTable);
+    lockWasm('Module', CappedWasmModule);
+    lockWasm('compile', function (bytes, options) {
+      chargeWasmModule(bytes);
+      return OriginalWebAssembly.compile(bytes, options);
+    });
+    lockWasm('instantiate', function (source, imports) {
+      // Bytes allocate a module (charged here); a Module was
+      // charged when it was constructed/compiled.
+      if (wasmBytesOf(source)) chargeWasmModule(source);
+      return OriginalWebAssembly.instantiate(source, imports);
+    });
+    var streamingRefused = function (name) {
+      return function () {
+        return (async function () {
+          throw new TypeError(
+            'WebAssembly.' + name + ' is not available in the ' +
+            'probe sandbox (its declared memory cannot be ' +
+            'charged against the allocation budget); use ' +
+            'WebAssembly.instantiate with bytes instead.');
+        })();
+      };
+    };
+    lockWasm('compileStreaming', streamingRefused('compileStreaming'));
+    lockWasm('instantiateStreaming',
+      streamingRefused('instantiateStreaming'));
   }
 
   // --- Buffer shim (vm realm, budget-capped) -----------------
@@ -1774,15 +2084,7 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
   objectKeys(cappedTyped).forEach(function (name) {
     install(name, cappedTyped[name], true);
   });
-  if (OriginalWebAssembly && CappedWasmMemory) {
-    var wasmShim = {};
-    Object.getOwnPropertyNames(OriginalWebAssembly)
-      .forEach(function (key) {
-      wasmShim[key] = OriginalWebAssembly[key];
-    });
-    objectDefineProperty(wasmShim, 'Memory', {
-      value: CappedWasmMemory, writable: false, configurable: false,
-    });
+  if (wasmShim) {
     install('WebAssembly', wasmShim, true);
   }
   objectDefineProperty(globalThis, '__codecelotInvoke', {
