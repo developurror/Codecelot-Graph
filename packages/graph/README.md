@@ -396,6 +396,17 @@ The **Hide filtered** switch hides non-matching nodes;
 turn it off to keep them visible, dimmed.
 Double-click a node to focus its chain.
 
+## When live lighting misbehaves
+
+Click **Copy diagnostics** in the graph header (or run
+**Codecelot Graph: Copy Diagnostics** from the command palette)
+and paste the whole blob into the bug report. It carries the
+extension version, mode/scope, per-side armed and logpoint
+counts, host hits posted, webview acks and flash-overlay mounts,
+the client group mapping, and recent errors — relative paths
+only, secrets redacted. The same lines stream to the
+**Codecelot Graph** Output channel while live runs.
+
 ## Honest limits
 
 - JavaScript, TypeScript, and Vue single-file components, for now.

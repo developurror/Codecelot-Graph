@@ -22,8 +22,13 @@ import {
 } from "../../shared/src/diff.ts";
 import { checkMockJson, mockEditorKey } from "../../shared/src/mockJson.ts";
 import type {
-  GraphIndex, GraphSettings, HostMessage, SavedLayouts, WebviewMessage,
+  GraphIndex, GraphSettings, HostMessage, SavedLayouts, WebviewDiagnostics,
+  WebviewMessage,
 } from "../../shared/src/types.js";
+import {
+  clientGroupMapping, formatDiagnostics, resolveLiveNodeId,
+  sanitizeDiagnosticText, type DiagnosticHit,
+} from "../../shared/src/diagnostics.ts";
 import {
   normalizeSettings, validateSetting,
 } from "../../shared/src/settings.ts";
@@ -46,7 +51,8 @@ import {
   classifyFirefoxLock, firefoxTmpDir,
   parseParentLockPid, pickFirefoxExecutable,
   firefoxPathDiagnostic, resolveHomeDir,
-  armedLogMessage, isWithinHitCooldown, parseArmedLogOutput,
+  armedLogMessage, isArmedLogMessage, isWithinHitCooldown,
+  parseArmedLogOutput, planArming,
   shouldAutoContinue, userActionNodesFor, validateBrowserUrl,
   confinedFirefoxProfileDir, confinedRealFirefoxProfileDir,
   isFirefoxDevProfileDirName,
@@ -419,6 +425,9 @@ let livePickerCancellation: vscode.CancellationTokenSource | undefined;
 // Broadcast combined live state: running when any side runs,
 // note carries each side's line (armed counts included).
 function postLiveState(noteOverride?: string, reset = false): void {
+  diagLog(
+    `liveState running=${liveSessions.anyRunning()} reset=${reset} ` +
+    `note=${noteOverride ?? liveSessions.combinedNote()}`);
   post({
     type: "liveState",
     running: liveSessions.anyRunning(),
@@ -440,6 +449,8 @@ let probeClient: ProbeClient | undefined;
 let browserDebugSession: vscode.DebugSession | undefined;
 let browserArmedBreakpoints: vscode.SourceBreakpoint[] = [];
 let browserArmedNodeIds = new Set<string>();
+// Armed id -> file+line at arm time, for stale-id resolution.
+let browserArmedLocations = new Map<string, { file: string; line: number }>();
 // Last lit time per armed node: hot nodes light at most once
 // per cooldown window instead of flooding timeline/webview.
 const browserHitCooldown = new Map<string, number>();
@@ -513,8 +524,144 @@ async function readWorkspaceFiles(): Promise<{
 
 // Send one message to every open graph surface (panel and sidebar).
 function post(message: HostMessage): void {
+  if (message.type === "error") diagError(message.message);
   void panel?.webview.postMessage(message);
   void sidebarView?.webview.postMessage(message);
+}
+
+// --- Diagnostics -------------------------------------------------
+// Output channel + ring buffers behind Copy diagnostics: host
+// hits posted, webview acks/flash mounts received, errors. One
+// pasteable blob beats screenshots when a flash is a dud.
+let diagChannel: vscode.OutputChannel | undefined;
+let diagHits: DiagnosticHit[] = [];
+let diagErrors: string[] = [];
+let diagDroppedByCooldown = 0;
+let diagIndexRefreshes = 0;
+let diagAckLatest = "";
+let diagLogpointSummary = "not armed yet this session";
+const diagPending = new Map<number, WebviewDiagnostics[]>();
+let diagRequestSeq = 0;
+
+function diagRoots(): string[] {
+  return [
+    vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "",
+    anchoredHomeDir(),
+  ].filter(Boolean);
+}
+
+function diagLog(line: string): void {
+  diagChannel?.appendLine(
+    `${new Date().toISOString()} ${sanitizeDiagnosticText(line, diagRoots())}`);
+}
+
+function diagError(message: string): void {
+  diagErrors = [...diagErrors, message].slice(-20);
+  diagLog(`error: ${message}`);
+}
+
+// Post one live hit, resolving a stale armed id against the
+// current index first (re-index after an edit can change ids;
+// the timeline would record it but no card would ever flash).
+function postLiveEvent(
+  side: LiveSide, rawNodeId: string,
+  options: {
+    label?: string; values?: Record<string, string>;
+    source?: "live" | "debugger";
+  } = {},
+): string {
+  let nodeId = rawNodeId;
+  let resolvedFrom: string | undefined;
+  if (currentIndex) {
+    const resolved = resolveLiveNodeId(currentIndex, rawNodeId);
+    nodeId = resolved.nodeId;
+    if (resolved.remapped) resolvedFrom = rawNodeId;
+    // Still unknown: fall back to the armed breakpoint's
+    // file+line, which survives renames.
+    if (!currentIndex.nodes.some((node) => node.id === nodeId)) {
+      const armedAt = browserArmedLocations.get(rawNodeId);
+      const byLocation = armedAt && currentIndex.nodes.find((node) =>
+        node.range.file === armedAt.file
+        && armedAt.line >= node.range.startLine
+        && armedAt.line <= node.range.endLine);
+      if (byLocation) {
+        resolvedFrom = rawNodeId;
+        nodeId = byLocation.id;
+      }
+    }
+  }
+  const knownInIndex = !!currentIndex?.nodes
+    .some((node) => node.id === nodeId);
+  diagHits = [...diagHits, {
+    atMillis: Date.now(), side, nodeId, label: options.label,
+    resolvedFrom, knownInIndex,
+  }].slice(-500);
+  diagLog(
+    `hit ${side} ${nodeId}${options.label ? ` (${options.label})` : ""}` +
+    `${resolvedFrom ? ` remapped-from=${resolvedFrom}` : ""}` +
+    `${knownInIndex ? "" : " UNKNOWN-IN-INDEX"}`);
+  post({
+    type: "liveEvent", nodeId, atMillis: Date.now(),
+    values: options.values, source: options.source, side,
+    label: options.label,
+  });
+  return nodeId;
+}
+
+// Copy diagnostics: ask every open surface for its report,
+// combine with host state, clipboard + Output channel.
+async function copyDiagnostics(
+  context: vscode.ExtensionContext,
+): Promise<void> {
+  const requestId = ++diagRequestSeq;
+  diagPending.set(requestId, []);
+  post({ type: "requestDiagnostics", requestId });
+  // Surfaces answer fast; wait a beat to collect both.
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  const webviews = diagPending.get(requestId) ?? [];
+  diagPending.delete(requestId);
+  const settings = readSettings(context);
+  const summary = liveSessions.summary();
+  const armed = (side: LiveSide) => {
+    const match = /(\d+(?:\/\d+)?)\s+(?:client node\(s\)|nodes) armed/
+      .exec(summary[side].note);
+    return match ? match[1] : "unknown";
+  };
+  const blob = formatDiagnostics({
+    extensionVersion: String(
+      context.extension.packageJSON.version ?? "unknown"),
+    generatedAt: new Date().toISOString(),
+    settings: {
+      visualDebugger: settings.visualDebugger,
+      highlightDurationMs: settings.highlightDurationMs,
+      liveBackendSource: settings.liveBackendSource,
+      liveFrontendSource: settings.liveFrontendSource,
+      liveBrowserKind: settings.liveBrowserKind,
+      liveBrowserUrl: settings.liveBrowserUrl,
+      liveComposeService: settings.liveComposeService || "(auto)",
+      gridOn: settings.gridOn,
+      hideFilteredDefault: settings.hideFilteredDefault,
+    },
+    live: summary,
+    armedCounts: { backend: armed("backend"), frontend: armed("frontend") },
+    indexNodes: currentIndex?.nodes.length ?? 0,
+    indexWires: currentIndex?.wires.length ?? 0,
+    indexRefreshes: diagIndexRefreshes,
+    clientGroup: currentIndex
+      ? clientGroupMapping(currentIndex, browserArmedNodeIds)
+      : undefined,
+    logpointSummary: diagLogpointSummary,
+    hits: diagHits,
+    droppedByCooldown: diagDroppedByCooldown,
+    errors: diagErrors,
+    webviews,
+    roots: diagRoots(),
+  });
+  diagChannel?.appendLine(blob);
+  await vscode.env.clipboard.writeText(blob);
+  void vscode.window.showInformationMessage(
+    "Codecelot Graph diagnostics copied — paste the whole blob. " +
+    "It is also in the Codecelot Graph Output channel.");
 }
 
 // Current settings: workspace configuration, with the older
@@ -564,6 +711,7 @@ function disableVisualDebugger(): void {
     browserArmedBreakpoints = [];
   }
   browserArmedNodeIds = new Set();
+  browserArmedLocations = new Map();
   browserHitCooldown.clear();
   const session = browserDebugSession;
   browserDebugSession = undefined;
@@ -584,6 +732,13 @@ async function refreshIndex(context: vscode.ExtensionContext): Promise<void> {
   if (sequence !== refreshSequence) return;
   currentFiles = files;
   currentIndex = indexFiles(currentFiles);
+  diagIndexRefreshes += 1;
+  diagLog(
+    `index refresh #${diagIndexRefreshes}: ${currentIndex.nodes.length} ` +
+    `node(s), ${currentIndex.wires.length} wire(s), armed frontend ` +
+    `${browserArmedNodeIds.size} (${[...browserArmedNodeIds].filter((id) =>
+      currentIndex?.nodes.some((node) => node.id === id)).length} ` +
+    "still in index)");
   if (skipped.length > 0) {
     currentIndex.skippedFiles =
       (currentIndex.skippedFiles ?? 0) + skipped.length;
@@ -997,15 +1152,11 @@ async function startLiveChosen(
       isCancelled,
       onNode: (nodeId, values) => {
         if (isCancelled()) return;
-        post({
-          type: "liveEvent", nodeId, atMillis: Date.now(), values, side,
-        });
+        const resolved = postLiveEvent(side, nodeId, { values });
         // The click that caused the handler lights with it.
-        for (const action of userActionNodesFor(index, nodeId)) {
-          post({
-            type: "liveEvent", nodeId: action.id,
-            atMillis: Date.now(), label: "user action", side,
-          });
+        for (const action of userActionNodesFor(
+          currentIndex ?? index, resolved)) {
+          postLiveEvent(side, action.id, { label: "user action" });
         }
       },
       onState: (running, note) => {
@@ -1630,33 +1781,73 @@ async function startLiveChosen(
         return;
       }
     }
-    // Arm editor breakpoints at node bodies, skipping locations
-    // the user already has a breakpoint on (theirs stays theirs).
-    const existing = new Set(vscode.debug.breakpoints
+    // Arm logpoints at node bodies. Our own leftover logpoints
+    // (pending removal after a restart, or orphaned by a reload
+    // / reinstall) are replaced fresh; the user's own
+    // breakpoint stays theirs and that node is not armed.
+    // Counting skipped locations as armed once gave "76 armed,
+    // 0 logpoints added" and zero frontend hits.
+    const existingBps = vscode.debug.breakpoints
       .filter((bp): bp is vscode.SourceBreakpoint =>
-        bp instanceof vscode.SourceBreakpoint)
-      .map((bp) => `${bp.location.uri.toString()}:` +
-        `${bp.location.range.start.line}`));
-    const added: vscode.SourceBreakpoint[] = [];
-    const armedIds = new Set<string>();
-    for (const node of armable) {
+        bp instanceof vscode.SourceBreakpoint);
+    const targets = armable.map((node) => {
       const uri = vscode.Uri.joinPath(folder.uri, node.range.file);
       const line = (node.range.bodyStartLine
         ?? node.range.startLine) - 1;
-      armedIds.add(node.id);
-      if (existing.has(`${uri.toString()}:${line}`)) continue;
+      return {
+        node, uri, line,
+        locationKey: `${uri.toString()}:${line}`,
+      };
+    });
+    const plan = planArming(targets, existingBps.map((bp) => ({
+      locationKey: `${bp.location.uri.toString()}:` +
+        `${bp.location.range.start.line}`,
+      logMessage: bp.logMessage,
+    })));
+    const replaceKeys = new Set(
+      plan.replace.map((target) => target.locationKey));
+    const staleOurs = existingBps.filter((bp) =>
+      isArmedLogMessage(bp.logMessage)
+      && replaceKeys.has(
+        `${bp.location.uri.toString()}:` +
+        `${bp.location.range.start.line}`));
+    if (staleOurs.length) vscode.debug.removeBreakpoints(staleOurs);
+    const added: vscode.SourceBreakpoint[] = [];
+    const armedIds = new Set<string>();
+    browserArmedLocations = new Map();
+    for (const target of [...plan.add, ...plan.replace]) {
+      armedIds.add(target.node.id);
+      browserArmedLocations.set(target.node.id, {
+        file: target.node.range.file, line: target.line + 1,
+      });
       // Logpoint, not a pausing breakpoint: hits light the
       // graph through the tracker output event without ever
       // stopping the page or yanking the editor/view. They
       // still appear in the Breakpoints list while live;
       // Stop removes exactly these.
       added.push(new vscode.SourceBreakpoint(
-        new vscode.Location(uri, new vscode.Position(line, 0)),
-        true, undefined, undefined, armedLogMessage(node.id)));
+        new vscode.Location(
+          target.uri, new vscode.Position(target.line, 0)),
+        true, undefined, undefined, armedLogMessage(target.node.id)));
     }
     browserArmedBreakpoints = added;
     browserArmedNodeIds = armedIds;
     vscode.debug.addBreakpoints(added);
+    // Verify what actually landed; armed means logpoints present.
+    const present = vscode.debug.breakpoints.filter((bp) =>
+      bp instanceof vscode.SourceBreakpoint
+      && isArmedLogMessage(bp.logMessage)
+      && armedIds.has(
+        parseArmedLogOutput({
+          type: "event", event: "output",
+          body: { output: bp.logMessage },
+        }) ?? "")).length;
+    diagLogpointSummary =
+      `armable=${armable.length} added=${plan.add.length} ` +
+      `replaced-ours=${plan.replace.length} ` +
+      `skipped-user-breakpoint=${plan.skippedUser.length} ` +
+      `logpoints-present=${present} armed=${armedIds.size}`;
+    diagLog(`frontend arming: ${diagLogpointSummary}`);
     if (browserKind === "firefox"
       && !vscode.extensions.getExtension(
         "firefox-devtools.vscode-firefox-debug")) {
@@ -1670,6 +1861,7 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
+      browserArmedLocations = new Map();
         browserHitCooldown.clear();
       return;
     }
@@ -1722,6 +1914,7 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
+      browserArmedLocations = new Map();
         browserHitCooldown.clear();
       return;
     }
@@ -1737,7 +1930,12 @@ async function startLiveChosen(
           `through the VS Code debugger (${debugConfig.type}), `) +
       `${armedIds.size} client node(s) ` +
       "armed" + (webRoot ? ` under ${webRoot}/` : "") +
-      `. The ${added.length} temporary logpoint(s) we added ` +
+      ` (${added.length} logpoint(s) placed` +
+      (plan.skippedUser.length
+        ? `, ${plan.skippedUser.length} skipped: your own ` +
+          "breakpoint is there"
+        : "") +
+      `). The ${added.length} temporary logpoint(s) we added ` +
       "show in VS Code's Breakpoints list while live and are " +
       "removed on Stop; your own breakpoints are untouched " +
       "and still pause normally. Click around the app; hit " +
@@ -1765,6 +1963,7 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
+      browserArmedLocations = new Map();
       browserHitCooldown.clear();
       const session = browserDebugSession;
       browserDebugSession = undefined;
@@ -1779,6 +1978,7 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
+      browserArmedLocations = new Map();
         browserHitCooldown.clear();
       cb.onState(false, mode === "attach"
         ? browserAttachFailureGuidance({
@@ -1804,6 +2004,7 @@ async function startLiveChosen(
         vscode.debug.removeBreakpoints(browserArmedBreakpoints);
         browserArmedBreakpoints = [];
         browserArmedNodeIds = new Set();
+        browserArmedLocations = new Map();
         browserHitCooldown.clear();
         const session = browserDebugSession;
         browserDebugSession = undefined;
@@ -2340,18 +2541,17 @@ function handleArmedLogHit(
   if (!currentIndex || !graphOpen()) return;
   const now = Date.now();
   if (isWithinHitCooldown(browserHitCooldown.get(nodeId), now)) {
+    diagDroppedByCooldown += 1;
     return;
   }
   browserHitCooldown.set(nodeId, now);
   browserSessionHit = true;
-  post({
-    type: "liveEvent", nodeId, atMillis: now,
-    source: "debugger", side: "frontend", label: "live hit",
+  const resolved = postLiveEvent("frontend", nodeId, {
+    source: "debugger", label: "live hit",
   });
-  for (const action of userActionNodesFor(currentIndex, nodeId)) {
-    post({
-      type: "liveEvent", nodeId: action.id, atMillis: now,
-      source: "debugger", side: "frontend", label: "user action",
+  for (const action of userActionNodesFor(currentIndex, resolved)) {
+    postLiveEvent("frontend", action.id, {
+      source: "debugger", label: "user action",
     });
   }
 }
@@ -2399,6 +2599,7 @@ async function handleDebugStopped(
     browserHitCooldown.get(mapped[0].node.id), now);
   if (autoContinue) {
     browserHitCooldown.set(mapped[0].node.id, now);
+    if (coolingDown) diagDroppedByCooldown += 1;
     if (coolingDown) {
       try {
         await session.customRequest("continue", { threadId });
@@ -2445,25 +2646,22 @@ async function handleDebugStopped(
     await captureValues();
   }
   mapped.forEach(({ node }, depth) => {
-    post({
-      type: "liveEvent",
-      nodeId: node.id,
-      atMillis: Date.now(),
-      values: depth === 0 ? values : undefined,
-      source: "debugger",
-      side: session === browserDebugSession
+    postLiveEvent(
+      session === browserDebugSession
         || session.name === BROWSER_SESSION_NAME
         ? "frontend" : "backend",
-      label: depth === 0
-        ? `stopped (${reason})`
-        : `stack frame ${depth}`,
-    });
+      node.id,
+      {
+        values: depth === 0 ? values : undefined,
+        source: "debugger",
+        label: depth === 0
+          ? `stopped (${reason})`
+          : `stack frame ${depth}`,
+      });
     if (depth === 0) {
       for (const action of userActionNodesFor(index, node.id)) {
-        post({
-          type: "liveEvent", nodeId: action.id,
-          atMillis: Date.now(), source: "debugger",
-          side: "frontend", label: "user action",
+        postLiveEvent("frontend", action.id, {
+          source: "debugger", label: "user action",
         });
       }
     }
@@ -2721,6 +2919,32 @@ async function handleMessageInner(
       await applySetting(context, message.key, message.value);
       break;
     }
+    case "copyDiagnostics":
+      await copyDiagnostics(context);
+      break;
+    case "diagnosticsReport": {
+      const pending = diagPending.get(message.requestId);
+      if (pending) pending.push(message.report);
+      diagLog(
+        `webview report #${message.requestId}: mode=${message.report.mode} ` +
+        `scope=${message.report.scope} flashMounts=` +
+        `${message.report.flashMounts} litNow=` +
+        `${message.report.litEntries.length}`);
+      break;
+    }
+    case "diagnosticsAck": {
+      const line =
+        `webview ack received=${JSON.stringify(message.receivedBySide)} ` +
+        `flashMounts=${message.flashMounts} ` +
+        `latest=${message.flashMountLatest || "(none)"} ` +
+        `renders=${message.renderCount} litNow=${message.litNow} ` +
+        `unknown=${message.unknownHitIds.length}`;
+      if (line !== diagAckLatest) {
+        diagAckLatest = line;
+        diagLog(line);
+      }
+      break;
+    }
     case "setBudget": {
       const budgets = context.workspaceState.get<Record<string, number>>("budgets", {});
       budgets[message.nodeId] = message.budgetMillis;
@@ -2772,6 +2996,19 @@ class GraphViewProvider implements vscode.WebviewViewProvider {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  diagChannel = vscode.window.createOutputChannel("Codecelot Graph");
+  context.subscriptions.push(diagChannel);
+  diagLog(
+    `activated version=${String(context.extension.packageJSON.version ?? "?")}`);
+  // Our logpoints are temporary; any still listed at activation
+  // are orphans from a reload/reinstall and would block re-arming.
+  const orphans = vscode.debug.breakpoints.filter((bp) =>
+    bp instanceof vscode.SourceBreakpoint
+    && isArmedLogMessage(bp.logMessage));
+  if (orphans.length) {
+    vscode.debug.removeBreakpoints(orphans);
+    diagLog(`removed ${orphans.length} orphaned logpoint(s) at activation`);
+  }
   probeClient = new ProbeClient({
     workerPath: path.join(context.extensionPath, "dist", "probeWorker.js"),
   });
@@ -2791,6 +3028,10 @@ export function activate(context: vscode.ExtensionContext): void {
         if (currentIndex && !livePickerOpen) {
           void startLiveChosen(context, "picker");
         }
+      }),
+    vscode.commands.registerCommand(
+      "codecelotGraph.copyDiagnostics", () => {
+        void copyDiagnostics(context);
       }),
     vscode.commands.registerCommand("codecelotGraph.refresh", () => {
       void refreshIndex(context).catch((error: unknown) => {
@@ -2855,6 +3096,7 @@ export function activate(context: vscode.ExtensionContext): void {
           browserArmedBreakpoints = [];
         }
         browserArmedNodeIds = new Set();
+        browserArmedLocations = new Map();
         browserHitCooldown.clear();
         if (liveSessions.isRunning("frontend")) {
           // Ended within seconds without a single hit: the

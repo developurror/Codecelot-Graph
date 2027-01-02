@@ -2,6 +2,7 @@
 // External nodes render as a dashed circle; scope groups and files as
 // container cards; outside-scope stubs dashed. Itemed header strip
 // per kind, like the standalone Codecelot graph.
+import { useEffect } from "react";
 import type {
   GraphMode, GraphNode, NodeDiff, NodeRunResult,
 } from "../../../../shared/src/types";
@@ -46,6 +47,19 @@ interface Props {
   onBudget: (nodeId: string, budgetMillis: number) => void;
   onDragStart: (display: DisplayNode, event: React.PointerEvent) => void;
   onHover: (displayId: string | null) => void;
+  // Diagnostics: flash overlay actually mounted (keyed by seq).
+  onFlashMount?: (displayId: string, seq: number) => void;
+}
+
+// Flash overlay; reports its mount for diagnostics, so a dud
+// flash shows whether rendering ever happened.
+function FlashOverlay(props: {
+  displayId: string; seq: number;
+  onMount?: (displayId: string, seq: number) => void;
+}) {
+  const { displayId, seq, onMount } = props;
+  useEffect(() => { onMount?.(displayId, seq); }, [displayId, seq, onMount]);
+  return <span className="node-flash" aria-hidden="true" />;
 }
 
 const KIND_ICONS: Record<DisplayNode["kind"], string> = {
@@ -110,10 +124,11 @@ export function NodeCard(props: Props) {
       }}
     >
       {props.lit && (
-        <span
+        <FlashOverlay
           key={props.litSeq ?? 0}
-          className="node-flash"
-          aria-hidden="true"
+          displayId={display.id}
+          seq={props.litSeq ?? 0}
+          onMount={props.onFlashMount}
         />
       )}
       {isExternal ? (

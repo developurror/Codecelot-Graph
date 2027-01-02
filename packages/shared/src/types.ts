@@ -95,6 +95,36 @@ export interface ProbeResult {
   errorText?: string;
 }
 
+// One webview surface's view of live state, for Copy diagnostics:
+// what the host posted vs what actually rendered/flashed here.
+export interface WebviewDiagnostics {
+  mode: string;
+  scope: string;
+  settingsOpen: boolean;
+  highlightDurationMs: number;
+  liveRunning: boolean;
+  scrubIndex: number | null;
+  viewport: string;
+  hidden: boolean;
+  renderCount: number;
+  ackCount: number;
+  indexNodes: number;
+  indexWires: number;
+  timelineTotal: number;
+  timelineBySide: Record<string, number>;
+  liveHitTotal: number;
+  liveHitNodes: number;
+  unknownHitIds: string[];
+  litEntries: { nodeId: string; seq: number; msLeft: number }[];
+  flashMounts: number;
+  flashMountLatest: string;
+  visibleDisplays: {
+    id: string; name: string; kind: string; members: number;
+    lit: boolean; litSeq: number; memberSample: string[];
+  }[];
+  errors: string[];
+}
+
 // Messages from the webview to the extension host.
 export type WebviewMessage =
   | { type: "ready" }
@@ -114,6 +144,23 @@ export type WebviewMessage =
       type: "saveLayout";
       scopeKey: string;
       positions: Record<string, { x: number; y: number }>;
+    }
+  | { type: "copyDiagnostics" }
+  | {
+      type: "diagnosticsReport"; requestId: number;
+      report: WebviewDiagnostics;
+    }
+  // Throttled receipt/render ack: liveEvents received, flash
+  // overlays mounted, renders -- host logs it to the Output
+  // channel so a dud flash shows which stage stopped.
+  | {
+      type: "diagnosticsAck";
+      receivedBySide: Record<string, number>;
+      unknownHitIds: string[];
+      flashMounts: number;
+      flashMountLatest: string;
+      renderCount: number;
+      litNow: number;
     };
 
 // Messages from the extension host to the webview.
@@ -162,6 +209,7 @@ export type HostMessage =
       failed?: boolean;
     }
   | { type: "error"; message: string }
+  | { type: "requestDiagnostics"; requestId: number }
   | { type: "diff"; diff: DiffState }
   // Editor breakpoints per node id (VS Code debugger sync).
   | { type: "breakpoints"; counts: Record<string, number> }

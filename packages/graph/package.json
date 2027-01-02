@@ -49,6 +49,11 @@
         "command": "codecelotGraph.refresh",
         "title": "Codecelot Graph: Refresh Index",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "codecelotGraph.copyDiagnostics",
+        "title": "Codecelot Graph: Copy Diagnostics",
+        "icon": "$(clippy)"
       }
     ],
     "configuration": {

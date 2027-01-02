@@ -10,6 +10,7 @@ import type {
   HostMessage,
   NodeRunResult,
   ProbeResult,
+  WebviewDiagnostics,
   SavedLayouts,
 } from "../../../shared/src/types";
 import {
@@ -152,6 +153,9 @@ export default function App() {
   const toastSeq = useRef(0);
   const showToast = useCallback((kind: "info" | "error", text: string) => {
     if (!text) return;
+    if (kind === "error") {
+      diagErrors.current = [...diagErrors.current, text].slice(-10);
+    }
     toastSeq.current += 1;
     setToast({ kind, text, seq: toastSeq.current });
   }, []);
@@ -181,6 +185,48 @@ export default function App() {
   const [scrubLitId, setScrubLitId] = useState<string | null>(null);
   const [mockSync, setMockSync] = useState<MockEditorSync | null>(null);
   const mockSyncSeq = useRef(0);
+  // Diagnostics: render/ack/flash-mount counters so Copy
+  // diagnostics shows which stage (host post, webview receipt,
+  // lit entry, overlay mount) a dud flash stopped at.
+  const renderCount = useRef(0);
+  renderCount.current += 1;
+  const ackCount = useRef(0);
+  const receivedBySide = useRef<Record<string, number>>({});
+  const unknownHitIds = useRef(new Set<string>());
+  const flashMounts = useRef(0);
+  const flashMountLatest = useRef("");
+  const diagErrors = useRef<string[]>([]);
+  const ackTimer = useRef<number | undefined>(undefined);
+  const diagSnapshot = useRef<() => WebviewDiagnostics>(() => ({
+    mode: "?", scope: "?", settingsOpen: false, highlightDurationMs: 0,
+    liveRunning: false, scrubIndex: null, viewport: "?", hidden: false,
+    renderCount: 0, ackCount: 0, indexNodes: 0, indexWires: 0,
+    timelineTotal: 0, timelineBySide: {}, liveHitTotal: 0,
+    liveHitNodes: 0, unknownHitIds: [], litEntries: [],
+    flashMounts: 0, flashMountLatest: "", visibleDisplays: [],
+    errors: [],
+  }));
+  const scheduleAck = useCallback(() => {
+    if (isDemo || ackTimer.current !== undefined) return;
+    ackTimer.current = window.setTimeout(() => {
+      ackTimer.current = undefined;
+      ackCount.current += 1;
+      postToHost({
+        type: "diagnosticsAck",
+        receivedBySide: { ...receivedBySide.current },
+        unknownHitIds: [...unknownHitIds.current],
+        flashMounts: flashMounts.current,
+        flashMountLatest: flashMountLatest.current,
+        renderCount: renderCount.current,
+        litNow: diagSnapshot.current().litEntries.length,
+      });
+    }, 250);
+  }, [isDemo]);
+  const onFlashMount = useCallback((displayId: string, seq: number) => {
+    flashMounts.current += 1;
+    flashMountLatest.current = `${displayId}#${seq}`;
+    scheduleAck();
+  }, [scheduleAck]);
 
   const clearLitTimers = useCallback(() => {
     for (const timer of litTimers.current.values()) {
@@ -302,7 +348,15 @@ export default function App() {
         case "probeResult":
           applyProbeResult(message.result);
           break;
-        case "liveEvent":
+        case "liveEvent": {
+          const side = message.side ?? "unknown";
+          receivedBySide.current[side] =
+            (receivedBySide.current[side] ?? 0) + 1;
+          if (indexRef.current && !indexRef.current.nodes
+            .some((node) => node.id === message.nodeId)) {
+            unknownHitIds.current.add(message.nodeId);
+          }
+          scheduleAck();
           setLiveHits((old) => ({
             ...old, [message.nodeId]: (old[message.nodeId] ?? 0) + 1,
           }));
@@ -342,6 +396,14 @@ export default function App() {
               }
             }
           }
+          break;
+        }
+        case "requestDiagnostics":
+          postToHost({
+            type: "diagnosticsReport",
+            requestId: message.requestId,
+            report: diagSnapshot.current(),
+          });
           break;
         case "liveState":
           if (message.reset) clearLiveVisuals();
@@ -399,7 +461,7 @@ export default function App() {
     postToHost({ type: "ready" });
     return () => window.removeEventListener("message", onMessage);
   }, [isDemo, applyProbeResult, enqueueLit, clearLiveVisuals, showToast,
-    recordTimeline, clearLitTimers]);
+    recordTimeline, clearLitTimers, scheduleAck]);
 
   // Demo live mode: walk the export chain on a timer.
   useEffect(() => {
@@ -939,6 +1001,47 @@ export default function App() {
     }, 650);
     return () => window.clearInterval(timer);
   }, [replaying, filteredTimeline.length]);
+  // Fresh diagnostics snapshot every render; the host asks for
+  // it on Copy diagnostics.
+  diagSnapshot.current = () => {
+    const now = Date.now();
+    const timelineBySide: Record<string, number> = {};
+    for (const event of timeline) {
+      const side = event.side ?? event.kind;
+      timelineBySide[side] = (timelineBySide[side] ?? 0) + 1;
+    }
+    return {
+      mode, scope: scopeKey(scope), settingsOpen,
+      highlightDurationMs: highlightMillis,
+      liveRunning, scrubIndex,
+      viewport: `${window.innerWidth}x${window.innerHeight}`,
+      hidden: document.hidden,
+      renderCount: renderCount.current,
+      ackCount: ackCount.current,
+      indexNodes: index?.nodes.length ?? 0,
+      indexWires: index?.wires.length ?? 0,
+      timelineTotal: timeline.length,
+      timelineBySide,
+      liveHitTotal: Object.values(liveHits)
+        .reduce((sum, count) => sum + count, 0),
+      liveHitNodes: Object.keys(liveHits).length,
+      unknownHitIds: [...unknownHitIds.current],
+      litEntries: litEntries.map((entry) => ({
+        nodeId: entry.nodeId, seq: entry.seq,
+        msLeft: Math.max(0, entry.expiresAt - now),
+      })),
+      flashMounts: flashMounts.current,
+      flashMountLatest: flashMountLatest.current,
+      visibleDisplays: visibleNodes.map((display) => ({
+        id: display.id, name: display.name, kind: display.kind,
+        members: display.memberIds.length,
+        lit: litDisplays.get(display.id)?.lit ?? false,
+        litSeq: litDisplays.get(display.id)?.latestSeq ?? -1,
+        memberSample: display.memberIds.slice(0, 5),
+      })),
+      errors: [...diagErrors.current],
+    };
+  };
   const trackedAtScrub = useMemo(
     () => trackedValuesAt(
       filteredTimeline, [...multiSelected],
@@ -996,6 +1099,14 @@ export default function App() {
               );
             })}
           </span>
+          <button
+            className="live-button"
+            title="Copy diagnostics: one sanitized blob (host hits, webview acks, flash mounts, group mapping) to paste when live lighting misbehaves"
+            onClick={() => postToHost({ type: "copyDiagnostics" })}
+          >
+            <span className="codicon codicon-clippy" aria-hidden="true" />{" "}
+            Copy diagnostics
+          </button>
         </div>
         <div className="header-tabs">
         <nav className="mode-buttons" aria-label="Graph mode">
@@ -1425,6 +1536,7 @@ export default function App() {
                     onBudget={setBudget}
                     onDragStart={onNodeDragStart}
                     onHover={setHoverId}
+                    onFlashMount={onFlashMount}
                   />
                 );
               })}

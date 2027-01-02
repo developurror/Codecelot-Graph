@@ -640,6 +640,51 @@ export function isWithinHitCooldown(
     && nowMillis - lastHitMillis < cooldownMillis;
 }
 
+// Is this log message one of our armed logpoints?
+export function isArmedLogMessage(
+  logMessage: string | undefined,
+): boolean {
+  return !!logMessage && logMessage.startsWith(ARMED_LOG_PREFIX);
+}
+
+// Arming plan vs breakpoints already at the target locations.
+// The old rule skipped any location with an existing breakpoint
+// and still counted the node armed: after a restart, our own
+// just-removed logpoints still listed (breakpoint removal is
+// eventually consistent) or orphaned by a window reload /
+// reinstall, so 76 "armed" added 0 logpoints and no frontend
+// hit ever arrived. Ours get replaced with fresh logpoints;
+// the user's own breakpoint stays theirs and the node is
+// honestly NOT armed.
+export interface ArmingPlan<T> {
+  add: T[];
+  replace: T[];
+  skippedUser: T[];
+}
+
+export function planArming<T extends { locationKey: string }>(
+  targets: readonly T[],
+  existing: readonly {
+    locationKey: string; logMessage?: string;
+  }[],
+): ArmingPlan<T> {
+  const byLocation = new Map<string, { logMessage?: string }[]>();
+  for (const bp of existing) {
+    const list = byLocation.get(bp.locationKey) ?? [];
+    list.push(bp);
+    byLocation.set(bp.locationKey, list);
+  }
+  const plan: ArmingPlan<T> = { add: [], replace: [], skippedUser: [] };
+  for (const target of targets) {
+    const at = byLocation.get(target.locationKey) ?? [];
+    if (!at.length) plan.add.push(target);
+    else if (at.every((bp) => isArmedLogMessage(bp.logMessage))) {
+      plan.replace.push(target);
+    } else plan.skippedUser.push(target);
+  }
+  return plan;
+}
+
 // Pick the page target from a Chrome /json/list answer: a page
 // whose URL matches the configured app URL origin wins, then any
 // page, never a service worker or extension background page.
