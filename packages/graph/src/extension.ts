@@ -524,7 +524,7 @@ function readSettings(context: vscode.ExtensionContext): GraphSettings {
   const config = vscode.workspace.getConfiguration("codecelotGraph");
   const raw: Record<string, unknown> = {};
   for (const key of [
-    "visualDebugger", "gridOn", "hideFilteredDefault", "liveRunSource", "liveBackendSource", "liveFrontendSource",
+    "visualDebugger", "highlightDurationMs", "gridOn", "hideFilteredDefault", "liveRunSource", "liveBackendSource", "liveFrontendSource",
     "liveComposeFile",
     "liveComposeService", "livePackageScript", "liveCommand",
     "liveAttachUrl", "liveBrowserUrl", "liveBrowserKind",

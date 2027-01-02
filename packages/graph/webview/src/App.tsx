@@ -37,8 +37,10 @@ import {
   layoutHierarchy, snapToGrid, wirePath,
 } from "./layout";
 import {
-  liveSideStatus, liveVisualReset,
+  enqueueLitEntries, litNodeIdSet, liveSideStatus, liveVisualReset,
+  pruneLitEntries, type LitEntry,
 } from "../../../shared/src/liveSessions";
+import { clampHighlightDurationMs } from "../../../shared/src/settings";
 import { getVsCodeApi, postToHost } from "./vscode";
 
 // One colour per tab, from the standalone Codecelot tab palette:
@@ -67,6 +69,10 @@ export default function App() {
   // it replaces the canvas, the mode underneath stays selected.
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<GraphSettings>(DEFAULT_SETTINGS);
+  const settingsRef = useRef(settings);
+  useEffect(() => { settingsRef.current = settings; }, [settings]);
+  const highlightMillis = clampHighlightDurationMs(
+    settings.highlightDurationMs);
   const [search, setSearch] = useState("");
   const [hideFiltered, setHideFiltered] = useState(true);
   const [gridOn, setGridOn] = useState(true);
@@ -157,54 +163,68 @@ export default function App() {
   const zoomRef = useRef(zoom);
   useEffect(() => { panRef.current = pan; }, [pan]);
   useEffect(() => { zoomRef.current = zoom; }, [zoom]);
-  const [litId, setLitId] = useState<string | null>(null);
+  // Lit flashes overlap: every hit stays visible for the full
+  // configured duration (Settings slider, 0.1-1.0s). The old
+  // one-at-a-time 180ms queue dropped most of a reload burst.
+  const [litEntries, setLitEntries] = useState<LitEntry[]>([]);
+  const litSeq = useRef(0);
+  const litTimers = useRef(new Map<string, number>());
+  const crossWireTimer = useRef<number | undefined>(undefined);
+  // Scrub position lights its node persistently, separate from
+  // expiring live flashes.
+  const [scrubLitId, setScrubLitId] = useState<string | null>(null);
   const [mockSync, setMockSync] = useState<MockEditorSync | null>(null);
   const mockSyncSeq = useRef(0);
 
-  // Nodes light up one at a time, in the order events arrive.
-  const litQueue = useRef<{ nodeId: string; millis: number }[]>([]);
-  const litTimer = useRef<number | undefined>(undefined);
-
-  const lightNext = useCallback(() => {
-    const next = litQueue.current.shift();
-    if (!next) {
-      litTimer.current = undefined;
-      setLitId(null);
-      return;
+  const clearLitTimers = useCallback(() => {
+    for (const timer of litTimers.current.values()) {
+      window.clearTimeout(timer);
     }
-    setLitId(next.nodeId);
-    litTimer.current = window.setTimeout(lightNext, next.millis);
+    litTimers.current.clear();
+    if (crossWireTimer.current !== undefined) {
+      window.clearTimeout(crossWireTimer.current);
+      crossWireTimer.current = undefined;
+    }
   }, []);
 
   const enqueueLit = useCallback(
-    (nodeIds: string[], millis: number) => {
-      for (const nodeId of nodeIds) {
-        // Coalesce repeats already waiting, and cap the queue so a
-        // hot function cannot build up minutes of stale lighting.
-        // Oldest events drop first; the newest state wins.
-        if (litQueue.current.some((entry) => entry.nodeId === nodeId)) continue;
-        litQueue.current.push({ nodeId, millis });
-      }
-      const MAX_LIT_QUEUE = 24;
-      if (litQueue.current.length > MAX_LIT_QUEUE) {
-        litQueue.current.splice(0, litQueue.current.length - MAX_LIT_QUEUE);
-      }
-      if (litTimer.current === undefined) lightNext();
+    (nodeIds: string[], millis?: number, staggerMillis = 0) => {
+      const duration = clampHighlightDurationMs(
+        millis ?? settingsRef.current.highlightDurationMs);
+      nodeIds.forEach((nodeId, index) => {
+        const start = () => {
+          const now = Date.now();
+          setLitEntries((old) => {
+            const next = enqueueLitEntries(
+              old, [nodeId], now, duration, litSeq.current);
+            litSeq.current = next.nextSeq;
+            return next.entries;
+          });
+          const oldTimer = litTimers.current.get(nodeId);
+          if (oldTimer !== undefined) window.clearTimeout(oldTimer);
+          litTimers.current.set(nodeId, window.setTimeout(() => {
+            litTimers.current.delete(nodeId);
+            setLitEntries((old) => pruneLitEntries(old, Date.now()));
+          }, duration));
+        };
+        if (staggerMillis > 0 && index > 0) {
+          window.setTimeout(start, index * staggerMillis);
+        } else {
+          start();
+        }
+      });
     },
-    [lightNext],
+    [],
   );
 
   const clearLiveVisuals = useCallback(() => {
-    litQueue.current = [];
-    if (litTimer.current !== undefined) {
-      window.clearTimeout(litTimer.current);
-      litTimer.current = undefined;
-    }
+    clearLitTimers();
     // Full visual reset: no green/yellow highlight, selected
     // chain, scrub position, or probe flash sticks between
     // sessions. Timeline events stay for inspection.
     const reset = liveVisualReset();
-    setLitId(reset.litId);
+    setLitEntries(reset.litEntries);
+    setScrubLitId(reset.litId);
     setCrossWire(reset.crossWire);
     lastFrontendHit.current = null;
     setHighlightedId(reset.highlightedId);
@@ -223,7 +243,7 @@ export default function App() {
       frontend: { running: false, note: "" },
     });
     setToast(null);
-  }, []);
+  }, [clearLitTimers]);
 
   const applyProbeResult = useCallback(
     (result: ProbeResult) => {
@@ -238,7 +258,7 @@ export default function App() {
       }
       enqueueLit(
         result.results.filter((entry) => entry.status !== "not-run").map((entry) => entry.nodeId),
-        350,
+        undefined, 120,
       );
     },
     [enqueueLit, recordTimeline],
@@ -288,7 +308,7 @@ export default function App() {
               { nodeId: message.nodeId, at: message.atMillis };
           }
           if (scrubRef.current === null) {
-            enqueueLit([message.nodeId], 180);
+            enqueueLit([message.nodeId]);
             // Cross-boundary chain: backend hit right after a
             // wired frontend hit pulses the client->route wire.
             if (message.side === "backend" && lastFrontendHit.current) {
@@ -306,7 +326,13 @@ export default function App() {
                 indexRef.current?.wires ?? []);
               if (source) {
                 setCrossWire(`${source}->${message.nodeId}`);
-                window.setTimeout(() => setCrossWire(null), 1200);
+                if (crossWireTimer.current !== undefined) {
+                  window.clearTimeout(crossWireTimer.current);
+                }
+                crossWireTimer.current = window.setTimeout(
+                  () => setCrossWire(null),
+                  clampHighlightDurationMs(
+                    settingsRef.current.highlightDurationMs));
               }
             }
           }
@@ -316,12 +342,8 @@ export default function App() {
           else if (!message.running) {
             // Session ended on its own: drop lit/cross state so
             // nothing stays green; selection/timeline remain.
-            litQueue.current = [];
-            if (litTimer.current !== undefined) {
-              window.clearTimeout(litTimer.current);
-              litTimer.current = undefined;
-            }
-            setLitId(null);
+            clearLitTimers();
+            setLitEntries([]);
             setCrossWire(null);
           }
           setLiveRunning(message.running);
@@ -371,7 +393,7 @@ export default function App() {
     postToHost({ type: "ready" });
     return () => window.removeEventListener("message", onMessage);
   }, [isDemo, applyProbeResult, enqueueLit, clearLiveVisuals, showToast,
-    recordTimeline]);
+    recordTimeline, clearLitTimers]);
 
   // Demo live mode: walk the export chain on a timer.
   useEffect(() => {
@@ -383,7 +405,7 @@ export default function App() {
     const timer = window.setInterval(() => {
       const nodeId = order[step % order.length];
       recordTimeline(nodeId, "live", { step: String(step) });
-      if (scrubRef.current === null) enqueueLit([nodeId], 600);
+      if (scrubRef.current === null) enqueueLit([nodeId]);
       step += 1;
     }, 700);
     return () => window.clearInterval(timer);
@@ -833,6 +855,25 @@ export default function App() {
     },
   ];
 
+  const litIds = useMemo(() => {
+    const ids = new Set(litNodeIdSet(litEntries, Date.now()));
+    if (scrubLitId) ids.add(scrubLitId);
+    return ids;
+  }, [litEntries, scrubLitId]);
+  // Hits outside the current scope still need feedback: count
+  // them and name the latest, instead of flashing nowhere.
+  const outsideLit = useMemo(() => {
+    const visibleMembers = new Set(
+      visibleNodes.flatMap((display) => display.memberIds));
+    const outside = litEntries
+      .filter((entry) => !visibleMembers.has(entry.nodeId));
+    return {
+      count: outside.length,
+      latest: outside.length
+        ? nodeById.get(outside[outside.length - 1].nodeId) : undefined,
+    };
+  }, [litEntries, visibleNodes, nodeById]);
+
   const filteredTimeline = useMemo(
     () => filterTimeline(timeline, multiSelected),
     [timeline, multiSelected]);
@@ -845,7 +886,7 @@ export default function App() {
   // without revealing in the editor or re-running anything.
   useEffect(() => {
     if (effectiveScrub === null || !scrubEvent) return;
-    setLitId(scrubEvent.nodeId);
+    setScrubLitId(scrubEvent.nodeId);
     setSelectedId(scrubEvent.nodeId);
   }, [effectiveScrub, scrubEvent]);
   useEffect(() => {
@@ -869,36 +910,16 @@ export default function App() {
     [filteredTimeline, multiSelected, effectiveScrub]);
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      style={{ "--highlight-ms": `${highlightMillis}ms` } as React.CSSProperties}
+    >
       <header className="header">
-        <OcelotMark />
-        <span className="header-title">Codecelot Graph</span>
-        <nav className="mode-buttons" aria-label="Graph mode">
-          {MODES.map((entry) => (
-            <button
-              key={entry.id}
-              className={!settingsOpen && mode === entry.id
-                ? "mode-button mode-button-active" : "mode-button"}
-              title={`${entry.label} mode`}
-              style={{ "--tabColor": entry.color } as React.CSSProperties}
-              onClick={() => { setSettingsOpen(false); changeMode(entry.id); }}
-            >
-              <span className={`codicon ${entry.icon}`} aria-hidden="true" /> {entry.label}
-            </button>
-          ))}
-          <button
-            className={settingsOpen
-              ? "mode-button mode-button-active" : "mode-button"}
-            title="Settings"
-            style={{ "--tabColor": "#f2a65a" } as React.CSSProperties}
-            aria-pressed={settingsOpen}
-            onClick={() => setSettingsOpen((open) => !open)}
-          >
-            <span className="codicon codicon-gear" aria-hidden="true" /> Settings
-          </button>
-        </nav>
-        <span className="header-spacer" />
-        <span className="live-status" aria-label="Live connection status">
+        <div className="header-controls">
+          <OcelotMark />
+          <span className="header-title">Codecelot Graph</span>
+          <span className="header-spacer" />
+          <span className="live-status" aria-label="Live connection status">
           {(["backend", "frontend"] as const).map((side) => {
             const status = liveSideStatus(side, liveSessions[side]);
             return (
@@ -947,6 +968,33 @@ export default function App() {
           <span className="codicon codicon-debug-stop" aria-hidden="true" />{" "}
           Stop
         </button>
+        </div>
+        <div className="header-tabs">
+        <nav className="mode-buttons" aria-label="Graph mode">
+          {MODES.map((entry) => (
+            <button
+              key={entry.id}
+              className={!settingsOpen && mode === entry.id
+                ? "mode-button mode-button-active" : "mode-button"}
+              title={`${entry.label} mode`}
+              style={{ "--tabColor": entry.color } as React.CSSProperties}
+              onClick={() => { setSettingsOpen(false); changeMode(entry.id); }}
+            >
+              <span className={`codicon ${entry.icon}`} aria-hidden="true" /> {entry.label}
+            </button>
+          ))}
+          <button
+            className={settingsOpen
+              ? "mode-button mode-button-active" : "mode-button"}
+            title="Settings"
+            style={{ "--tabColor": "#f2a65a" } as React.CSSProperties}
+            aria-pressed={settingsOpen}
+            onClick={() => setSettingsOpen((open) => !open)}
+          >
+            <span className="codicon codicon-gear" aria-hidden="true" /> Settings
+          </button>
+        </nav>
+        </div>
       </header>
 
       {!settingsOpen && (<>
@@ -1053,6 +1101,16 @@ export default function App() {
             <span className="legend-dot legend-selected" /> selected
             <span className="legend-dot legend-error" /> error
             <span className="legend-dot legend-off" /> live off
+          </span>
+        )}
+        {outsideLit.count > 0 && (
+          <span
+            className="outside-lit-chip"
+            title="Live hits outside the current scope; open App scope to see them light"
+          >
+            ● {outsideLit.count} hit{outsideLit.count === 1 ? "" : "s"}
+            {" "}outside scope
+            {outsideLit.latest ? `: ${outsideLit.latest.name}` : ""}
           </span>
         )}
         <span className="header-spacer" />
@@ -1164,8 +1222,8 @@ export default function App() {
                       wire.fromId !== activeId && wire.toId !== activeId);
                   const hot = neighbourIds !== null &&
                     (wire.fromId === activeId || wire.toId === activeId);
-                  const lit = (litId !== null &&
-                    to.display.memberIds.includes(litId))
+                  const lit = to.display.memberIds
+                    .some((id) => litIds.has(id))
                     || (crossWire !== null && wire.fromId !== undefined
                       && crossWire.split("->")[1] !== undefined
                       && to.display.memberIds.includes(
@@ -1206,7 +1264,8 @@ export default function App() {
                 const realNode = display.realNodeId
                   ? nodeById.get(display.realNodeId)
                   : undefined;
-                const litInside = litId !== null && display.memberIds.includes(litId);
+                const litInside = display.memberIds
+                  .some((id) => litIds.has(id));
                 return (
                   <NodeCard
                     key={display.id}

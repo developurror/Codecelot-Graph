@@ -45,3 +45,16 @@ test("visual debugger defaults on and validates as boolean", () => {
   assert.equal(
     normalizeSettings({ visualDebugger: "off" }).visualDebugger, true);
 });
+
+test("highlight duration setting validates and clamps", () => {
+  assert.equal(DEFAULT_SETTINGS.highlightDurationMs, 600);
+  assert.deepEqual(validateSetting("highlightDurationMs", 300),
+    { key: "highlightDurationMs", value: 300 });
+  assert.deepEqual(validateSetting("highlightDurationMs", 50),
+    { key: "highlightDurationMs", value: 100 });
+  assert.deepEqual(validateSetting("highlightDurationMs", 9999),
+    { key: "highlightDurationMs", value: 1000 });
+  assert.equal(validateSetting("highlightDurationMs", "0.6"), undefined);
+  assert.equal(normalizeSettings({ highlightDurationMs: 800 })
+    .highlightDurationMs, 800);
+});

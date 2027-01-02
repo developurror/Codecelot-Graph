@@ -109,3 +109,40 @@ test("probe has FormData/File/Blob browser globals", async () => {
   assert.equal(result.errorText, undefined, JSON.stringify(result));
   assert.equal(result.returnText, "hello|a.png|3|2|page=1|true");
 });
+
+import {
+  enqueueLitEntries, litNodeIdSet, pruneLitEntries,
+} from "../../shared/src/liveSessions.ts";
+import { clampHighlightDurationMs } from "../../shared/src/settings.ts";
+
+test("reload burst: every frontend hit flashes, none dropped", () => {
+  const ids = Array.from({ length: 76 }, (_, i) => `client-${i}`);
+  const { entries } = enqueueLitEntries([], ids, 1000, 600, 0);
+  assert.equal(entries.length, 76);
+  assert.equal(litNodeIdSet(entries, 1599).size, 76);
+  assert.equal(litNodeIdSet(entries, 1600).size, 0);
+  assert.deepEqual(
+    entries.map((entry) => entry.nodeId), ids, "order preserved");
+});
+
+test("repeat hit extends expiry without duplicating", () => {
+  const first = enqueueLitEntries([], ["a", "b"], 0, 600, 0);
+  const again = enqueueLitEntries(
+    first.entries, ["a"], 500, 600, first.nextSeq);
+  assert.equal(again.entries.length, 2);
+  assert.equal(litNodeIdSet(again.entries, 700).has("a"), true);
+  assert.equal(litNodeIdSet(again.entries, 700).has("b"), false);
+  assert.equal(pruneLitEntries(again.entries, 1100).length, 0);
+  // Latest hit sorts last.
+  assert.equal(again.entries[again.entries.length - 1].nodeId, "a");
+});
+
+test("highlight duration clamps to 0.1-1.0s in 0.1s steps", () => {
+  assert.equal(clampHighlightDurationMs(600), 600);
+  assert.equal(clampHighlightDurationMs(50), 100);
+  assert.equal(clampHighlightDurationMs(5000), 1000);
+  assert.equal(clampHighlightDurationMs(640), 600);
+  assert.equal(clampHighlightDurationMs(650), 700);
+  assert.equal(clampHighlightDurationMs("soon"), 600);
+  assert.equal(clampHighlightDurationMs(Number.NaN), 600);
+});

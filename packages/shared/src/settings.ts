@@ -8,6 +8,8 @@ export interface GraphSettings {
   // the regular VS Code debugger completely untouched; graph,
   // probe, and diff keep working.
   visualDebugger: boolean;
+  // How long a live/probe hit flash stays visible, 0.1-1.0s.
+  highlightDurationMs: number;
   gridOn: boolean;
   hideFilteredDefault: boolean;
   liveRunSource: "auto" | "package" | "compose" | "command" | "browser";
@@ -41,6 +43,7 @@ export interface GraphSettings {
 
 export const DEFAULT_SETTINGS: GraphSettings = {
   visualDebugger: true,
+  highlightDurationMs: 600,
   gridOn: true,
   hideFilteredDefault: true,
   liveRunSource: "auto",
@@ -62,6 +65,21 @@ export const DEFAULT_SETTINGS: GraphSettings = {
   probeTimeoutMs: 5000,
   mockDefaultView: "form",
 };
+
+export const HIGHLIGHT_DURATION_MIN_MS = 100;
+export const HIGHLIGHT_DURATION_MAX_MS = 1000;
+export const HIGHLIGHT_DURATION_STEP_MS = 100;
+
+// Clamp to 0.1-1.0s on 0.1s steps; non-finite falls to default.
+export function clampHighlightDurationMs(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_SETTINGS.highlightDurationMs;
+  }
+  const stepped = Math.round(value / HIGHLIGHT_DURATION_STEP_MS)
+    * HIGHLIGHT_DURATION_STEP_MS;
+  return Math.min(HIGHLIGHT_DURATION_MAX_MS,
+    Math.max(HIGHLIGHT_DURATION_MIN_MS, stepped));
+}
 
 export const PROBE_TIMEOUT_MIN_MS = 500;
 export const PROBE_TIMEOUT_MAX_MS = 60000;
@@ -105,6 +123,9 @@ export function validateSetting(
       const clamped = Math.min(65535, Math.max(1, Math.round(value)));
       return { key, value: clamped };
     }
+    case "highlightDurationMs":
+      return typeof value === "number" && Number.isFinite(value)
+        ? { key, value: clampHighlightDurationMs(value) } : undefined;
     case "probeTimeoutMs": {
       if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
       const clamped = Math.min(

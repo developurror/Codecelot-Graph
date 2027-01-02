@@ -1,7 +1,12 @@
 // Settings tab: same hierarchy as Edition/Debug/Performance/Diff.
 // Rows are label + description + control; changes go to the host,
 // which writes workspace configuration and broadcasts the result.
+import { useEffect, useState } from "react";
 import type { GraphSettings } from "../../../../shared/src/types";
+import {
+  clampHighlightDurationMs, HIGHLIGHT_DURATION_MAX_MS,
+  HIGHLIGHT_DURATION_MIN_MS, HIGHLIGHT_DURATION_STEP_MS,
+} from "../../../../shared/src/settings";
 
 interface Props {
   settings: GraphSettings;
@@ -45,6 +50,13 @@ function Toggle({ on, label, onChange }: {
 }
 
 export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: Props) {
+  // Slider shows locally while dragging; commit on release so
+  // workspace config is written once per adjustment.
+  const [highlightMs, setHighlightMs] = useState(
+    clampHighlightDurationMs(settings.highlightDurationMs));
+  useEffect(() => {
+    setHighlightMs(clampHighlightDurationMs(settings.highlightDurationMs));
+  }, [settings.highlightDurationMs]);
   const text = (
     key: "liveComposeFile" | "liveComposeService" | "livePackageScript"
       | "liveCommand" | "liveAttachUrl" | "liveBrowserUrl"
@@ -81,6 +93,34 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
           label="Toggle dotted grid"
           onChange={(next) => onUpdate("gridOn", next)}
         />
+      </Row>
+      <Row
+        label="Highlight duration"
+        description="How long a live or probe hit flash stays visible"
+      >
+        <span className="settings-slider">
+          <input
+            type="range"
+            min={HIGHLIGHT_DURATION_MIN_MS}
+            max={HIGHLIGHT_DURATION_MAX_MS}
+            step={HIGHLIGHT_DURATION_STEP_MS}
+            value={highlightMs}
+            aria-label="Highlight duration in seconds"
+            onChange={(event) => setHighlightMs(
+              clampHighlightDurationMs(Number(event.target.value)))}
+            onMouseUp={() => onUpdate("highlightDurationMs", highlightMs)}
+            onTouchEnd={() => onUpdate("highlightDurationMs", highlightMs)}
+            onKeyUp={() => onUpdate("highlightDurationMs", highlightMs)}
+            onBlur={() => {
+              if (highlightMs !== settings.highlightDurationMs) {
+                onUpdate("highlightDurationMs", highlightMs);
+              }
+            }}
+          />
+          <span className="settings-slider-value">
+            {(highlightMs / 1000).toFixed(1)}s
+          </span>
+        </span>
       </Row>
       <Row
         label="Hide filtered by default"

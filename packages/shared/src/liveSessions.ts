@@ -322,6 +322,7 @@ export function liveSideStatus(
 // events are retained; scrub/replay reset to following live.
 export interface LiveVisualState {
   litId: string | null;
+  litEntries: LitEntry[];
   crossWire: string | null;
   highlightedId: string | null;
   selectedId: string | null;
@@ -336,9 +337,62 @@ export interface LiveVisualState {
 
 export function liveVisualReset(): LiveVisualState {
   return {
-    litId: null, crossWire: null, highlightedId: null,
+    litId: null, litEntries: [], crossWire: null, highlightedId: null,
     selectedId: null, selectedDisplayId: null, focusId: null,
     multiSelected: new Set(), scrubIndex: null, replaying: false,
     probeResult: undefined, liveHits: {},
   };
+}
+
+// --- Lit flashes -------------------------------------------------
+// A reload burst fires dozens of frontend hits at once. The old
+// one-at-a-time queue (180ms each, cap 24, oldest dropped) ate
+// most of them before they were ever seen. Now every hit flashes
+// for the full configured duration, overlapping: entries carry
+// their own expiry, repeats extend instead of duplicating, and
+// nothing is dropped below a generous cap.
+export interface LitEntry {
+  nodeId: string;
+  expiresAt: number;
+  seq: number;
+}
+
+export const MAX_LIT_ENTRIES = 256;
+
+export function enqueueLitEntries(
+  entries: readonly LitEntry[],
+  nodeIds: readonly string[],
+  now: number,
+  millis: number,
+  seqStart: number,
+): { entries: LitEntry[]; nextSeq: number } {
+  const duration = Math.min(1000, Math.max(100, millis));
+  const byId = new Map(entries
+    .filter((entry) => entry.expiresAt > now)
+    .map((entry) => [entry.nodeId, entry]));
+  let seq = seqStart;
+  for (const nodeId of nodeIds) {
+    seq += 1;
+    // Repeat hit: move to the end (latest) and extend expiry,
+    // so a hot node stays lit instead of restarting mid-flash.
+    byId.delete(nodeId);
+    byId.set(nodeId, { nodeId, expiresAt: now + duration, seq });
+  }
+  const next = [...byId.values()]
+    .sort((a, b) => a.seq - b.seq)
+    .slice(-MAX_LIT_ENTRIES);
+  return { entries: next, nextSeq: seq };
+}
+
+export function pruneLitEntries(
+  entries: readonly LitEntry[], now: number,
+): LitEntry[] {
+  return entries.filter((entry) => entry.expiresAt > now);
+}
+
+export function litNodeIdSet(
+  entries: readonly LitEntry[], now: number,
+): ReadonlySet<string> {
+  return new Set(pruneLitEntries(entries, now)
+    .map((entry) => entry.nodeId));
 }

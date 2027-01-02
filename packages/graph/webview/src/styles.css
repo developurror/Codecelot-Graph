@@ -2168,3 +2168,89 @@ textarea:focus,
   border-style: dashed;
 }
 .node-external.node-live-inactive { filter: saturate(0.35); opacity: 0.72; }
+
+/* Two-row header (Jan 2): controls + status pills above, mode
+   tabs in their own row with breathing room. Wraps cleanly in
+   a narrow sidebar; Stop stays visible. */
+.header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding-bottom: 0;
+}
+.header-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 34px;
+}
+.header-tabs {
+  display: flex;
+  align-items: stretch;
+  margin-top: 2px;
+}
+.header-tabs .mode-buttons {
+  margin-left: 0;
+  flex-wrap: wrap;
+}
+.header-tabs .mode-button {
+  padding: 6px 14px;
+}
+
+/* Highlight duration slider (Graph settings). */
+.settings-slider {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.settings-slider input[type="range"] {
+  width: 140px;
+  accent-color: var(--cc-accent);
+}
+.settings-slider-value {
+  min-width: 32px;
+  font-variant-numeric: tabular-nums;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+
+/* Live hits landing outside the current scope. */
+.outside-lit-chip {
+  border: 1px solid var(--cc-green);
+  color: var(--cc-green);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+  animation: status-flash var(--highlight-ms, 600ms) ease-out;
+}
+
+/* Flash length follows the Highlight duration setting: the
+   class lives exactly that long, one pulse, held edge. */
+.node-lit,
+.node-run-ok {
+  animation: node-enter 180ms ease-out,
+    flash-green var(--highlight-ms, 600ms) ease-out 1;
+}
+.node-highlighted,
+.node-over-budget {
+  animation: node-enter 180ms ease-out,
+    flash-yellow var(--highlight-ms, 600ms) ease-out 1;
+}
+.node-error {
+  animation: node-enter 180ms ease-out,
+    flash-red var(--highlight-ms, 600ms) ease-out 1;
+}
+.node-external.node-lit .external-circle {
+  animation: flash-green var(--highlight-ms, 600ms) ease-out 1;
+}
+.node-external.node-highlighted .external-circle {
+  animation: flash-yellow var(--highlight-ms, 600ms) ease-out 1;
+}
+.node-external.node-error .external-circle {
+  animation: flash-red var(--highlight-ms, 600ms) ease-out 1;
+}
+.node-value,
+.node-error-text {
+  animation: status-flash var(--highlight-ms, 600ms) ease-out;
+}
