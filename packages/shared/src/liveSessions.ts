@@ -274,3 +274,71 @@ export class LiveSessionManager<S extends { stop: () => void }> {
     return errors.join("; ");
   }
 }
+
+// Armed counts parsed from a side note ("37/89 nodes armed",
+// "76 client node(s) armed"), for the header status pills.
+// Honest zero matters: 0/76 on a production bundle means no
+// matching script (source maps), not "connected and working".
+export function armedCountsFromNote(
+  note: string,
+): { armed: number; total?: number } | undefined {
+  const fraction = /(\d+)\s*\/\s*(\d+)\s+nodes armed/.exec(note);
+  if (fraction) {
+    return { armed: Number(fraction[1]), total: Number(fraction[2]) };
+  }
+  const client = /(\d+)\s+client node\(s\) armed/.exec(note);
+  if (client) return { armed: Number(client[1]) };
+  return undefined;
+}
+
+export interface LiveSideStatus {
+  tone: "off" | "live" | "warn" | "error";
+  label: string;
+}
+
+// One-glance connection feedback per side for header/settings.
+export function liveSideStatus(
+  side: LiveSide,
+  state: { running: boolean; failed?: boolean; note: string },
+): LiveSideStatus {
+  if (state.failed) return { tone: "error", label: `${side} failed` };
+  if (!state.running) return { tone: "off", label: `${side} off` };
+  const counts = armedCountsFromNote(state.note);
+  if (!counts) return { tone: "live", label: `${side} connected` };
+  const fraction = counts.total !== undefined
+    ? `${counts.armed}/${counts.total}` : String(counts.armed);
+  if (counts.armed === 0) {
+    return {
+      tone: "warn",
+      label: `${side} connected · ${fraction} armed — no matching `
+        + "script loaded (production bundle needs source maps)",
+    };
+  }
+  return { tone: "live", label: `${side} live · ${fraction} armed` };
+}
+
+// Visual state a Stop/restart/browser-switch must clear so no
+// green/yellow highlight sticks between sessions. Timeline
+// events are retained; scrub/replay reset to following live.
+export interface LiveVisualState {
+  litId: string | null;
+  crossWire: string | null;
+  highlightedId: string | null;
+  selectedId: string | null;
+  selectedDisplayId: string | null;
+  focusId: string | null;
+  multiSelected: ReadonlySet<string>;
+  scrubIndex: number | null;
+  replaying: boolean;
+  probeResult: undefined;
+  liveHits: Record<string, number>;
+}
+
+export function liveVisualReset(): LiveVisualState {
+  return {
+    litId: null, crossWire: null, highlightedId: null,
+    selectedId: null, selectedDisplayId: null, focusId: null,
+    multiSelected: new Set(), scrubIndex: null, replaying: false,
+    probeResult: undefined, liveHits: {},
+  };
+}

@@ -2136,3 +2136,35 @@ textarea:focus,
   border-top-color: var(--cc-accent);
   color: var(--cc-accent);
 }
+
+/* Live connection status pills + state legend (Jan 2): clear
+   connected/armed feedback, and a muted 4th node state when
+   live monitoring is off, distinct from selected amber,
+   live green, and error red. */
+.live-status { display: inline-flex; gap: 6px; align-items: center; }
+.live-status-pill {
+  border: 1px solid var(--vscode-panel-border, #444);
+  border-radius: 999px; padding: 2px 8px; font-size: 11px;
+  white-space: nowrap; color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+.live-status-live { color: var(--cc-green); border-color: var(--cc-green); }
+.live-status-warn { color: var(--cc-amber); border-color: var(--cc-amber); }
+.live-status-error { color: var(--cc-red); border-color: var(--cc-red); }
+.state-legend {
+  display: inline-flex; gap: 5px; align-items: center;
+  font-size: 11px; color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+.legend-dot {
+  width: 9px; height: 9px; border-radius: 50%; display: inline-block;
+  margin-left: 8px; border: 1px solid currentColor;
+}
+.legend-live { color: var(--cc-green); background: var(--cc-green); }
+.legend-selected { color: var(--cc-amber); background: var(--cc-amber); }
+.legend-error { color: var(--cc-red); background: var(--cc-red); }
+.legend-off { color: #8a8a8a; background: transparent; }
+.node-live-inactive {
+  filter: saturate(0.35);
+  opacity: 0.72;
+  border-style: dashed;
+}
+.node-external.node-live-inactive { filter: saturate(0.35); opacity: 0.72; }

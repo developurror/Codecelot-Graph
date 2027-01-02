@@ -5,7 +5,7 @@
 
 export const NODE_WIDTH = 236;
 export const NODE_HEIGHT = 148;
-export const NODE_MAX_WIDTH = 380;
+export const NODE_MAX_WIDTH = 480;
 
 // Responsive card width: enough room for the title on one
 // line beside its icon, badges, and kind label, so names
@@ -16,14 +16,41 @@ export function cardWidthFor(options: {
   name: string;
   kind: string;
   entryPoint?: boolean;
+  // Extra header badges (breakpoint/hit count, diagnostics,
+  // live) by their visible text; each takes pill room + a gap.
+  // Uncounted badges were what ellipsized onDeleted/loadMore.
+  badges?: string[];
 }): number {
   if (options.kind === "external") return NODE_WIDTH;
-  const title = options.name.length * 8.4;
-  const chrome = 24 /* padding */ + 22 /* icon+gaps */
-    + options.kind.length * 6.2 + 22 /* kind pill */
-    + (options.entryPoint ? 52 : 0);
+  // 14px semibold averages wider than 8.4px/char once capitals
+  // and wide letters count; measure generously, cap higher.
+  const title = options.name.length * 9.2;
+  const badgeRoom = (options.badges ?? []).reduce(
+    (sum, badge) => sum + badge.length * 6.4 + 24, 0);
+  const chrome = 24 /* padding */ + 26 /* icon+gaps */
+    + options.kind.length * 6.8 + 26 /* kind pill */
+    + (options.entryPoint ? 56 : 0) + badgeRoom;
   return Math.min(NODE_MAX_WIDTH,
     Math.max(NODE_WIDTH, Math.ceil(title + chrome)));
+}
+
+// Wire curve from parent bottom to child top. The line ends at
+// the arrowhead BASE and approaches vertically: the last control
+// point shares the end x, so the marker (tip at the target edge)
+// aligns with the line instead of the line meeting the tip
+// diagonally. Reciprocal offsets are already in x1/x2.
+export const WIRE_ARROW_LENGTH = 11;
+export function wirePath(
+  x1: number, y1: number, x2: number, y2: number,
+): { d: string; endX: number; endY: number; tipX: number; tipY: number } {
+  const direction = y2 >= y1 ? 1 : -1;
+  const endY = y2 - direction * WIRE_ARROW_LENGTH;
+  const bend = Math.max(36, Math.abs(endY - y1) / 2);
+  return {
+    d: `M ${x1} ${y1} C ${x1} ${y1 + direction * bend}, `
+      + `${x2} ${endY - direction * bend}, ${x2} ${endY}`,
+    endX: x2, endY, tipX: x2, tipY: y2,
+  };
 }
 // Dotted canvas grid spacing; dragged nodes snap to it when shown.
 export const GRID_SIZE = 22;

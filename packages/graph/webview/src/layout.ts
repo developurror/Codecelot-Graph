@@ -4,7 +4,7 @@ import type { GraphIndex } from "../../../shared/src/types";
 
 export {
   GRID_SIZE, NODE_HEIGHT, NODE_WIDTH, cardWidthFor,
-  layoutHierarchy, snapToGrid,
+  layoutHierarchy, snapToGrid, wirePath,
 } from "../../../shared/src/layout";
 export type { Layout, Placed } from "../../../shared/src/layout";
 

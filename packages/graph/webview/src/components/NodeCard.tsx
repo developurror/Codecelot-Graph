@@ -29,6 +29,8 @@ interface Props {
   selected: boolean;
   highlighted: boolean;
   lit: boolean;
+  // Debug mode with live monitoring off: muted 4th state.
+  liveInactive?: boolean;
   // A member lit up while this card stands for many nodes.
   liveBadge: boolean;
   dimmed: boolean;
@@ -68,6 +70,8 @@ export function NodeCard(props: Props) {
     props.selected ? "node-selected" : "",
     props.highlighted ? "node-highlighted" : "",
     props.lit ? "node-lit" : "",
+    props.liveInactive && !props.lit && !props.selected
+      ? "node-live-inactive" : "",
     props.dimmed ? "node-dimmed" : "",
     hasError ? "node-error" : "",
     run?.status === "ok" ? "node-run-ok" : "",
@@ -84,6 +88,7 @@ export function NodeCard(props: Props) {
         width: props.width ?? NODE_WIDTH, height: NODE_HEIGHT,
       }}
       title={`${display.name} — ${display.subtitle}${
+        props.liveInactive ? " · live monitoring off" : ""}${
         display.drill ? " · click to open" : ""} · drag to move`}
       onPointerDown={(event) => props.onDragStart(display, event)}
       onMouseEnter={() => props.onHover(display.id)}

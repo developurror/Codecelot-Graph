@@ -1916,6 +1916,126 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
     },
   };
 
+
+  // --- Blob / File / FormData (browser globals, inert) ------
+  // Client code under probe builds FormData for uploads; without
+  // these it died with "FormData is not defined" before running.
+  // Parts are kept as text/bytes in memory only, size-charged.
+  function blobPartText(part) {
+    if (typeof part === 'string') return part;
+    if (part instanceof BlobShim) return part._text;
+    if (OriginalArrayBuffer.isView(part)) {
+      var bytes = new OriginalUint8Array(
+        viewBuffer(part), viewByteOffset(part), viewByteLength(part));
+      var text = '';
+      for (var i = 0; i < bytes.length; i++) {
+        text += String.fromCharCode(bytes[i]);
+      }
+      return text;
+    }
+    if (part instanceof OriginalArrayBuffer) {
+      return blobPartText(new OriginalUint8Array(part));
+    }
+    return String(part);
+  }
+  function BlobShim(parts, options) {
+    var text = '';
+    var list = parts === undefined || parts === null ? [] : parts;
+    for (var i = 0; i < list.length; i++) text += blobPartText(list[i]);
+    charge(text.length);
+    this._text = text;
+    this.size = text.length;
+    this.type = options && options.type ? String(options.type) : '';
+  }
+  BlobShim.prototype.text = function () {
+    var text = this._text;
+    return Promise.resolve(text);
+  };
+  BlobShim.prototype.arrayBuffer = function () {
+    var buffer = reflectConstruct(OriginalArrayBuffer,
+      [this._text.length], CappedArrayBuffer);
+    var bytes = new OriginalUint8Array(buffer);
+    for (var i = 0; i < this._text.length; i++) {
+      bytes[i] = this._text.charCodeAt(i) & 255;
+    }
+    return Promise.resolve(buffer);
+  };
+  BlobShim.prototype.slice = function (start, end, type) {
+    var from = start === undefined ? 0
+      : start < 0 ? Math.max(this.size + start, 0) : start;
+    var to = end === undefined ? this.size
+      : end < 0 ? Math.max(this.size + end, 0) : end;
+    return new BlobShim([this._text.slice(from, to)], { type: type });
+  };
+  BlobShim.prototype.stream = function () {
+    throw new TypeError(
+      'Blob.stream is not available in the probe sandbox');
+  };
+
+  function FileShim(parts, name, options) {
+    BlobShim.call(this, parts, options);
+    this.name = String(name);
+    this.lastModified = options && options.lastModified
+      ? Number(options.lastModified) : 0;
+    this.webkitRelativePath = '';
+  }
+  FileShim.prototype = Object.create(BlobShim.prototype);
+  FileShim.prototype.constructor = FileShim;
+
+  function FormDataShim() { this._pairs = []; }
+  var formDataProto = FormDataShim.prototype;
+  formDataProto.append = function (name, value, filename) {
+    var entry = value instanceof BlobShim && filename !== undefined
+      ? new FileShim([value], filename, { type: value.type })
+      : value instanceof BlobShim && !(value instanceof FileShim)
+        ? new FileShim([value], 'blob', { type: value.type })
+        : value;
+    this._pairs.push([String(name), entry]);
+  };
+  formDataProto.set = function (name, value, filename) {
+    this.delete(name);
+    this.append(name, value, filename);
+  };
+  formDataProto.get = function (name) {
+    for (var i = 0; i < this._pairs.length; i++) {
+      if (this._pairs[i][0] === String(name)) return this._pairs[i][1];
+    }
+    return null;
+  };
+  formDataProto.getAll = function (name) {
+    return this._pairs.filter(function (pair) {
+      return pair[0] === String(name);
+    }).map(function (pair) { return pair[1]; });
+  };
+  formDataProto.has = function (name) { return this.get(name) !== null; };
+  formDataProto.delete = function (name) {
+    this._pairs = this._pairs.filter(function (pair) {
+      return pair[0] !== String(name);
+    });
+  };
+  formDataProto.entries = function () {
+    return this._pairs.map(function (pair) {
+      return [pair[0], pair[1]];
+    })[Symbol.iterator]();
+  };
+  formDataProto.keys = function () {
+    return this._pairs.map(function (pair) {
+      return pair[0];
+    })[Symbol.iterator]();
+  };
+  formDataProto.values = function () {
+    return this._pairs.map(function (pair) {
+      return pair[1];
+    })[Symbol.iterator]();
+  };
+  formDataProto.forEach = function (callback, thisArg) {
+    var self = this;
+    this._pairs.forEach(function (pair) {
+      callback.call(thisArg, pair[1], pair[0], self);
+    });
+  };
+  formDataProto[Symbol.iterator] = formDataProto.entries;
+
   // --- fetch stub (network never leaves the sandbox) ----------
   function fetchShim() {
     safeBridge(bridge.noteStubbed, ['fetch']);
@@ -2461,6 +2581,9 @@ export const PROBE_BOOTSTRAP_SOURCE = String.raw`(function (bridge) {
   install('Event', EventShim);
   install('CustomEvent', CustomEventShim);
   install('Headers', HeadersShim);
+  install('Blob', BlobShim);
+  install('File', FileShim);
+  install('FormData', FormDataShim);
   install('Request', RequestShim);
   install('Response', ResponseShim);
   install('structuredClone', structuredCloneShim);

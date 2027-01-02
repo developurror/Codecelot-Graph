@@ -34,8 +34,11 @@ import type { MockEditorSync } from "./components/ProbePanel";
 import { demoBudgets, demoDiff, demoIndex, demoProbeResult } from "./demo";
 import {
   GRID_SIZE, NODE_HEIGHT, callOrder, cardWidthFor, chainOf,
-  layoutHierarchy, snapToGrid,
+  layoutHierarchy, snapToGrid, wirePath,
 } from "./layout";
+import {
+  liveSideStatus, liveVisualReset,
+} from "../../../shared/src/liveSessions";
 import { getVsCodeApi, postToHost } from "./vscode";
 
 // One colour per tab, from the standalone Codecelot tab palette:
@@ -197,7 +200,23 @@ export default function App() {
       window.clearTimeout(litTimer.current);
       litTimer.current = undefined;
     }
-    setLitId(null);
+    // Full visual reset: no green/yellow highlight, selected
+    // chain, scrub position, or probe flash sticks between
+    // sessions. Timeline events stay for inspection.
+    const reset = liveVisualReset();
+    setLitId(reset.litId);
+    setCrossWire(reset.crossWire);
+    lastFrontendHit.current = null;
+    setHighlightedId(reset.highlightedId);
+    setSelectedId(reset.selectedId);
+    setSelectedDisplayId(reset.selectedDisplayId);
+    setFocusId(reset.focusId);
+    setMultiSelected(reset.multiSelected);
+    setScrubIndex(reset.scrubIndex);
+    setReplaying(reset.replaying);
+    setProbeResult(reset.probeResult);
+    setLiveHits(reset.liveHits);
+    setHoverId(null);
     setLiveRunning(false);
     setLiveSessions({
       backend: { running: false, note: "" },
@@ -294,6 +313,17 @@ export default function App() {
           break;
         case "liveState":
           if (message.reset) clearLiveVisuals();
+          else if (!message.running) {
+            // Session ended on its own: drop lit/cross state so
+            // nothing stays green; selection/timeline remain.
+            litQueue.current = [];
+            if (litTimer.current !== undefined) {
+              window.clearTimeout(litTimer.current);
+              litTimer.current = undefined;
+            }
+            setLitId(null);
+            setCrossWire(null);
+          }
           setLiveRunning(message.running);
           if (message.sessions) setLiveSessions(message.sessions);
           // Failures read as errors and stay; progress notes are
@@ -429,12 +459,21 @@ export default function App() {
   // Hierarchy layout, with dragged positions overriding their nodes.
   const layout = useMemo(
     () => layoutHierarchy(
-      visibleNodes.map((display) => ({
-        ...display,
-        width: cardWidthFor(display),
-      })),
+      visibleNodes.map((display) => {
+        const badges: string[] = [];
+        const breakpointTotal = display.memberIds.reduce(
+          (sum, id) => sum + (breakpointCounts[id] ?? 0), 0);
+        if (breakpointTotal > 0) badges.push(`● ${breakpointTotal}`);
+        const errors = display.memberIds.reduce(
+          (sum, id) => sum + (diagnosticCounts[id]?.errors ?? 0), 0);
+        const warnings = display.memberIds.reduce(
+          (sum, id) => sum + (diagnosticCounts[id]?.warnings ?? 0), 0);
+        if (errors > 0) badges.push(`✖ ${errors}`);
+        if (warnings > 0) badges.push(`⚠ ${warnings}`);
+        return { ...display, width: cardWidthFor({ ...display, badges }) };
+      }),
       visibleWires),
-    [visibleNodes, visibleWires],
+    [visibleNodes, visibleWires, breakpointCounts, diagnosticCounts],
   );
   const placedById = useMemo(() => {
     const map = new Map<string, {
@@ -539,6 +578,7 @@ export default function App() {
   };
 
   const startLive = (mode: "picker" | "configured" = "configured") => {
+    clearLiveVisuals();
     if (isDemo) {
       setLiveRunning(true);
       showToast("info", "Demo live events");
@@ -547,6 +587,8 @@ export default function App() {
     }
   };
   const stopLiveSide = (side: "backend" | "frontend") => {
+    const other = side === "backend" ? "frontend" : "backend";
+    if (!liveSessions[other].running) clearLiveVisuals();
     if (!isDemo) postToHost({ type: "stopLive", side });
   };
 
@@ -856,6 +898,23 @@ export default function App() {
           </button>
         </nav>
         <span className="header-spacer" />
+        <span className="live-status" aria-label="Live connection status">
+          {(["backend", "frontend"] as const).map((side) => {
+            const status = liveSideStatus(side, liveSessions[side]);
+            return (
+              <span
+                key={side}
+                className={`live-status-pill live-status-${status.tone}`}
+                title={liveSessions[side].note || status.label}
+              >
+                {status.tone === "live" ? "●"
+                  : status.tone === "warn" ? "◐"
+                  : status.tone === "error" ? "✖" : "○"}{" "}
+                {status.label}
+              </span>
+            );
+          })}
+        </span>
         <button
           className={liveRunning ? "live-button live-button-running" : "live-button"}
           title={liveRunning
@@ -988,6 +1047,14 @@ export default function App() {
             <span className="codicon codicon-discard" aria-hidden="true" /> Reset layout
           </button>
         )}
+        {mode === "debug" && (
+          <span className="state-legend" title="Node state colours">
+            <span className="legend-dot legend-live" /> live hit
+            <span className="legend-dot legend-selected" /> selected
+            <span className="legend-dot legend-error" /> error
+            <span className="legend-dot legend-off" /> live off
+          </span>
+        )}
         <span className="header-spacer" />
         <div className="zoom-controls">
           <button className="icon-button" title="Zoom out" aria-label="Zoom out" onClick={() => changeZoom(0.85)}>
@@ -1088,12 +1155,9 @@ export default function App() {
                   const y1 = fromExternal ? from.y + 58 : from.y + NODE_HEIGHT;
                   const x2 = to.x + to.width / 2 + sideOffset;
                   const y2 = toExternal ? to.y + 2 : to.y;
-                  const bend = Math.max(36, Math.abs(y2 - y1) / 2);
-                  // End the line at the arrowhead base; the marker
-                  // (refX at its tip) carries the last 11px so the
-                  // tip lands exactly on the target card edge.
-                  const arrowTrim = y2 >= y1 ? 11 : -11;
-                  const endY = y2 - arrowTrim;
+                  // Line ends at the arrowhead base, approaching
+                  // vertically; marker tip lands on the card edge.
+                  const wireCurve = wirePath(x1, y1, x2, y2);
                   const dimmed =
                     (!hideFiltered && (isExcluded(from.display) || isExcluded(to.display))) ||
                     (neighbourIds !== null &&
@@ -1120,7 +1184,7 @@ export default function App() {
                         ]
                           .filter(Boolean)
                           .join(" ")}
-                        d={`M ${x1} ${y1} C ${x1 + sideOffset} ${y1 + bend}, ${x2 + sideOffset} ${endY - bend}, ${x2} ${endY}`}
+                        d={wireCurve.d}
                         markerEnd="url(#wire-arrow)"
                       />
                       {wire.count > 1 && (
@@ -1182,6 +1246,7 @@ export default function App() {
                     highlighted={highlightedId !== null &&
                       display.memberIds.includes(highlightedId)}
                     lit={litInside}
+                    liveInactive={mode === "debug" && !liveRunning}
                     liveBadge={litInside && !display.realNodeId}
                     dimmed={(!hideFiltered && isExcluded(display)) ||
                       (neighbourIds !== null && !neighbourIds.has(display.id))}
