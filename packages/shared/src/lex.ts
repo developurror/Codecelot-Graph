@@ -8,7 +8,7 @@
 export interface NonCodeSpan {
   start: number;
   end: number; // exclusive
-  kind: "string" | "comment" | "regex" | "template";
+  kind: "string" | "comment" | "regex" | "template" | "jsx-text";
 }
 
 const REGEX_ALLOWED_AFTER_KEYWORD = new Set([
@@ -56,6 +56,16 @@ export function nonCodeSpans(text: string): NonCodeSpan[] {
         continue;
       }
       break; // unterminated template
+    }
+    // An apostrophe between word characters is JSX text or prose
+    // (don't, it's), never a string opener: pairing it with the
+    // next apostrophe would mask real code and expose text as code.
+    if (ch === "'"
+      && /[\p{L}\p{N}_$]/u.test(text[i - 1] ?? "")
+      && /[\p{L}\p{N}_$]/u.test(text[i + 1] ?? "")) {
+      regexAllowed = false;
+      i++;
+      continue;
     }
     if (ch === "'" || ch === '"') {
       const start = i;
@@ -211,24 +221,34 @@ export function maskNonCode(text: string): string {
   return maskAndSpans(text).masked;
 }
 
-// Masked text and its spans from one scan, for callers needing both.
-export function maskAndSpans(
-  text: string,
-): { masked: string; spans: NonCodeSpan[] } {
-  const spans = nonCodeSpans(text);
-  if (spans.length === 0) return { masked: text, spans };
+// Blank every span in text, preserving length and newlines.
+// Spans may overlap or arrive unsorted (JSX text spans merge with
+// string/comment spans in the indexer); overlaps blank once.
+export function maskSpans(text: string, spans: NonCodeSpan[]): string {
+  if (spans.length === 0) return text;
+  const sorted = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
   const parts: string[] = [];
   let last = 0;
-  for (const span of spans) {
-    parts.push(text.slice(last, span.start));
-    const slice = text.slice(span.start, span.end);
+  for (const span of sorted) {
+    const start = Math.max(span.start, last);
+    if (span.end <= start) continue;
+    parts.push(text.slice(last, start));
+    const slice = text.slice(start, span.end);
     parts.push(slice.includes("\n")
       ? slice.replace(/[^\n]/g, " ")
       : " ".repeat(slice.length));
     last = span.end;
   }
   parts.push(text.slice(last));
-  return { masked: parts.join(""), spans };
+  return parts.join("");
+}
+
+// Masked text and its spans from one scan, for callers needing both.
+export function maskAndSpans(
+  text: string,
+): { masked: string; spans: NonCodeSpan[] } {
+  const spans = nonCodeSpans(text);
+  return { masked: maskSpans(text, spans), spans };
 }
 
 // Seed the mask cache when a caller already masked this text, so
@@ -548,4 +568,112 @@ export function consumeType(text: string, i: number): number {
       return end;
     }
   }
+}
+
+// True when the inside of <...> reads as type arguments or type
+// parameters, not a comparison chain: select<{ id?: string;
+// nested: { count?: number } }>() is generics (the ? and ; live
+// inside balanced object types), a < b ? c : d > (e) is not (the
+// ? and : sit at the top level with no extends to make them a
+// conditional type). Balanced { } [ ] ( ) groups and quoted
+// literal types are removed before the operator check, so nested
+// object/function/tuple types never trip it.
+export function isGenericArgumentList(inner: string): boolean {
+  let stripped = "";
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i = skipQuotedAt(inner, i);
+      stripped += "T";
+      continue;
+    }
+    if ("([{".includes(ch)) {
+      // Skip the balanced group; nested groups go with it.
+      const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+      const stack = [pairs[ch]];
+      i++;
+      while (i < inner.length && stack.length > 0) {
+        const innerCh = inner[i];
+        if (innerCh === "'" || innerCh === '"' || innerCh === "`") {
+          i = skipQuotedAt(inner, i);
+          continue;
+        }
+        if ("([{".includes(innerCh)) stack.push(pairs[innerCh]);
+        else if (innerCh === stack[stack.length - 1]) stack.pop();
+        i++;
+      }
+      stripped += "T";
+      continue;
+    }
+    stripped += ch;
+    i++;
+  }
+  const text = stripped.trim();
+  if (!text) return false;
+  if (!/^[\p{L}_$'"`{[(0-9-]/u.test(text)) return false;
+  // Negative literal types (-1 | 2) are not subtraction.
+  const withoutNegativeLiterals = text.replace(/-\d+(\.\d+)?/g, "0");
+  if (/[+*/%!;-]/.test(withoutNegativeLiterals)) return false;
+  // ? and : at the top level belong to a conditional type only
+  // when an extends introduces them; otherwise this is a ternary
+  // comparison chain wearing generic brackets.
+  if (/[?:]/.test(text) && !/\bextends\b/.test(text)) return false;
+  return true;
+}
+
+export interface ClassHeader {
+  name?: string; // undefined for anonymous class expressions
+  nameOffset: number; // offset of the name, or of the class keyword
+  genericStart: number; // offset of < after the name, or -1
+  genericEnd: number; // offset just past the matching >, or -1
+  bodyBrace: number; // offset of the class body {, or -1
+}
+
+// Parse a class header in masked text at the class keyword:
+// name (absent for anonymous expressions, where the next word is
+// extends/implements, never the name), generic parameters with
+// object/function constraints (class Repo<T extends { id: string }>
+// and <T extends (x: string) => void>), then the heritage up to
+// the body brace. Braces inside generic arguments, implements
+// types, and parenthesized extends expressions (mixin({ ... }))
+// are not the body.
+export function parseClassHeader(masked: string, at: number): ClassHeader {
+  let i = skipSpace(masked, at + "class".length);
+  let name: string | undefined;
+  let nameOffset = at;
+  const nameMatch = masked.slice(i).match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
+  if (nameMatch && nameMatch[0] !== "extends" && nameMatch[0] !== "implements") {
+    name = nameMatch[0];
+    nameOffset = i;
+    i += name.length;
+  }
+  i = skipSpace(masked, i);
+  let genericStart = -1;
+  let genericEnd = -1;
+  if (masked[i] === "<") {
+    genericStart = i;
+    genericEnd = matchingBracketMasked(masked, i) + 1;
+    i = genericEnd;
+  }
+  let parenDepth = 0;
+  let angleDepth = 0;
+  let bodyBrace = -1;
+  while (i < masked.length) {
+    const ch = masked[i];
+    if (masked.startsWith("=>", i)) { i += 2; continue; }
+    if (ch === "(" || ch === "[") parenDepth++;
+    else if (ch === ")" || ch === "]") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "<" && parenDepth === 0) angleDepth++;
+    else if (ch === ">" && angleDepth > 0) angleDepth--;
+    else if (ch === "{" && parenDepth === 0 && angleDepth === 0) {
+      bodyBrace = i;
+      break;
+    } else if ((ch === ";" || ch === "}") && parenDepth === 0
+      && angleDepth === 0) {
+      break;
+    }
+    i++;
+  }
+  return { name, nameOffset, genericStart, genericEnd, bodyBrace };
 }

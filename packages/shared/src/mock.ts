@@ -47,29 +47,43 @@ export function parseTypeFields(body: string): TypeField[] {
     }
   }
   parts.push(body.slice(start));
+  // A union/intersection continuation line belongs to the field
+  // before it: imagePath: string\n  | null
+  const mergedParts: string[] = [];
   for (const part of parts) {
+    const trimmed = part.trim();
+    if ((trimmed.startsWith("|") || trimmed.startsWith("&"))
+      && mergedParts.length > 0) {
+      mergedParts[mergedParts.length - 1] += ` ${trimmed}`;
+    } else if (trimmed) {
+      mergedParts.push(part);
+    }
+  }
+  for (const part of mergedParts) {
     const indexSig = part.trim().match(
       /^\[[\p{L}_$][\p{L}\p{N}_$]*\s*:\s*string\]\s*:\s*([\s\S]+)$/u);
     if (indexSig) {
       fields.push({ name: "key", optional: false, typeText: indexSig[1].trim() });
       continue;
     }
+    // Quoted keys keep their exact name: 'content-type': string,
+    // "x-custom"?: number.
     const match = part.trim().match(
-      /^(?:readonly\s+)?['"]?([\p{L}_$][\p{L}\p{N}_$]*)['"]?(\?)?\s*:\s*([\s\S]+)$/u);
+      /^(?:readonly\s+)?(?:'([^']+)'|"([^"]+)"|([\p{L}_$][\p{L}\p{N}_$]*))(\?)?\s*:\s*([\s\S]+)$/u);
     if (!match) continue;
     fields.push({
-      name: match[1],
-      optional: match[2] === "?",
-      typeText: match[3].trim(),
+      name: match[1] ?? match[2] ?? match[3],
+      optional: match[4] === "?",
+      typeText: match[5].trim(),
     });
   }
   return fields;
 }
 
 const INTERFACE_PATTERN =
-  /(?:^|\n|;)\s*(?:export\s+)?(?:declare\s+)?interface\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu;
+  /(?:^|[\n;{}])\s*(?:export\s+)?(?:declare\s+)?interface\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu;
 const TYPE_ALIAS_PATTERN =
-  /(?:^|\n|;)\s*(?:export\s+)?(?:declare\s+)?type\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu;
+  /(?:^|[\n;{}])\s*(?:export\s+)?(?:declare\s+)?type\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu;
 
 // Generic parameter names inside <...>: T, U extends string, V = number.
 function typeParamNames(text: string, open: number): string[] {
@@ -105,7 +119,23 @@ export function collectTypeDeclarations(
         typeParams = typeParamNames(file.text, open);
         at = matchingBracketMasked(masked, open) + 1;
       }
-      const openBrace = masked.indexOf("{", at);
+      // Body brace after generic constraints and heritage; a {
+      // inside <...> is a constraint object type, not the body.
+      let openBrace = -1;
+      let angleDepth = 0;
+      let parenDepth = 0;
+      for (let i = at; i < masked.length; i++) {
+        if (masked.startsWith("=>", i)) { i++; continue; }
+        const ch = masked[i];
+        if (ch === "(" || ch === "[") parenDepth++;
+        else if (ch === ")" || ch === "]") parenDepth--;
+        else if (ch === "<" && parenDepth === 0) angleDepth++;
+        else if (ch === ">" && angleDepth > 0) angleDepth--;
+        else if (ch === "{" && angleDepth === 0 && parenDepth === 0) {
+          openBrace = i;
+          break;
+        } else if (ch === ";" && angleDepth === 0) break;
+      }
       if (openBrace === -1) continue;
       const heritage = masked.slice(at, openBrace);
       const extendsMatch = heritage.match(/extends\s+([\s\S]+)$/);
@@ -138,12 +168,21 @@ export function collectTypeDeclarations(
       const restStart = at + equals[0].length;
       const rest = file.text.slice(restStart);
       const maskedRest = masked.slice(restStart);
-      if (maskedRest.startsWith("{")) {
-        const closeBrace = matchingBracket(rest, 0);
+      // A bare object alias keeps its fields; an object alias with
+      // a suffix ({ id: number } & Audited, { id: number }[],
+      // { id: number } | null) keeps the whole type expression,
+      // or the template would truncate to the first object.
+      const objectClose = maskedRest.startsWith("{")
+        ? matchingBracket(rest, 0) : -1;
+      const afterObject = objectClose >= 0
+        ? maskedRest.slice(objectClose + 1).trimStart() : "";
+      if (objectClose >= 0
+        && (afterObject === "" || afterObject.startsWith(";")
+          || afterObject.startsWith("\n"))) {
         add({
           name: match[1],
           file: file.path,
-          fields: parseTypeFields(rest.slice(1, closeBrace)),
+          fields: parseTypeFields(rest.slice(1, objectClose)),
           typeParams,
         });
       } else {
@@ -155,8 +194,12 @@ export function collectTypeDeclarations(
         let end = maskedRest.length;
         for (let i = 0; i < maskedRest.length; i++) {
           const ch = maskedRest[i];
+          if (maskedRest.startsWith("=>", i)) { i++; continue; }
           if ("([{<".includes(ch)) depth++;
-          else if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
+          else if (")]}>".includes(ch)) {
+            if (depth === 0) { end = i; break; }
+            depth--;
+          }
           else if (depth === 0 && ch === ";") { end = i; break; }
           else if (depth === 0 && ch === "\n") {
             const nextLine = maskedRest.slice(i + 1).match(/^\s*(\S)/)?.[1];
@@ -256,12 +299,12 @@ export function collectDrizzleTables(
       const fields: TypeField[] = [];
       for (const part of splitTopLevel(body, ",")) {
         const entry = part.trim().match(
-          /^['"]?([\p{L}_$][\p{L}\p{N}_$]*)['"]?\s*:\s*([\s\S]+)$/u);
+          /^(?:'([^']+)'|"([^"]+)"|([\p{L}_$][\p{L}\p{N}_$]*))\s*:\s*([\s\S]+)$/u);
         if (!entry) continue;
         fields.push({
-          name: entry[1],
+          name: entry[1] ?? entry[2] ?? entry[3],
           optional: false,
-          typeText: JSON.stringify(columnGuess(entry[2])),
+          typeText: JSON.stringify(columnGuess(entry[4])),
         });
       }
       if (fields.length === 0) continue;
@@ -345,6 +388,9 @@ function guessValue(
     return null;
   }
   let text = typeText.trim().replace(/^readonly\s+/, "");
+  if (text.startsWith("(") && matchingBracket(text, 0) === text.length - 1) {
+    text = text.slice(1, -1).trim();
+  }
   // Promise<T> probes as T; the probe awaits the chain either way.
   const promise = text.match(/^Promise\s*</);
   if (promise) {

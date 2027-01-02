@@ -100,9 +100,39 @@ interface ParsedElement {
   end: number; // index just past the element
 }
 
+// Collects JSX text child spans (offsets in the original source,
+// base shifts substring scans back). The indexer masks these so
+// prose like "don't call helper() it's fine" never becomes a wire,
+// while {expressions} and tags stay code.
+export interface JsxTextCollector {
+  spans: Array<{ start: number; end: number }>;
+  base: number;
+  // Skip building transformed code; only text spans are wanted.
+  collectOnly?: boolean;
+}
+
+function shifted(
+  collect: JsxTextCollector | undefined, by: number,
+): JsxTextCollector | undefined {
+  return collect
+    ? { spans: collect.spans, base: collect.base + by,
+        collectOnly: collect.collectOnly }
+    : undefined;
+}
+
 // Parse one JSX element at start (src[start] is <). Null when the
 // shape is not an element we understand.
-function parseElement(src: string, start: number): ParsedElement | null {
+function parseElement(
+  src: string, start: number, parentCollect?: JsxTextCollector,
+): ParsedElement | null {
+  // Text spans commit only when the whole element parses: a
+  // comparison or generic mistaken for an element fails partway,
+  // and its would-be text spans are real code that must stay
+  // visible to scanners.
+  const collect: JsxTextCollector | undefined = parentCollect
+    ? { spans: [], base: parentCollect.base,
+        collectOnly: parentCollect.collectOnly } : undefined;
+  const buildCode = !collect?.collectOnly;
   let i = start + 1;
   let tag = "";
   if (src[i] === ">") {
@@ -126,7 +156,9 @@ function parseElement(src: string, start: number): ParsedElement | null {
         const end = skipBalanced(src, i);
         const inner = src.slice(i + 1, end - 1).trim();
         if (!inner.startsWith("...")) return null;
-        props.push(`...(${transformJsx(inner.slice(3))})`);
+        const spreadCode = transformJsx(inner.slice(3),
+          shifted(collect, i + 1 + inner.indexOf("...") + 3));
+        if (buildCode) props.push(`...(${spreadCode})`);
         i = end;
         continue;
       }
@@ -136,17 +168,24 @@ function parseElement(src: string, start: number): ParsedElement | null {
       const key = /^[A-Za-z_$][\w$]*$/.test(name[0])
         ? name[0] : JSON.stringify(name[0]);
       while (i < src.length && /\s/.test(src[i])) i++;
-      if (src[i] !== "=") { props.push(`${key}: true`); continue; }
+      if (src[i] !== "=") {
+        if (buildCode) props.push(`${key}: true`);
+        continue;
+      }
       i++;
       while (i < src.length && /\s/.test(src[i])) i++;
       if (src[i] === '"' || src[i] === "'") {
         const end = skipLiteral(src, i);
-        props.push(
-          `${key}: ${JSON.stringify(decodeEntities(src.slice(i + 1, end - 1)))}`);
+        if (buildCode) {
+          props.push(
+            `${key}: ${JSON.stringify(decodeEntities(src.slice(i + 1, end - 1)))}`);
+        }
         i = end;
       } else if (src[i] === "{") {
         const end = skipBalanced(src, i);
-        props.push(`${key}: (${transformJsx(src.slice(i + 1, end - 1))})`);
+        const propCode = transformJsx(src.slice(i + 1, end - 1),
+          shifted(collect, i + 1));
+        if (buildCode) props.push(`${key}: (${propCode})`);
         i = end;
       } else {
         return null;
@@ -170,28 +209,37 @@ function parseElement(src: string, start: number): ParsedElement | null {
         const inner = src.slice(i + 1, end - 1);
         if (!/^\s*\/\*/.test(inner)) {
           const trimmed = inner.trim();
-          children.push(trimmed.startsWith("...")
-            ? `...(${transformJsx(trimmed.slice(3))})`
-            : `(${transformJsx(inner)})`);
+          const childCode = trimmed.startsWith("...")
+            ? `...(${transformJsx(trimmed.slice(3),
+                shifted(collect, i + 1 + inner.indexOf("...") + 3))})`
+            : `(${transformJsx(inner, shifted(collect, i + 1))})`;
+          if (buildCode) children.push(childCode);
         }
         i = end;
         continue;
       }
       if (src[i] === "<") {
-        const nested = parseElement(src, i);
+        const nested = parseElement(src, i, collect);
         if (!nested) return null;
-        children.push(nested.code);
+        if (buildCode) children.push(nested.code);
         i = nested.end;
         continue;
       }
       let j = i;
       while (j < src.length && src[j] !== "<" && src[j] !== "{") j++;
-      const text = decodeEntities(src.slice(i, j))
-        .split("\n").map((part) => part.trim()).filter(Boolean).join(" ");
-      if (text) children.push(JSON.stringify(text));
+      if (collect && j > i) {
+        collect.spans.push({ start: collect.base + i, end: collect.base + j });
+      }
+      if (buildCode) {
+        const text = decodeEntities(src.slice(i, j))
+          .split("\n").map((part) => part.trim()).filter(Boolean).join(" ");
+        if (text) children.push(JSON.stringify(text));
+      }
       i = j;
     }
   }
+  if (parentCollect && collect) parentCollect.spans.push(...collect.spans);
+  if (!buildCode) return { code: "", end: i };
   const type = tag === "__fragment"
     ? JSON.stringify("__fragment")
     : /^[a-z]/.test(tag) && !tag.includes(".")
@@ -211,7 +259,10 @@ const EXPR_KEYWORDS = new Set([
 ]);
 
 // Transform every JSX element in expression position.
-export function transformJsx(src: string): string {
+export function transformJsx(
+  src: string, collect?: JsxTextCollector,
+): string {
+  const buildCode = !collect?.collectOnly;
   let out = "";
   let i = 0;
   let prev = ""; // last significant token text
@@ -220,7 +271,7 @@ export function transformJsx(src: string): string {
   while (i < src.length) {
     const skipped = skipLiteral(src, i);
     if (skipped > i) {
-      out += src.slice(i, skipped);
+      if (buildCode) out += src.slice(i, skipped);
       prev = "literal";
       i = skipped;
       continue;
@@ -229,16 +280,16 @@ export function transformJsx(src: string): string {
     if (ch === "/" && exprPosition() && src[i + 1] !== "/" && src[i + 1] !== "*") {
       const regexEnd = skipRegex(src, i);
       if (regexEnd > i) {
-        out += src.slice(i, regexEnd);
+        if (buildCode) out += src.slice(i, regexEnd);
         prev = "literal";
         i = regexEnd;
         continue;
       }
     }
     if (ch === "<" && /[A-Za-z>]/.test(src[i + 1] ?? "") && exprPosition()) {
-      const parsed = parseElement(src, i);
+      const parsed = parseElement(src, i, collect);
       if (parsed) {
-        out += parsed.code;
+        if (buildCode) out += parsed.code;
         prev = ")";
         i = parsed.end;
         continue;
@@ -247,7 +298,7 @@ export function transformJsx(src: string): string {
     if (/[A-Za-z_$]/.test(ch)) {
       let j = i + 1;
       while (j < src.length && /[\w$]/.test(src[j])) j++;
-      out += src.slice(i, j);
+      if (buildCode) out += src.slice(i, j);
       prev = src.slice(i, j);
       i = j;
       continue;
@@ -255,14 +306,25 @@ export function transformJsx(src: string): string {
     if (/[0-9]/.test(ch)) {
       let j = i + 1;
       while (j < src.length && /[\w.]/.test(src[j])) j++;
-      out += src.slice(i, j);
+      if (buildCode) out += src.slice(i, j);
       prev = "0";
       i = j;
       continue;
     }
-    out += ch;
+    if (buildCode) out += ch;
     if (!/\s/.test(ch)) prev = prev === "=" && ch === ">" ? "=>" : ch;
     i++;
   }
   return out;
+}
+
+// Spans of JSX text children in source, for masking. Elements the
+// transform cannot parse contribute nothing; their text stays
+// visible to scanners, as before.
+export function jsxTextSpans(
+  src: string,
+): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  transformJsx(src, { spans, base: 0, collectOnly: true });
+  return spans.sort((a, b) => a.start - b.start);
 }

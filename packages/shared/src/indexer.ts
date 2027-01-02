@@ -11,11 +11,13 @@ import {
   collectDrizzleTables, collectTypeDeclarations, mockTemplateForType,
 } from "./mock.ts";
 import {
-  columnAtOffset, consumeType, insideSpans, lineAtOffset, lineOffsetsOf,
-  maskAndSpans, maskNonCode, matchingBracket, matchingBracketMasked,
+  columnAtOffset, consumeType, insideSpans, isGenericArgumentList,
+  lineAtOffset, lineOffsetsOf, maskAndSpans, maskNonCode, maskSpans,
+  matchingBracket, matchingBracketMasked, parseClassHeader,
   primeMaskCache, skipSpace, splitTopLevel,
   type NonCodeSpan,
 } from "./lex.ts";
+import { jsxTextSpans } from "./jsx.ts";
 
 export interface SourceFile {
   path: string; // workspace-relative
@@ -34,7 +36,7 @@ const CONFIG = {
 const ROUTE_PATTERN = /\b(?:app|router|server|fastify|hono|instance)\.(get|post|put|patch|delete|all)\s*\(\s*['"`]([^'"`]+)['"`]/g;
 const ROUTE_CHAIN_PATTERN = /\b(?:app|router|server|fastify)\.route\s*\(\s*['"`]([^'"`]+)['"`]\s*\)\s*\.(get|post|put|patch|delete|all)\s*\(/g;
 const IMPORT_PATTERN = /import\s+(?:type\s+)?(?:\{([^}]+)\}|\*\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*)|([\p{L}_$][\p{L}\p{N}_$]*)(?:\s*,\s*(?:\{([^}]+)\}|\*\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*)))?)\s+from\s+['"`]([^'"`]+)['"`]/gu;
-const REEXPORT_PATTERN = /export\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"`]([^'"`]+)['"`]/g;
+const REEXPORT_PATTERN = /export\s+(type\s+)?\{([^}]+)\}\s+from\s+['"`]([^'"`]+)['"`]/g;
 const REQUIRE_PATTERN = /(?:const|let|var)\s+(\{[^{}]*\}|[\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*require\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/gu;
 const JSX_HANDLER_PATTERN = /on[A-Z][A-Za-z]*=\{\s*(?:\([^)]*\)\s*=>\s*)?([\p{L}_$][\p{L}\p{N}_$]*)\s*(?:\(|\})/gu;
 const STORE_PATTERN = /(?:^|\n|;)\s*(export\s+)?const\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*defineStore\s*\(/gu;
@@ -232,7 +234,66 @@ function paramNamesOf(paramText: string): Set<string> {
   return names;
 }
 
+// Split an object type body into members on top-level ; , or
+// newlines. Commas inside generics, tuples, nested objects, and
+// function-type parameters do not split; a continuation line
+// starting with | or & belongs to the previous member.
+export function splitTypeMembers(body: string): string[] {
+  const masked = maskNonCode(body);
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < masked.length; i++) {
+    if (masked.startsWith("=>", i)) { i++; continue; }
+    const ch = masked[i];
+    if ("([{<".includes(ch)) depth++;
+    else if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
+    else if ((ch === ";" || ch === "," || ch === "\n") && depth === 0) {
+      parts.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  const members: string[] = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if ((trimmed.startsWith("|") || trimmed.startsWith("&"))
+      && members.length > 0) {
+      members[members.length - 1] += ` ${trimmed}`;
+    } else {
+      members.push(trimmed);
+    }
+  }
+  return members;
+}
+
+// One object-type member as a named input: title: string,
+// count?: number, 'aria-label': string, save(): void.
+function typeMemberInput(part: string): BlockInput | undefined {
+  const method = part.match(
+    /^(?:readonly\s+)?(?:'([^']+)'|"([^"]+)"|([\p{L}_$][\p{L}\p{N}_$]*))(\?)?\s*(\([\s\S]*\))\s*:\s*([\s\S]+)$/u);
+  if (method) {
+    return {
+      name: method[1] ?? method[2] ?? method[3],
+      typeText: `${method[5]} => ${method[6].trim()}`,
+      optional: method[4] === "?" || undefined,
+    };
+  }
+  const field = part.match(
+    /^(?:readonly\s+)?(?:'([^']+)'|"([^"]+)"|([\p{L}_$][\p{L}\p{N}_$]*))(\?)?\s*:\s*([\s\S]+)$/u);
+  if (!field) return undefined;
+  return {
+    name: field[1] ?? field[2] ?? field[3],
+    typeText: field[5].trim() || "unknown",
+    optional: field[4] === "?" || undefined,
+  };
+}
+
 // Props of a Vue component from defineProps, typed or runtime form.
+// A named interface/type reference (defineProps<Props>()) returns a
+// single props input here; indexFiles expands it once type
+// declarations from every file are known.
 function vueProps(scriptText: string): BlockInput[] {
   const masked = maskNonCode(scriptText);
   const typed = masked.match(/defineProps\s*</);
@@ -240,19 +301,10 @@ function vueProps(scriptText: string): BlockInput[] {
     const open = scriptText.indexOf("<", typed.index);
     const close = matchingBracketMasked(masked, open);
     const inner = scriptText.slice(open + 1, close).trim();
-    if (inner.startsWith("{")) {
-      return splitTopLevel(inner.slice(1, -1), ";")
-        .flatMap((part) => splitTopLevel(part, "\n"))
-        .map((part) => part.trim())
-        .filter(Boolean)
-        .map((part) => {
-          const colon = part.indexOf(":");
-          const name = (colon === -1 ? part : part.slice(0, colon))
-            .trim().replace(/\?$/, "");
-          const typeText = colon === -1 ? "unknown" : part.slice(colon + 1).trim();
-          return { name, typeText: typeText || "unknown" };
-        })
-        .filter((input) => /^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(input.name));
+    if (inner.startsWith("{") && matchingBracket(inner, 0) === inner.length - 1) {
+      return splitTypeMembers(inner.slice(1, -1))
+        .map(typeMemberInput)
+        .filter((input): input is BlockInput => input !== undefined);
     }
     return [{ name: "props", typeText: inner }];
   }
@@ -266,13 +318,14 @@ function vueProps(scriptText: string): BlockInput[] {
       .filter(Boolean)
       .map((part) => {
         const colon = part.indexOf(":");
-        const name = (colon === -1 ? part : part.slice(0, colon)).trim();
+        const name = (colon === -1 ? part : part.slice(0, colon)).trim()
+          .replace(/^['"]|['"]$/g, "");
         const rest = colon === -1 ? "" : part.slice(colon + 1);
         const ctor = rest.match(/\b(String|Number|Boolean|Array|Object|Date)\b/)?.[1];
         const typeText = ctor ? ctor.toLowerCase() : "unknown";
         return { name, typeText: typeText === "array" ? "unknown[]" : typeText };
       })
-      .filter((input) => /^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(input.name));
+      .filter((input) => input.name.length > 0);
   }
   return [];
 }
@@ -297,11 +350,29 @@ function vueEmits(scriptText: string): string[] {
 
 interface FoundBlock {
   node: GraphNode;
-  bodyText: string; // masked body, for call scanning
+  // Masked body for call scanning, with nested blocks and type
+  // declarations blanked: a call belongs to the innermost node
+  // containing it, never to every enclosing node as well.
+  bodyText: string;
   bodyOffset: number; // offset of bodyText in the file
+  bodyEnd: number; // offset just past the body
+  declOffset: number; // offset where the declaration starts
   exported: boolean;
   paramNames: Set<string>;
   nameOffset: number;
+}
+
+// A class declaration or expression in a file. Classes are not
+// nodes themselves (their methods are), but export resolution and
+// new Svc() wiring need to know they exist and who owns methods.
+interface ClassDecl {
+  name?: string; // declared name, absent when anonymous
+  ownerName: string; // name methods carry as ownerName
+  // Binding the class is reachable through: declaration name,
+  // assignment target (const Svc = class extends Base), or
+  // "default" for export default class.
+  bindingName?: string;
+  declOffset: number;
 }
 
 interface FileContext {
@@ -311,6 +382,7 @@ interface FileContext {
   spans: NonCodeSpan[];
   offsets: number[];
   blocks: FoundBlock[];
+  classes: ClassDecl[];
 }
 
 // End offset (exclusive) of an expression-bodied arrow function.
@@ -382,17 +454,339 @@ function readBody(
   return undefined; // ; overload, or something we do not model
 }
 
+
+// Regions of a file that are type syntax, not runnable code:
+// interface/type declarations, annotations, and generic argument
+// lists. Object-member indexing skips candidates inside them, so
+// interface Props { onClose: () => Promise<void> } never becomes
+// a method node, while a real () => undefined arrow in an object
+// literal does. Declaration and annotation spans are also blanked
+// from call scanning; generic spans are not, so db.select<T>()
+// keeps its callee shape.
+interface TypeSpan {
+  start: number;
+  end: number;
+  kind: "decl" | "annotation" | "generic";
+}
+
+function typeSpansOf(
+  script: string, masked: string, matchingClose: Int32Array,
+): TypeSpan[] {
+  const spans: TypeSpan[] = [];
+  const add = (start: number, end: number, kind: TypeSpan["kind"]) => {
+    if (end > start) spans.push({ start, end, kind });
+  };
+  let match: RegExpExecArray | null;
+
+  // Interface declarations, at any nesting: after {, }, ;, or a
+  // newline (inside a function, namespace, or module block).
+  const interfacePattern =
+    /(?:^|[\n;{}])[ \t]*(?:export\s+)?(?:declare\s+)?interface\s+[\p{L}_$][\p{L}\p{N}_$]*/gu;
+  while ((match = interfacePattern.exec(masked)) !== null) {
+    const declStart = match.index
+      + match[0].search(/(?:export|declare|interface)\b/);
+    let at = skipSpace(masked, match.index + match[0].length);
+    if (masked[at] === "<") at = matchingBracketMasked(masked, at) + 1;
+    // Heritage up to the body brace; braces inside generic
+    // arguments are constraint types, not the body.
+    let angleDepth = 0;
+    let parenDepth = 0;
+    for (let i = at; i < masked.length; i++) {
+      if (masked.startsWith("=>", i)) { i++; continue; }
+      const ch = masked[i];
+      if (ch === "(" || ch === "[") parenDepth++;
+      else if (ch === ")" || ch === "]") parenDepth--;
+      else if (ch === "<" && parenDepth === 0) angleDepth++;
+      else if (ch === ">" && angleDepth > 0) angleDepth--;
+      else if (ch === "{" && angleDepth === 0 && parenDepth === 0) {
+        add(declStart, matchingBracketMasked(masked, i) + 1, "decl");
+        break;
+      } else if (ch === ";" && angleDepth === 0) break;
+    }
+  }
+
+  // Type aliases: type Name<T> = <type expression>.
+  const typePattern =
+    /(?:^|[\n;{}])[ \t]*(?:export\s+)?(?:declare\s+)?type\s+[\p{L}_$][\p{L}\p{N}_$]*/gu;
+  while ((match = typePattern.exec(masked)) !== null) {
+    const declStart = match.index
+      + match[0].search(/(?:export|declare|type)\b/);
+    let at = skipSpace(masked, match.index + match[0].length);
+    if (masked[at] === "<") {
+      at = skipSpace(masked, matchingBracketMasked(masked, at) + 1);
+    }
+    if (masked[at] !== "=" || masked[at + 1] === "=" || masked[at + 1] === ">") {
+      continue;
+    }
+    add(declStart, consumeType(script, at + 1), "decl");
+  }
+
+  // Variable annotations: const cfg: { onTap: () => void } = ...
+  const varPattern = /\b(?:const|let|var)\s+/g;
+  while ((match = varPattern.exec(masked)) !== null) {
+    let at = match.index + match[0].length;
+    for (;;) {
+      at = skipSpace(masked, at);
+      if (masked[at] === "{" || masked[at] === "[") {
+        at = (matchingClose[at] ?? matchingBracketMasked(masked, at)) + 1;
+      } else {
+        const ident = masked.slice(at).match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
+        if (!ident) break;
+        at += ident[0].length;
+      }
+      at = skipSpace(masked, at);
+      if (masked[at] === "!" && masked[at + 1] !== "=") at++;
+      at = skipSpace(masked, at);
+      if (masked[at] === ":") {
+        const typeEnd = consumeType(script, at + 1);
+        add(at, typeEnd, "annotation");
+        at = typeEnd;
+      }
+      // Skip the initializer to a possible next declarator.
+      at = skipSpace(masked, at);
+      if (masked[at] === ",") { at++; continue; }
+      if (masked[at] !== "=" || masked[at + 1] === "="
+        || masked[at + 1] === ">") break;
+      at++;
+      const initializerLimit = Math.min(masked.length, at + 8192);
+      while (at < initializerLimit) {
+        const ch = masked[at];
+        if ("([{".includes(ch) && matchingClose[at] > at) {
+          at = matchingClose[at] + 1;
+          continue;
+        }
+        if (")]}".includes(ch)) break;
+        if (ch === "," || ch === ";") break;
+        at++;
+      }
+      if (masked[at] !== ",") break;
+      at++;
+    }
+  }
+
+  // Parameter and return annotations. A paren pair is a parameter
+  // list when an arrow, a body brace after a non-control name, or
+  // a return annotation follows it; call arguments and control
+  // headers (if/for/while) are not, so ternary colons inside them
+  // never become annotations.
+  const controlWords = new Set([
+    "if", "for", "while", "switch", "catch", "with",
+  ]);
+  for (let open = masked.indexOf("("); open !== -1;
+    open = masked.indexOf("(", open + 1)) {
+    const close = matchingClose[open];
+    if (close === undefined || close < 0) continue;
+    const after = skipSpace(masked, close + 1);
+    const colonInside = masked.indexOf(":", open);
+    const hasColonInside = colonInside !== -1 && colonInside < close;
+    let isParams = masked.startsWith("=>", after) && hasColonInside;
+    if (!isParams && masked[after] === ":") {
+      const typeEnd = consumeType(script, after + 1);
+      const afterType = skipSpace(masked, typeEnd);
+      if (masked.startsWith("=>", afterType) || masked[afterType] === "{"
+        || masked[afterType] === ";") {
+        isParams = true;
+        add(after, typeEnd, "annotation");
+      }
+    }
+    if (!isParams && (masked[after] === "{" || masked[after] === ";")) {
+      let prev = open - 1;
+      while (prev >= 0 && /\s/.test(masked[prev])) prev--;
+      const prevWord = masked.slice(Math.max(0, prev - 30), prev + 1)
+        .match(/([\p{L}_$][\p{L}\p{N}_$]*)$/u)?.[1];
+      if (masked[after] === "{" && prevWord === "function") {
+        isParams = true;
+      } else if (prevWord && !controlWords.has(prevWord)) {
+        // Overload or interface method signature: name(params);
+        // preceded by a member position, not a call statement.
+        let nameStart = prev + 1 - prevWord.length;
+        if (masked[nameStart - 1] === "#") nameStart--;
+        let before = nameStart - 1;
+        while (before >= 0 && /\s/.test(masked[before])) before--;
+        const beforeChar = masked[before] ?? "";
+        const beforeWord = masked.slice(Math.max(0, before - 30), before + 1)
+          .match(/([\p{L}_$][\p{L}\p{N}_$]*)$/u)?.[1];
+        isParams = beforeChar === "" || "{,;}".includes(beforeChar)
+          || (masked[after] === "{" && "=:(,".includes(beforeChar))
+          || (beforeWord !== undefined && [
+            "function", "async", "static", "get", "set", "public",
+            "private", "protected", "abstract", "override", "export",
+            "default", "declare", "accessor", "return",
+          ].includes(beforeWord));
+      }
+    }
+    if (!isParams || !hasColonInside) continue;
+    // Annotation colon of each top-level parameter segment, before
+    // any top-level default value.
+    let segmentStart = open + 1;
+    const segments: Array<[number, number]> = [];
+    let depth = 0;
+    for (let i = open + 1; i < close; i++) {
+      if (masked.startsWith("=>", i)) { i++; continue; }
+      const ch = masked[i];
+      if ("([{".includes(ch) && matchingClose[i] > i
+        && matchingClose[i] < close) {
+        i = matchingClose[i];
+        continue;
+      }
+      if (ch === "<") depth++;
+      else if (ch === ">") depth = Math.max(0, depth - 1);
+      else if (ch === "," && depth === 0) {
+        segments.push([segmentStart, i]);
+        segmentStart = i + 1;
+      }
+    }
+    segments.push([segmentStart, close]);
+    for (const [start, end] of segments) {
+      let innerDepth = 0;
+      let sawQuestion = false;
+      for (let i = start; i < end; i++) {
+        if (masked.startsWith("=>", i)) { i++; continue; }
+        const ch = masked[i];
+        if ("([{<".includes(ch)) innerDepth++;
+        else if (")]}>".includes(ch)) innerDepth--;
+        else if (innerDepth === 0 && ch === "?") sawQuestion = true;
+        else if (innerDepth === 0 && ch === "=" && masked[i + 1] !== ">") break;
+        else if (innerDepth === 0 && ch === ":" && !sawQuestion) {
+          add(i, Math.min(consumeType(script, i + 1), end), "annotation");
+          break;
+        } else if (innerDepth === 0 && ch === ":") {
+          // Optional parameter name?: Type — the ? belongs to the
+          // name when a colon follows it directly.
+          const before = masked.slice(start, i).trimEnd();
+          if (before.endsWith("?")) {
+            add(i, Math.min(consumeType(script, i + 1), end), "annotation");
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // Generic argument/parameter lists: defineProps<{ ... }>(),
+  // select<{ id?: string }>(), class Repo<T extends { ... }>.
+  const genericPattern = /(?<![\w$])[A-Za-z_$][\w$]*\s*</g;
+  while ((match = genericPattern.exec(masked)) !== null) {
+    const open = match.index + match[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    const limit = Math.min(masked.length, open + 4096);
+    for (let i = open; i < limit; i++) {
+      if (masked.startsWith("=>", i)) { i++; continue; }
+      if (masked[i] === "<") depth++;
+      else if (masked[i] === ">") {
+        depth--;
+        if (depth === 0) { close = i; break; }
+      }
+    }
+    if (close === -1) continue;
+    const after = skipSpace(masked, close + 1);
+    const afterChar = masked[after] ?? "";
+    const afterWord = masked.slice(after).match(/^[a-z]+/)?.[0];
+    if (!"({;,)]}:=|&".includes(afterChar)
+      && afterWord !== "extends" && afterWord !== "implements") continue;
+    const inner = script.slice(open + 1, close);
+    if (inner.includes("{")
+      && (isGenericArgumentList(inner) || /\bextends\b/.test(inner))) {
+      add(open, close + 1, "generic");
+    }
+  }
+
+  // Casts: value as { onTap: () => void }, satisfies Config.
+  const castPattern = /\b(?:as|satisfies)\s+/g;
+  while ((match = castPattern.exec(masked)) !== null) {
+    const before = masked.slice(Math.max(0, match.index - 24), match.index);
+    if (/\.\s*$/.test(before)
+      || /\b(?:const|let|var|function|class)\s+$/.test(before)) continue;
+    add(match.index, consumeType(script, match.index + match[0].length),
+      "annotation");
+  }
+
+  return spans.sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+// Merge overlapping type spans into a disjoint union for
+// containment checks; the unmerged list stays for blanking by kind.
+function mergeTypeSpans(spans: TypeSpan[]): TypeSpan[] {
+  const merged: TypeSpan[] = [];
+  for (const span of [...spans].sort((a, b) => a.start - b.start)) {
+    const last = merged[merged.length - 1];
+    if (last && span.start <= last.end) {
+      last.end = Math.max(last.end, span.end);
+    } else {
+      merged.push({ ...span });
+    }
+  }
+  return merged;
+}
+
+// True when offset sits inside a merged type span.
+function insideTypeSpans(spans: TypeSpan[], offset: number): boolean {
+  let lo = 0;
+  let hi = spans.length - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (spans[mid].start <= offset) { candidate = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return candidate >= 0 && offset < spans[candidate].end;
+}
+
+// Blank ranges (relative to text) preserving length and newlines.
+function blankRanges(
+  text: string, ranges: Array<{ start: number; end: number }>,
+): string {
+  if (ranges.length === 0) return text;
+  return maskSpans(text, ranges.map((range) => ({
+    start: Math.max(0, range.start),
+    end: Math.min(text.length, range.end),
+    kind: "string" as const,
+  })));
+}
+
+// Offset just past an async keyword when it introduces an arrow or
+// function expression, in every spacing: async() =>, async () =>,
+// async x =>, async<T>(x: T) =>, async function. Returns at
+// unchanged when async is a plain identifier or call target; the
+// caller's body check (=> must follow the parameters) is what
+// separates async() => from a call to a function named async.
+function consumeAsync(masked: string, at: number): number {
+  if (!masked.startsWith("async", at)) return at;
+  const after = at + "async".length;
+  const next = masked[after] ?? "";
+  if (/[\p{L}\p{N}_$]/u.test(next)) return at; // asyncFoo identifier
+  if (next === "(" || next === "<") return after;
+  if (/\s/.test(next)) {
+    const skipped = skipSpace(masked, after);
+    if (masked[skipped] === "(" || masked[skipped] === "<") return skipped;
+    const word = masked.slice(skipped)
+      .match(/^[\p{L}_$][\p{L}\p{N}_$]*/u)?.[0];
+    if (word === "function") return skipped;
+    if (word && masked.startsWith(
+      "=>", skipSpace(masked, skipped + word.length))) {
+      return skipped;
+    }
+  }
+  return at;
+}
+
 // Find function, method, store, and component blocks in one file.
 // script is the file text with Vue template/style blanked out.
-function findBlocks(file: SourceFile, script: string, masked: string): FoundBlock[] {
+function findBlocks(
+  file: SourceFile, script: string, masked: string,
+): { blocks: FoundBlock[]; classes: ClassDecl[] } {
   const offsets = lineOffsetsOf(script);
   const blocks: FoundBlock[] = [];
+  const classes: ClassDecl[] = [];
+  const classBodyBraces = new Set<number>();
   const seenNameOffsets = new Set<number>();
 
   // Bracket stack top and enclosing { offset for every position,
   // computed once so candidate checks stay linear.
   const stackTopAt = new Array<string>(masked.length).fill("");
   const enclosingBraceAt = new Int32Array(masked.length).fill(-1);
+  const matchingClose = new Int32Array(masked.length).fill(-1);
   {
     const stack: Array<{ ch: string; at: number }> = [];
     const braceStack: number[] = [];
@@ -405,10 +799,22 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
         if (ch === "{") braceStack.push(i);
       } else if (")]}".includes(ch)) {
         const popped = stack.pop();
+        if (popped) matchingClose[popped.at] = i;
         if (popped?.ch === "{") braceStack.pop();
       }
     }
   }
+
+  // Type syntax regions: member candidates inside them are not
+  // methods, and declaration/annotation regions are blanked from
+  // call scanning. Class field annotations join the list during
+  // the class walk, before object members are scanned.
+  const typeSpans = typeSpansOf(script, masked, matchingClose);
+  const initialTypeSpanCount = typeSpans.length;
+  let mergedTypeSpans = mergeTypeSpans(typeSpans);
+  const scanMasked = maskSpans(masked, typeSpans
+    .filter((span) => span.kind !== "generic")
+    .map((span) => ({ ...span, kind: "string" as const })));
 
   const addBlock = (options: {
     name: string;
@@ -423,7 +829,7 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
   }) => {
     if (seenNameOffsets.has(options.nameOffset)) return;
     seenNameOffsets.add(options.nameOffset);
-    const bodyText = masked.slice(options.body.textStart, options.body.end);
+    const bodyText = scanMasked.slice(options.body.textStart, options.body.end);
     const sideEffects = SIDE_EFFECT_HINTS
       .filter(([hint]) => hint.test(bodyText))
       .map(([, label]) => label);
@@ -431,6 +837,8 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
       exported: options.exported,
       bodyText,
       bodyOffset: options.body.textStart,
+      bodyEnd: options.body.end,
+      declOffset: options.declOffset,
       paramNames: paramNamesOf(options.paramText),
       nameOffset: options.nameOffset,
       node: {
@@ -465,9 +873,53 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
     };
   };
 
+  // Arrow or function expression at an offset, in every spacing:
+  // async() =>, async x =>, <T>(x: T) =>, async function() {}.
+  // Undefined when the value is a call or another expression; the
+  // => / body check is what separates an arrow from async().
+  const readCallable = (
+    at: number,
+  ): { paramText: string; body: BodySpan } | undefined => {
+    let valueAt = consumeAsync(masked, skipSpace(masked, at));
+    if (/^function\b/.test(masked.slice(valueAt))) {
+      let fnAt = skipSpace(masked, valueAt + "function".length);
+      if (masked[fnAt] === "*") fnAt = skipSpace(masked, fnAt + 1);
+      const innerName = masked.slice(fnAt)
+        .match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
+      if (innerName) fnAt = skipSpace(masked, fnAt + innerName[0].length);
+      if (masked[fnAt] === "<") {
+        fnAt = skipSpace(masked, matchingBracketMasked(masked, fnAt) + 1);
+      }
+      if (masked[fnAt] !== "(") return undefined;
+      const { paramText, after } = readParams(fnAt);
+      const body = readBody(masked, script, after, false);
+      return body ? { paramText, body } : undefined;
+    }
+    if (masked[valueAt] === "<") {
+      // Generic arrow: <T,>(x: T) => x, async<T>(x: T) => x
+      const afterGeneric = skipSpace(
+        masked, matchingBracketMasked(masked, valueAt) + 1);
+      if (masked[afterGeneric] !== "(") return undefined;
+      valueAt = afterGeneric;
+    }
+    if (masked[valueAt] === "(") {
+      const { paramText, after } = readParams(valueAt);
+      const body = readBody(masked, script, after, true);
+      return body ? { paramText, body } : undefined;
+    }
+    const single = masked.slice(valueAt)
+      .match(/^([\p{L}_$][\p{L}\p{N}_$]*)\s*=>/u);
+    if (single) {
+      const body = readBody(
+        masked, script, valueAt + single[1].length, true);
+      return body ? { paramText: single[1], body } : undefined;
+    }
+    return undefined;
+  };
+
   // 1. Function declarations, including nested ones and generators.
   const functionPattern =
-    /(?:^|\n|;|\})([ \t]*)(export\s+)?(default\s+)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([\p{L}_$][\p{L}\p{N}_$]*)/gu;
+    /(?:^|\n|;|\{|\})([ \t]*)(export\s+)?(default\s+)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([\p{L}_$][\p{L}\p{N}_$]*)/gu;
   let match: RegExpExecArray | null;
   while ((match = functionPattern.exec(masked)) !== null) {
     const name = match[4];
@@ -488,77 +940,27 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
   }
 
   // 2. const/let/var bound to an arrow or function expression.
-  // The => check is what keeps const x = (a + b) from indexing.
+  // The => check is what keeps const x = (a + b) from indexing,
+  // and async() => indexes while a call to async() does not.
   const constPattern =
-    /(?:^|\n|;|\})([ \t]*)(export\s+)?(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu;
+    /(?:^|\n|;|\{|\})([ \t]*)(export\s+)?(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)/gu;
   while ((match = constPattern.exec(masked)) !== null) {
     const name = match[3];
     const nameOffset = match.index + match[0].length - name.length;
     let at = skipSpace(masked, match.index + match[0].length);
     if (masked[at] === ":") {
       // Type annotation between the name and the =.
-      at = skipSpace(masked, consumeType(masked, at + 1));
+      at = skipSpace(masked, consumeType(script, at + 1));
     }
     if (masked[at] !== "=" || masked[at + 1] === "=" || masked[at + 1] === ">") continue;
-    at = skipSpace(masked, at + 1);
-    const asyncMatch = masked.slice(at).match(/^async\b\s*/);
-    if (asyncMatch && !masked.startsWith("async(", at)) {
-      // async arrow / async function; a call to async() is not.
-      const afterAsync = at + asyncMatch[0].length;
-      if (/^function\b/.test(masked.slice(afterAsync))
-        || masked[afterAsync] === "(" || masked[afterAsync] === "<"
-        || /^[\p{L}_$]/u.test(masked[afterAsync] ?? "")) {
-        at = afterAsync;
-      }
-    }
-    if (/^function\b/.test(masked.slice(at))) {
-      let fnAt = skipSpace(masked, at + "function".length);
-      if (masked[fnAt] === "*") fnAt = skipSpace(masked, fnAt + 1);
-      const innerName = masked.slice(fnAt).match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
-      if (innerName) fnAt = skipSpace(masked, fnAt + innerName[0].length);
-      if (masked[fnAt] !== "(") continue;
-      const { paramText, after } = readParams(fnAt);
-      const body = readBody(masked, script, after, false);
-      if (!body) continue;
-      addBlock({
-        name, nameOffset,
-        declOffset: match.index + match[0].search(/\S/),
-        kind: "function", paramText, body,
-        exported: Boolean(match[2]),
-      });
-      continue;
-    }
-    if (masked[at] === "<") {
-      // Generic arrow: const f = <T,>(x: T) => x
-      const genericClose = matchingBracketMasked(masked, at);
-      const afterGeneric = skipSpace(masked, genericClose + 1);
-      if (masked[afterGeneric] !== "(") continue;
-      at = afterGeneric;
-    }
-    if (masked[at] === "(") {
-      const { paramText, after } = readParams(at);
-      const body = readBody(masked, script, after, true);
-      if (!body) continue;
-      addBlock({
-        name, nameOffset,
-        declOffset: match.index + match[0].search(/\S/),
-        kind: "function", paramText, body,
-        exported: Boolean(match[2]),
-      });
-      continue;
-    }
-    // Single-parameter arrow: const f = x => x * 2
-    const single = masked.slice(at).match(/^([\p{L}_$][\p{L}\p{N}_$]*)\s*=>/u);
-    if (single) {
-      const body = readBody(masked, script, at + single[1].length, true);
-      if (!body) continue;
-      addBlock({
-        name, nameOffset,
-        declOffset: match.index + match[0].search(/\S/),
-        kind: "function", paramText: single[1], body,
-        exported: Boolean(match[2]),
-      });
-    }
+    const callable = readCallable(at + 1);
+    if (!callable) continue;
+    addBlock({
+      name, nameOffset,
+      declOffset: match.index + match[0].search(/\S/),
+      kind: "function", paramText: callable.paramText, body: callable.body,
+      exported: Boolean(match[2]),
+    });
   }
 
   // 3. Pinia stores: the node name is the useXStore binding.
@@ -578,31 +980,63 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
 
   // Owner name for an object literal brace: const api = {, or a
   // property actions: { inside a store definition.
+  const objectOwnerCache = new Map<number, string | undefined>();
   const objectOwnerOf = (braceAt: number): string | undefined => {
-    const before = masked.slice(Math.max(0, braceAt - 80), braceAt);
-    const assigned = before.match(/([\p{L}_$][\p{L}\p{N}_$]*)\s*(?::[^=]*)?=\s*(?:async\s*)?$/u)
+    if (objectOwnerCache.has(braceAt)) return objectOwnerCache.get(braceAt);
+    const owner = objectOwnerUncached(braceAt);
+    objectOwnerCache.set(braceAt, owner);
+    return owner;
+  };
+  const objectOwnerUncached = (braceAt: number): string | undefined => {
+    const before = masked.slice(Math.max(0, braceAt - 240), braceAt);
+    if (/(?:^|[\n;{}])\s*export\s+default\s*$/.test(before)) {
+      return "default";
+    }
+    // const cfg: { onTap: () => void } = { ... } — the annotation
+    // holds its own =, so anchor on the declaration keyword.
+    const assigned = before.match(
+      /(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)\b[^;]*=\s*$/u)
+      ?? before.match(/([\p{L}_$][\p{L}\p{N}_$]*)\s*(?::[^=]*)?=\s*(?:async\s*)?$/u)
       ?? before.match(/([\p{L}_$][\p{L}\p{N}_$]*)\s*:\s*$/u);
     return assigned?.[1];
   };
 
-  // 4. Class methods and arrow-function fields.
-  const classPattern = /\bclass\s+([\p{L}_$][\p{L}\p{N}_$]*)?/gu;
+  // 4. Class methods and arrow-function fields, including
+  // decorated members and generic classes whose constraints hold
+  // object or function types.
+  const classPattern = /\bclass\b/g;
   while ((match = classPattern.exec(masked)) !== null) {
-    const className = match[1] ?? "anonymous";
-    // Find the class body brace: the first { outside parentheses
-    // (an extends expression may call a mixin with an object).
-    let at = match.index + match[0].length;
-    let parenDepth = 0;
-    let bodyBrace = -1;
-    while (at < masked.length) {
-      const ch = masked[at];
-      if (ch === "(" || ch === "[") parenDepth++;
-      else if (ch === ")" || ch === "]") parenDepth--;
-      else if (ch === "{" && parenDepth === 0) { bodyBrace = at; break; }
-      else if (ch === ";" && parenDepth === 0) break;
-      at++;
+    // obj.class, { class: 1 }, and { class() {} } are not classes.
+    let prev = match.index - 1;
+    while (prev >= 0 && /\s/.test(masked[prev])) prev--;
+    if (masked[prev] === ".") continue;
+    const header = parseClassHeader(masked, match.index);
+    if (header.bodyBrace === -1) continue;
+    const afterKeyword = skipSpace(masked, match.index + "class".length);
+    if (!header.name && masked[afterKeyword] !== "<"
+      && masked[afterKeyword] !== "{"
+      && !/^(?:extends|implements)\b/.test(masked.slice(afterKeyword))) {
+      continue;
     }
-    if (bodyBrace === -1) continue;
+    // Owner: the declared name, else the binding an anonymous
+    // class expression is assigned to (const Svc = class extends
+    // Base), else "default" for export default class.
+    const beforeClass = masked.slice(
+      Math.max(0, match.index - 160), match.index);
+    const bindingName = header.name
+      ?? (/(?:^|[\n;{}])\s*export\s+default\s+(?:abstract\s+)?$/
+        .test(beforeClass) ? "default" : undefined)
+      ?? beforeClass.match(
+        /(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)(?:\s*:[^=]*)?=\s*$/u)?.[1]
+      ?? beforeClass.match(
+        /([\p{L}_$][\p{L}\p{N}_$]*)\s*(?:=|:)\s*$/u)?.[1];
+    const className = header.name ?? bindingName ?? "anonymous";
+    classes.push({
+      name: header.name, ownerName: className, bindingName,
+      declOffset: match.index,
+    });
+    const bodyBrace = header.bodyBrace;
+    classBodyBraces.add(bodyBrace);
     const bodyClose = matchingBracketMasked(masked, bodyBrace);
     let i = bodyBrace + 1;
     while (i < bodyClose) {
@@ -611,19 +1045,60 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
       if (i >= bodyClose) break;
       const memberStart = i;
       let isAbstract = false;
+      // Decorators and modifiers, in either order:
+      // @log private save(), @log() async load(), @ns.dec run().
       for (;;) {
+        i = skipSpace(masked, i);
+        if (masked[i] === "@") {
+          i = skipSpace(masked, i + 1);
+          const decorator = masked.slice(i).match(
+            /^[\p{L}_$][\p{L}\p{N}_$]*(?:\s*\.\s*[\p{L}_$][\p{L}\p{N}_$]*)*/u);
+          if (!decorator) break;
+          i += decorator[0].length;
+          i = skipSpace(masked, i);
+          if (masked[i] === "<") {
+            const genericClose = matchingBracketMasked(masked, i);
+            if (masked[skipSpace(masked, genericClose + 1)] === "(") {
+              i = skipSpace(masked, genericClose + 1);
+            }
+          }
+          if (masked[i] === "(") {
+            i = matchingBracketMasked(masked, i) + 1;
+          }
+          continue;
+        }
         const modifier = masked.slice(i).match(
           /^(private|public|protected|readonly|abstract|override|static|accessor|async|declare|get|set)\s+/);
         if (!modifier) break;
-        if (modifier[1] === "abstract" || modifier[1] === "declare") isAbstract = true;
+        if (modifier[1] === "abstract" || modifier[1] === "declare") {
+          isAbstract = true;
+        }
         i += modifier[0].length;
       }
       if (masked[i] === "*") i = skipSpace(masked, i + 1);
-      const nameMatch = masked.slice(i).match(/^(#[\p{L}_$][\p{L}\p{N}_$]*|[\p{L}_$][\p{L}\p{N}_$]*)/u);
-      if (!nameMatch) { i++; continue; }
-      const memberName = nameMatch[1];
-      const nameOffset = i;
-      i += memberName.length;
+      // Quoted member names: 'save'() {}, "load" = () => {}.
+      // The masked text blanks the quotes, so read the original.
+      let memberName: string | undefined;
+      let nameOffset = i;
+      if (script[i] === "'" || script[i] === '"') {
+        const quoted = script.slice(i).match(/^'([^']+)'|^"([^"]+)"/);
+        if (quoted) {
+          memberName = quoted[1] ?? quoted[2];
+          i += quoted[0].length;
+        }
+      }
+      if (memberName === undefined) {
+        const nameMatch = masked.slice(i).match(
+          /^(#[\p{L}_$][\p{L}\p{N}_$]*|[\p{L}_$][\p{L}\p{N}_$]*)/u);
+        if (!nameMatch) {
+          i = skipMember(masked, i, bodyClose);
+          if (i <= memberStart) i = memberStart + 1;
+          continue;
+        }
+        memberName = nameMatch[1];
+        nameOffset = i;
+        i += memberName.length;
+      }
       let genericAt = skipSpace(masked, i);
       if (masked[genericAt] === "<") {
         const genericClose = matchingBracketMasked(masked, genericAt);
@@ -646,28 +1121,25 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
           continue;
         }
       }
-      // Arrow-function field: handler = async (event) => { ... }
+      // Arrow-function field: handler = async(event) => { ... }
       let fieldAt = i;
       if (masked[fieldAt] === ":") {
-        fieldAt = skipSpace(masked, consumeType(masked, fieldAt + 1));
+        const typeEnd = consumeType(script, fieldAt + 1);
+        typeSpans.push({ start: fieldAt, end: typeEnd, kind: "annotation" });
+        fieldAt = skipSpace(masked, typeEnd);
       }
       if (masked[fieldAt] === "=" && masked[fieldAt + 1] !== ">"
         && !isAbstract) {
-        let valueAt = skipSpace(masked, fieldAt + 1);
-        const asyncField = masked.slice(valueAt).match(/^async\s+/);
-        if (asyncField) valueAt += asyncField[0].length;
-        if (masked[valueAt] === "(") {
-          const { paramText, after } = readParams(valueAt);
-          const body = readBody(masked, script, after, true);
-          if (body) {
-            addBlock({
-              name: memberName.replace(/^#/, ""), nameOffset,
-              declOffset: memberStart, kind: "method", paramText, body,
-              exported: false, ownerName: className,
-            });
-            i = body.end;
-            continue;
-          }
+        const callable = readCallable(fieldAt + 1);
+        if (callable) {
+          addBlock({
+            name: memberName.replace(/^#/, ""), nameOffset,
+            declOffset: memberStart, kind: "method",
+            paramText: callable.paramText, body: callable.body,
+            exported: false, ownerName: className,
+          });
+          i = callable.body.end;
+          continue;
         }
       }
       // Skip the rest of this member.
@@ -675,85 +1147,105 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
       if (i <= memberStart) i = memberStart + 1;
     }
   }
+  mergedTypeSpans = mergeTypeSpans(typeSpans);
 
   // 5. Object methods and property functions:
-  // const api = { list() {}, get: async () => {}, fetch: function() {} }
-  const memberPattern = /(?<![\p{L}\p{N}_$])([\p{L}_$][\p{L}\p{N}_$]*)(?=\s*(?:\(|<|:))/gu;
-  while ((match = memberPattern.exec(masked)) !== null) {
-    const name = match[1];
-    const nameOffset = match.index;
-    if (NOT_CALLS.has(name) || seenNameOffsets.has(nameOffset)) continue;
-    if (stackTopAt[nameOffset] !== "{") continue;
+  // const api = { list() {}, get: async() => {}, fetch: function() {} }
+  // Candidates inside type syntax (interface/type/annotation/
+  // generic spans) are function-type props, not methods; a real
+  // arrow returning undefined or null in an object literal is.
+  const handleObjectMember = (
+    name: string, nameOffset: number, afterName: number,
+  ) => {
+    if (NOT_CALLS.has(name) || seenNameOffsets.has(nameOffset)) return;
+    if (insideTypeSpans(mergedTypeSpans, nameOffset)) return;
+    if (stackTopAt[nameOffset] !== "{") return;
+    const braceAt = enclosingBraceAt[nameOffset];
+    // Direct class members belong to the class walk above.
+    if (classBodyBraces.has(braceAt)) return;
     // Previous significant character must open a member position.
     let prev = nameOffset - 1;
     while (prev >= 0 && /\s/.test(masked[prev])) prev--;
     const prevChar = masked[prev] ?? "";
+    let declOffset = nameOffset;
     if (!"{,;}".includes(prevChar)) {
       const prevWord = masked.slice(Math.max(0, prev - 12), prev + 1)
         .match(/(async|get|set|static|\*)$/)?.[1];
-      if (!prevWord) continue;
+      if (!prevWord) return;
+      declOffset = prev + 1 - prevWord.length;
     }
-    const braceAt = enclosingBraceAt[nameOffset];
-    const ownerName = () => braceAt >= 0 ? objectOwnerOf(braceAt) : undefined;
-    let at = skipSpace(masked, nameOffset + name.length);
+    let at = skipSpace(masked, afterName);
     if (masked[at] === "?") at = skipSpace(masked, at + 1);
     if (masked[at] === "<") {
       const genericClose = matchingBracketMasked(masked, at);
-      if (masked[skipSpace(masked, genericClose + 1)] === "(") at = genericClose + 1;
+      if (masked[skipSpace(masked, genericClose + 1)] === "(") {
+        at = genericClose + 1;
+      }
       at = skipSpace(masked, at);
     }
     if (masked[at] === "(") {
-      // Method shorthand. A body must follow; interface and type
-      // literal signatures end with ; or } instead.
+      // Method shorthand. A body must follow; signatures end
+      // with ; or } instead (and type spans already skipped).
       const { paramText, after } = readParams(at);
       const body = readBody(masked, script, after, false);
-      if (!body) continue;
+      if (!body) return;
       addBlock({
-        name, nameOffset, declOffset: nameOffset, kind: "method",
-        paramText, body, exported: false, ownerName: ownerName(),
+        name, nameOffset, declOffset, kind: "method",
+        paramText, body, exported: false,
+        ownerName: braceAt >= 0 ? objectOwnerOf(braceAt) : undefined,
       });
-      continue;
+      return;
     }
     if (masked[at] === ":") {
-      let valueAt = skipSpace(masked, at + 1);
-      const asyncValue = masked.slice(valueAt).match(/^async\s+/);
-      if (asyncValue) valueAt += asyncValue[0].length;
-      if (/^function\b/.test(masked.slice(valueAt))) {
-        let fnAt = skipSpace(masked, valueAt + "function".length);
-        if (masked[fnAt] === "*") fnAt = skipSpace(masked, fnAt + 1);
-        const inner = masked.slice(fnAt).match(/^[\p{L}_$][\p{L}\p{N}_$]*/u);
-        if (inner) fnAt = skipSpace(masked, fnAt + inner[0].length);
-        if (masked[fnAt] !== "(") continue;
-        const { paramText, after } = readParams(fnAt);
-        const body = readBody(masked, script, after, false);
-        if (!body) continue;
-        addBlock({
-          name, nameOffset, declOffset: nameOffset, kind: "method",
-          paramText, body, exported: false, ownerName: ownerName(),
-        });
-        continue;
-      }
-      if (masked[valueAt] === "(") {
-        const { paramText, after } = readParams(valueAt);
-        const body = readBody(masked, script, after, true);
-        if (!body) continue;
-        // A function type in an interface reads the same way:
-        // onClick: (event) => void; The body being a bare type
-        // keyword gives it away.
-        const bodyText = masked.slice(body.textStart, body.end).trim();
-        if (/^(void|string|number|boolean|unknown|never|any|object|undefined|null)$/
-          .test(bodyText)) {
-          continue;
-        }
-        addBlock({
-          name, nameOffset, declOffset: nameOffset, kind: "method",
-          paramText, body, exported: false, ownerName: ownerName(),
-        });
-      }
+      const callable = readCallable(at + 1);
+      if (!callable) return;
+      addBlock({
+        name, nameOffset, declOffset, kind: "method",
+        paramText: callable.paramText, body: callable.body,
+        exported: false,
+        ownerName: braceAt >= 0 ? objectOwnerOf(braceAt) : undefined,
+      });
     }
+  };
+  const memberPattern = /(?<![\p{L}\p{N}_$])([\p{L}_$][\p{L}\p{N}_$]*)(?=\s*(?:\(|<|:))/gu;
+  while ((match = memberPattern.exec(masked)) !== null) {
+    handleObjectMember(match[1], match.index, match.index + match[1].length);
+  }
+  // Quoted keys: { 'save-item': () => {}, "load"() {} }
+  const quotedMemberPattern = /'([^'\n]+)'|"([^"\n]+)"/g;
+  while ((match = quotedMemberPattern.exec(script)) !== null) {
+    const afterName = match.index + match[0].length;
+    const at = skipSpace(masked, afterName);
+    if (masked[at] !== "(" && masked[at] !== ":") continue;
+    handleObjectMember(match[1] ?? match[2], match.index, afterName);
   }
 
-  // 6. Vue component node: named from the filename, props as inputs.
+  // 6. Export default arrow / anonymous function: a node named
+  // "default", so import main from './a'; main() wires to it and
+  // the probe finds it as exports.default. Named declarations and
+  // classes already have their own nodes/methods; an identifier
+  // resolves through the export registry in indexFiles.
+  const defaultPattern = /(?:^|[\n;{}])[ \t]*export\s+default\s+/g;
+  while ((match = defaultPattern.exec(masked)) !== null) {
+    const declOffset = match.index + match[0].search(/export\b/);
+    const at = match.index + match[0].length;
+    const valueAt = consumeAsync(masked, at);
+    if (/^class\b/.test(masked.slice(valueAt))) continue;
+    if (/^function\b/.test(masked.slice(valueAt))) {
+      let fnAt = skipSpace(masked, valueAt + "function".length);
+      if (masked[fnAt] === "*") fnAt = skipSpace(masked, fnAt + 1);
+      if (/^[\p{L}_$]/u.test(masked[fnAt] ?? "")) continue; // named
+    }
+    const callable = readCallable(at);
+    if (!callable) continue;
+    addBlock({
+      name: "default", nameOffset: declOffset, declOffset,
+      kind: "function", paramText: callable.paramText,
+      body: callable.body, exported: true, defaultExport: true,
+    });
+  }
+
+  // 7. Vue component node: named from the filename, props as inputs.
   if (file.path.endsWith(".vue")) {
     const name = componentNameOf(file.path);
     const scriptBlock = vueScriptBlocks(file.text)[0];
@@ -763,6 +1255,8 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
       exported: true,
       bodyText: masked,
       bodyOffset: 0,
+      bodyEnd: masked.length,
+      declOffset: startOffset,
       paramNames: new Set(),
       nameOffset: startOffset,
       node: {
@@ -783,7 +1277,75 @@ function findBlocks(file: SourceFile, script: string, masked: string): FoundBloc
       },
     });
   }
-  return blocks;
+
+  // Innermost attribution: blank each block's immediate nested
+  // blocks (and late class-field annotations) out of its scan
+  // text, so a call inside a nested function, arrow, object
+  // method, or store action wires from that node only, not from
+  // every enclosing node too. Side effects follow the same rule.
+  {
+    const sorted = [...blocks].sort((a, b) =>
+      a.declOffset - b.declOffset || b.bodyEnd - a.bodyEnd);
+    const children = new Map<FoundBlock, FoundBlock[]>();
+    const stack: FoundBlock[] = [];
+    for (const block of sorted) {
+      while (stack.length > 0
+        && (stack[stack.length - 1].bodyEnd <= block.declOffset
+          || stack[stack.length - 1].declOffset >= block.declOffset)) {
+        stack.pop();
+      }
+      const parent = stack[stack.length - 1];
+      if (parent && block.bodyEnd <= parent.bodyEnd
+        && block.declOffset > parent.declOffset) {
+        const list = children.get(parent) ?? [];
+        list.push(block);
+        children.set(parent, list);
+      }
+      stack.push(block);
+    }
+    // Only class-field annotations arrived after scanMasked was
+    // built; the rest are already blanked in every body text.
+    const annotations = typeSpans.slice(initialTypeSpanCount)
+      .filter((span) => span.kind === "annotation")
+      .sort((a, b) => a.start - b.start);
+    for (const block of blocks) {
+      if (block.node.kind === "component") continue;
+      const ranges = (children.get(block) ?? []).map((child) => ({
+        start: child.declOffset - block.bodyOffset,
+        end: child.bodyEnd - block.bodyOffset,
+      }));
+      // Class-field annotations were recorded after scanMasked
+      // was built; blank any that fall inside this body.
+      let lo = 0;
+      let hi = annotations.length - 1;
+      let first = annotations.length;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (annotations[mid].start >= block.bodyOffset) {
+          first = mid;
+          hi = mid - 1;
+        } else lo = mid + 1;
+      }
+      for (let i = first; i < annotations.length
+        && annotations[i].start < block.bodyEnd; i++) {
+        ranges.push({
+          start: annotations[i].start - block.bodyOffset,
+          end: annotations[i].end - block.bodyOffset,
+        });
+      }
+      if (first > 0 && annotations[first - 1].end > block.bodyOffset) {
+        ranges.push({
+          start: annotations[first - 1].start - block.bodyOffset,
+          end: annotations[first - 1].end - block.bodyOffset,
+        });
+      }
+      block.bodyText = blankRanges(block.bodyText, ranges);
+      block.node.sideEffects = SIDE_EFFECT_HINTS
+        .filter(([hint]) => hint.test(block.bodyText))
+        .map(([, label]) => label);
+    }
+  }
+  return { blocks, classes };
 }
 
 // Skip one class member from just after its name: past its ; or body.
@@ -857,13 +1419,9 @@ function importMap(
     if (!target) continue;
     const namedList = match[1] ?? match[4];
     if (namedList) {
-      for (const part of namedList.split(",")) {
-        const binding = part.trim().replace(/^type\s+/, "")
-          .match(/^([\p{L}_$][\p{L}\p{N}_$]*)(?:\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*))?$/u);
-        if (binding) {
-          map.set(binding[2] ?? binding[1],
-            { file: target, original: binding[1] });
-        }
+      for (const binding of parseBindingList(namedList)) {
+        map.set(binding.exported,
+          { file: target, original: binding.source });
       }
     }
     const namespace = match[2] ?? match[5];
@@ -892,28 +1450,128 @@ function importMap(
   return map;
 }
 
-// Re-exports: export { helper as assist } from './helper'.
-// Maps the exported name to where the real definition lives.
-function reexportMap(
+// One binding in an import/export list: "a", "a as b",
+// "default as b", "'a-b' as ab", "type Foo".
+function parseBindingList(
+  list: string,
+): Array<{ source: string; exported: string; typeOnly: boolean }> {
+  const bindings = [];
+  for (const part of list.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const typeOnly = /^type\s+(?!as\b)/.test(trimmed);
+    const text = typeOnly ? trimmed.replace(/^type\s+/, "") : trimmed;
+    const binding = text.match(
+      /^(?:'([^']+)'|"([^"]+)"|([\p{L}_$][\p{L}\p{N}_$]*))(?:\s+as\s+(?:'([^']+)'|"([^"]+)"|([\p{L}_$][\p{L}\p{N}_$]*)))?$/u);
+    if (!binding) continue;
+    const source = binding[1] ?? binding[2] ?? binding[3];
+    bindings.push({
+      source,
+      exported: binding[4] ?? binding[5] ?? binding[6] ?? source,
+      typeOnly,
+    });
+  }
+  return bindings;
+}
+
+// Everything a file exports, for resolving imports through
+// aliases, defaults, and barrels:
+//   export { helper as assist }        local alias
+//   export { helper } from './a'       re-export
+//   export * from './a'                star barrel (no default)
+//   export * as ns from './a'          namespace re-export
+//   export default helper              default local binding
+//   export function/const/class Name   declared export
+interface ExportInfo {
+  local: Map<string, string>; // exported name -> local binding
+  reexport: Map<string, ImportInfo>;
+  star: string[]; // files re-exported with export *
+  starAs: Map<string, string>; // exported name -> namespace file
+  declared: Set<string>; // exported declaration names
+  defaultLocal?: string;
+  hasDefault: boolean;
+}
+
+function exportInfoOf(
   context: FileContext, knownPaths: Set<string>,
-): Map<string, ImportInfo> {
-  const map = new Map<string, ImportInfo>();
-  REEXPORT_PATTERN.lastIndex = 0;
+): ExportInfo {
+  const info: ExportInfo = {
+    local: new Map(), reexport: new Map(), star: [],
+    starAs: new Map(), declared: new Set(), hasDefault: false,
+  };
+  const { script, spans } = context;
   let match: RegExpExecArray | null;
-  while ((match = REEXPORT_PATTERN.exec(context.script)) !== null) {
-    if (insideSpans(context.spans, match.index)) continue;
-    const target = resolveImportSource(match[2], context.file.path, knownPaths);
+
+  REEXPORT_PATTERN.lastIndex = 0;
+  while ((match = REEXPORT_PATTERN.exec(script)) !== null) {
+    if (insideSpans(spans, match.index)) continue;
+    const target = resolveImportSource(match[3], context.file.path, knownPaths);
     if (!target) continue;
-    for (const part of match[1].split(",")) {
-      const binding = part.trim().replace(/^type\s+/, "")
-        .match(/^([\p{L}_$][\p{L}\p{N}_$]*)(?:\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*))?$/u);
-      if (binding) {
-        map.set(binding[2] ?? binding[1],
-          { file: target, original: binding[1] });
+    for (const binding of parseBindingList(match[2])) {
+      if (match[1] || binding.typeOnly) {
+        info.declared.add(binding.exported);
+        continue;
+      }
+      info.reexport.set(binding.exported,
+        { file: target, original: binding.source });
+    }
+  }
+
+  const starPattern =
+    /\bexport\s+(type\s+)?\*\s+(?:as\s+([\p{L}_$][\p{L}\p{N}_$]*)\s+)?from\s+['"`]([^'"`]+)['"`]/gu;
+  while ((match = starPattern.exec(script)) !== null) {
+    if (insideSpans(spans, match.index) || match[1]) continue;
+    const target = resolveImportSource(match[3], context.file.path, knownPaths);
+    if (!target) continue;
+    if (match[2]) info.starAs.set(match[2], target);
+    else info.star.push(target);
+  }
+
+  const localPattern = /\bexport\s+(type\s+)?\{([^}]+)\}(?!\s*from\b)/g;
+  while ((match = localPattern.exec(script)) !== null) {
+    if (insideSpans(spans, match.index)) continue;
+    for (const binding of parseBindingList(match[2])) {
+      if (match[1] || binding.typeOnly) {
+        info.declared.add(binding.exported);
+        continue;
+      }
+      info.local.set(binding.exported, binding.source);
+      if (binding.exported === "default") {
+        info.defaultLocal = binding.source;
+        info.hasDefault = true;
       }
     }
   }
-  return map;
+
+  const declaredPattern =
+    /(?:^|[\n;{}])[ \t]*export\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\s*\*?|const|let|var|class|enum|interface|type)\s+([\p{L}_$][\p{L}\p{N}_$]*)/gmu;
+  while ((match = declaredPattern.exec(script)) !== null) {
+    if (insideSpans(spans, match.index)) continue;
+    info.declared.add(match[1]);
+  }
+
+  if (/\bexport\s+default\b/.test(context.masked)) info.hasDefault = true;
+  const defaultIdent = context.masked.match(
+    /\bexport\s+default\s+\(?([\p{L}_$][\p{L}\p{N}_$]*)\)?\s*(?:;|\n|$)/u);
+  if (defaultIdent
+    && !["function", "class", "async", "abstract"].includes(defaultIdent[1])) {
+    info.defaultLocal = defaultIdent[1];
+  }
+
+  // CommonJS: exports.save = ..., module.exports = helper.
+  for (const common of context.masked.matchAll(
+    /\bexports\.([\p{L}_$][\p{L}\p{N}_$]*)\s*=/gu)) {
+    info.declared.add(common[1]);
+  }
+  const moduleExports = context.masked.match(
+    /\bmodule\.exports\s*=\s*\(?([\p{L}_$][\p{L}\p{N}_$]*)\)?\s*(?:;|\n|$)/u);
+  if (moduleExports) {
+    info.hasDefault = true;
+    info.defaultLocal = moduleExports[1];
+  } else if (/\bmodule\.exports\s*=/.test(context.masked)) {
+    info.hasDefault = true;
+  }
+  return info;
 }
 
 // Resolve "." and ".." segments in a relative path.
@@ -1046,15 +1704,57 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
 
   for (const file of files) {
     const script = scriptSourceOf(file);
-    const { masked, spans } = maskAndSpans(script);
+    let { masked, spans } = maskAndSpans(script);
+    // JSX text children are prose, not code: mask them so
+    // "don't call helper() it's fine" never wires, while tags
+    // and {expressions} stay visible. Only files that can hold
+    // JSX pay for the scan.
+    if (/\.(?:tsx|jsx|js|mjs|vue)$/.test(file.path)
+      && (script.includes("</") || script.includes("/>"))) {
+      const textSpans = jsxTextSpans(script).map((span) => ({
+        ...span, kind: "jsx-text" as const,
+      }));
+      if (textSpans.length > 0) {
+        spans = [...spans, ...textSpans]
+          .sort((a, b) => a.start - b.start);
+        masked = maskSpans(script, spans);
+      }
+    }
     primeMaskCache(script, masked);
+    const { blocks, classes } = findBlocks(file, script, masked);
     const context: FileContext = {
       file, script, masked, spans,
       offsets: lineOffsetsOf(script),
-      blocks: findBlocks(file, script, masked),
+      blocks, classes,
     };
     contexts.set(file.path, context);
     nodes.push(...context.blocks.map((block) => block.node));
+  }
+
+  // Imports and exports per file, built before resolution so
+  // export-list aliases mark their blocks exported (entry points
+  // and candidate picking depend on it).
+  const importsByFile = new Map<string, Map<string, ImportInfo>>();
+  const exportsByFile = new Map<string, ExportInfo>();
+  for (const context of contexts.values()) {
+    importsByFile.set(context.file.path, importMap(context, knownPaths));
+    const info = exportInfoOf(context, knownPaths);
+    exportsByFile.set(context.file.path, info);
+    const localExported = new Set(info.local.values());
+    for (const block of context.blocks) {
+      if (block.node.kind === "method") continue;
+      if (info.declared.has(block.node.name)
+        || localExported.has(block.node.name)) {
+        block.exported = true;
+        block.node.exported = true;
+      }
+      if (info.defaultLocal === block.node.name
+        || info.local.get("default") === block.node.name) {
+        block.exported = true;
+        block.node.exported = true;
+        block.node.defaultExport = true;
+      }
+    }
   }
 
   // Routes first, so client HTTP calls can wire to them.
@@ -1205,13 +1905,6 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     if (!all) return exact;
     return exact.order <= all.order ? exact : all;
   };
-  const importsByFile = new Map<string, Map<string, ImportInfo>>();
-  const reexportsByFile = new Map<string, Map<string, ImportInfo>>();
-  for (const context of contexts.values()) {
-    importsByFile.set(context.file.path, importMap(context, knownPaths));
-    reexportsByFile.set(context.file.path, reexportMap(context, knownPaths));
-  }
-
   // Pick among same-name candidates: exported first, then the last
   // definition at or before the call line, then the first.
   const pickCandidate = (
@@ -1228,34 +1921,242 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     return pool[0];
   };
 
-  // Node for an exported name in a file, following re-export chains.
-  const resolveExported = (
-    file: string, original: string, callLine?: number, depth = 0,
-  ): GraphNode | undefined => {
-    if (depth > 5) return undefined;
-    if (original === "default") {
-      const inFile = nodesByFile.get(file) ?? [];
-      return inFile.find((node) => node.defaultExport)
-        ?? inFile.find((node) => node.kind === "component")
-        ?? pickCandidate(
-          inFile.filter((node) => node.exported && node.kind === "function"),
-          callLine);
-    }
+  // Constructor method node for a class owner in a file, so
+  // new Svc() wires to the constructor instead of an unresolved
+  // placeholder named after the class.
+  const constructorNode = (
+    file: string, ownerName: string, callLine?: number,
+  ): GraphNode | undefined => pickCandidate(
+    (nodesByFileAndName.get(`${file}\u0000constructor`) ?? [])
+      .filter((node) => node.ownerName === ownerName), callLine);
+
+  interface ResolvedExport {
+    node?: GraphNode;
+    // The export exists (class, object, enum, type, namespace)
+    // even when no single node represents it, so callers do not
+    // invent an unresolved placeholder for it.
+    known: boolean;
+    namespaceFile?: string; // export * as ns / namespace import
+  }
+
+  // Resolve a local binding name in a file: function/store/
+  // component node, class constructor, or an imported binding
+  // re-exported under an alias.
+  const resolveLocalBinding = (
+    file: string, localName: string, callLine: number | undefined,
+    seen: Set<string>,
+  ): ResolvedExport => {
     const direct = pickCandidate(
-      nodesByFileAndName.get(`${file}\u0000${original}`), callLine);
-    if (direct) return direct;
-    const reexport = reexportsByFile.get(file)?.get(original);
-    if (reexport) {
-      return resolveExported(reexport.file, reexport.original, callLine, depth + 1);
+      (nodesByFileAndName.get(`${file}\u0000${localName}`) ?? [])
+        .filter((node) => node.kind !== "method"), callLine);
+    if (direct) return { node: direct, known: true };
+    const cls = contexts.get(file)?.classes.find(
+      (candidate) => candidate.bindingName === localName
+        || candidate.name === localName);
+    if (cls) {
+      return {
+        node: constructorNode(file, cls.ownerName, callLine),
+        known: true,
+      };
     }
-    return undefined;
+    const imported = importsByFile.get(file)?.get(localName);
+    if (imported) {
+      if (imported.original === "*") {
+        return { known: true, namespaceFile: imported.file };
+      }
+      return resolveExportedInfo(
+        imported.file, imported.original, callLine, seen);
+    }
+    return { known: false };
   };
 
+  // Node for an exported name in a file, following local aliases,
+  // re-export chains, star barrels, and namespace re-exports.
+  // Star barrels never re-export the default; cycles stop at the
+  // seen set instead of recursing forever.
+  const resolveExportedInfo = (
+    file: string, original: string, callLine?: number,
+    seen: Set<string> = new Set(),
+  ): ResolvedExport => {
+    const key = `${file}\u0000${original}`;
+    if (seen.has(key)) return { known: false };
+    seen.add(key);
+    const info = exportsByFile.get(file);
+    if (!info) return { known: false };
+    if (original === "default") {
+      const inFile = nodesByFile.get(file) ?? [];
+      const defaultNode = inFile.find((node) => node.defaultExport)
+        ?? inFile.find((node) => node.kind === "component");
+      if (defaultNode) return { node: defaultNode, known: true };
+      const defaultClass = contexts.get(file)?.classes.find(
+        (candidate) => candidate.bindingName === "default");
+      if (defaultClass) {
+        return {
+          node: constructorNode(file, defaultClass.ownerName, callLine),
+          known: true,
+        };
+      }
+      if (info.defaultLocal) {
+        const resolved = resolveLocalBinding(
+          file, info.defaultLocal, callLine, seen);
+        return { ...resolved, known: true };
+      }
+      const reexport = info.reexport.get("default");
+      if (reexport) {
+        const resolved = resolveExportedInfo(
+          reexport.file, reexport.original, callLine, seen);
+        return { ...resolved, known: true };
+      }
+      if (info.hasDefault) return { known: true };
+      // Legacy fallback for CommonJS-shaped files with no default
+      // export statement the registry can see.
+      const fallback = pickCandidate(
+        inFile.filter((node) => node.exported && node.kind === "function"),
+        callLine);
+      return fallback ? { node: fallback, known: true } : { known: false };
+    }
+    const localName = info.local.get(original);
+    if (localName !== undefined) {
+      const resolved = resolveLocalBinding(file, localName, callLine, seen);
+      return { ...resolved, known: true };
+    }
+    const reexport = info.reexport.get(original);
+    if (reexport) {
+      const resolved = resolveExportedInfo(
+        reexport.file, reexport.original, callLine, seen);
+      return { ...resolved, known: true };
+    }
+    const namespaceFile = info.starAs.get(original);
+    if (namespaceFile) return { known: true, namespaceFile };
+    if (info.declared.has(original)) {
+      const resolved = resolveLocalBinding(file, original, callLine, seen);
+      return { ...resolved, known: true };
+    }
+    let starKnown = false;
+    for (const starFile of info.star) {
+      const resolved = resolveExportedInfo(
+        starFile, original, callLine, seen);
+      if (resolved.node || resolved.namespaceFile) return resolved;
+      if (resolved.known) starKnown = true;
+    }
+    if (starKnown) return { known: true };
+    // Direct node the export registry did not see (CommonJS
+    // assignment shapes): resolve heuristically as before.
+    const direct = pickCandidate(
+      (nodesByFileAndName.get(`${file}\u0000${original}`) ?? [])
+        .filter((node) => node.kind !== "method"), callLine);
+    return direct ? { node: direct, known: true } : { known: false };
+  };
+
+  const resolveExported = (
+    file: string, original: string, callLine?: number,
+  ): GraphNode | undefined =>
+    resolveExportedInfo(file, original, callLine).node;
+
   // Structured probe mocks for each input's named type.
+  // Declaration scanning reads script text (Vue template/style
+  // blanked, lines preserved) so masked offsets slice correctly.
   const maskedByPath = new Map(
     [...contexts.values()].map((context) => [context.file.path, context.masked]));
-  const declarations = collectTypeDeclarations(files, maskedByPath);
-  const tables = collectDrizzleTables(files, maskedByPath);
+  const scriptFiles = files.map((file) => ({
+    path: file.path, text: scriptSourceOf(file),
+  }));
+  const declarations = collectTypeDeclarations(scriptFiles, maskedByPath);
+  const tables = collectDrizzleTables(scriptFiles, maskedByPath);
+
+  // Expand defineProps<Props>() / defineProps<Props & { extra }>()
+  // into individual prop inputs, resolving the interface or type
+  // alias in the component's file or where it imports it from.
+  const expandPropsType = (
+    typeText: string, context: FileContext, seen: Set<string>,
+  ): BlockInput[] | undefined => {
+    const text = typeText.trim();
+    const union = splitTopLevel(text, "|").map((part) => part.trim());
+    if (union.length > 1) {
+      const picked = union.find(
+        (part) => part !== "null" && part !== "undefined") ?? union[0];
+      return expandPropsType(picked, context, seen);
+    }
+    const intersection = splitTopLevel(text, "&").map((part) => part.trim());
+    if (intersection.length > 1) {
+      const merged = new Map<string, BlockInput>();
+      for (const part of intersection) {
+        for (const input of expandPropsType(part, context, seen) ?? []) {
+          merged.set(input.name, input);
+        }
+      }
+      return merged.size > 0 ? [...merged.values()] : undefined;
+    }
+    if (text.startsWith("{")
+      && matchingBracket(text, 0) === text.length - 1) {
+      const inputs = splitTypeMembers(text.slice(1, -1))
+        .map(typeMemberInput)
+        .filter((input): input is BlockInput => input !== undefined);
+      return inputs.length > 0 ? inputs : undefined;
+    }
+    const bare = text.match(
+      /^([\p{L}_$][\p{L}\p{N}_$]*)(?:<([\s\S]*)>)?$/u);
+    if (!bare) return undefined;
+    const candidates = declarations.get(bare[1]) ?? [];
+    const importedFile = importsByFile.get(context.file.path)
+      ?.get(bare[1])?.file;
+    const declaration = candidates.find(
+      (candidate) => candidate.file === context.file.path)
+      ?? candidates.find((candidate) => candidate.file === importedFile)
+      ?? candidates[0];
+    if (!declaration) return undefined;
+    const key = `${declaration.file}\u0000${declaration.name}`;
+    if (seen.has(key)) return undefined;
+    seen.add(key);
+    const typeArgs = bare[2]
+      ? splitTopLevel(bare[2], ",").map((part) => part.trim()) : [];
+    const substitution = new Map<string, string>();
+    (declaration.typeParams ?? []).forEach((param, index) => {
+      if (typeArgs[index]) substitution.set(param, typeArgs[index]);
+    });
+    const substitute = (value: string): string => {
+      let result = value;
+      for (const [param, arg] of substitution) {
+        result = result.replace(new RegExp(`\\b${param}\\b`, "g"), arg);
+      }
+      return result;
+    };
+    if (declaration.aliasOf) {
+      return expandPropsType(
+        substitute(declaration.aliasOf), context, seen);
+    }
+    const merged = new Map<string, BlockInput>();
+    for (const parentName of declaration.extendsNames ?? []) {
+      for (const input of expandPropsType(parentName, context, seen) ?? []) {
+        merged.set(input.name, input);
+      }
+    }
+    for (const field of declaration.fields ?? []) {
+      merged.set(field.name, {
+        name: field.name,
+        typeText: substitute(field.typeText),
+        optional: field.optional || undefined,
+      });
+    }
+    return merged.size > 0 ? [...merged.values()] : undefined;
+  };
+  for (const context of contexts.values()) {
+    if (!context.file.path.endsWith(".vue")) continue;
+    const component = context.blocks
+      .find((block) => block.node.kind === "component");
+    if (!component) continue;
+    const typed = context.masked.match(/defineProps\s*</);
+    if (!typed || typed.index === undefined) continue;
+    const open = context.script.indexOf("<", typed.index);
+    const close = matchingBracketMasked(context.masked, open);
+    const inner = context.script.slice(open + 1, close).trim();
+    if (inner.startsWith("{")
+      && matchingBracket(inner, 0) === inner.length - 1) continue;
+    const expanded = expandPropsType(inner, context, new Set());
+    if (expanded && expanded.length > 0) {
+      component.node.inputs = expanded;
+    }
+  }
   for (const context of contexts.values()) {
     const imports = importsByFile.get(context.file.path) ?? new Map();
     for (const block of context.blocks) {
@@ -1332,16 +2233,34 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     const { file, script, masked, spans, offsets } = context;
     const imports = importsByFile.get(file.path) ?? new Map<string, ImportInfo>();
 
-    // Resolve a plain name called in this file.
+    // Resolve a plain name called in this file: local node,
+    // local class constructor (new Svc()), or imported export
+    // through aliases and barrels.
     const resolveName = (name: string, callLine?: number): GraphNode | undefined => {
       const local = pickCandidate(
         nodesByFileAndName.get(`${file.path}\u0000${name}`), callLine);
       if (local) return local;
+      const cls = context.classes.find(
+        (candidate) => candidate.bindingName === name
+          || candidate.name === name);
+      if (cls) {
+        const ctor = constructorNode(file.path, cls.ownerName, callLine);
+        if (ctor) return ctor;
+      }
       const imported = imports.get(name);
       if (imported && imported.original !== "*") {
         return resolveExported(imported.file, imported.original, callLine);
       }
       return undefined;
+    };
+
+    // True when an imported name is a known export with no single
+    // node (class without a constructor node, object, enum), so
+    // no unresolved placeholder is invented for calling it.
+    const knownImported = (name: string): boolean => {
+      const imported = imports.get(name);
+      if (!imported || imported.original === "*") return false;
+      return resolveExportedInfo(imported.file, imported.original).known;
     };
 
     // Variables bound to a Pinia store or a class instance, so
@@ -1357,10 +2276,10 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     }
     const classVars = new Map<string, { className: string; file: string }>();
     for (const assignment of masked.matchAll(
-      /(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*(?::[^=]+)?=\s*new\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*\(/gu)) {
+      /(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*(?::[^=]+)?=\s*new\s+([\p{L}_$][\p{L}\p{N}_$]*)(?:\s*\.\s*([\p{L}_$][\p{L}\p{N}_$]*))?\s*(?:<[^<>]*>)?\s*\(/gu)) {
       const classImport = imports.get(assignment[2]);
       classVars.set(assignment[1], {
-        className: assignment[2],
+        className: assignment[3] ?? assignment[2],
         file: classImport?.file ?? file.path,
       });
     }
@@ -1390,6 +2309,16 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         const node = resolveExported(rootImport.file, method, callLine);
         return node ? { node, confidence: "resolved" } : undefined;
       }
+      if (rootImport && receiver === root) {
+        // Namespace re-export: import { ns } from './index' where
+        // the barrel does export * as ns from './a'; ns.helper().
+        const info = resolveExportedInfo(
+          rootImport.file, rootImport.original, callLine);
+        if (info.namespaceFile) {
+          const node = resolveExported(info.namespaceFile, method, callLine);
+          return node ? { node, confidence: "resolved" } : undefined;
+        }
+      }
       if (storeVars.has(receiver)) {
         const node = inFile(storeVars.get(receiver) as string);
         return node ? { node, confidence: "resolved" } : undefined;
@@ -1397,9 +2326,18 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       if (classVars.has(receiver)) {
         const { className, file: classFile } = classVars.get(receiver) as
           { className: string; file: string };
+        const ownerNames = new Set<string>([
+          className,
+          imports.get(className)?.original ?? "",
+          ...(contexts.get(classFile)?.classes ?? [])
+            .filter((candidate) => candidate.bindingName === className
+              || candidate.name === className
+              || candidate.bindingName === imports.get(className)?.original)
+            .map((candidate) => candidate.ownerName),
+        ]);
         const candidates = (nodesByFileAndName.get(`${classFile}\u0000${method}`) ?? [])
-          .filter((node) => node.ownerName === className
-            || node.ownerName === imports.get(className)?.original);
+          .filter((node) => node.ownerName !== undefined
+            && ownerNames.has(node.ownerName));
         const node = pickCandidate(candidates, callLine);
         return node ? { node, confidence: "resolved" } : undefined;
       }
@@ -1437,17 +2375,21 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         localVars.add(decl[1]);
       }
 
-      // Member calls first: a.b.c(), ns.helper(), this.save()
+      // Member calls first: a.b.c(), ns.helper(), this.save(),
+      // and optional chains api?.save(), api.save?.().
       const memberPattern =
-        /(?<![\p{L}\p{N}_$])(?<!(?<!\.\.)\.)([\p{L}_$][\p{L}\p{N}_$]*|this)((?:\s*(?:\?\.)?\.\s*[\p{L}_$][\p{L}\p{N}_$]*)+)/gu;
+        /(?<![\p{L}\p{N}_$])(?<!(?<!\.\.)\.)([\p{L}_$][\p{L}\p{N}_$]*|this)((?:\s*(?:\?\.|\.)\s*[\p{L}_$][\p{L}\p{N}_$]*)+)/gu;
       let memberMatch: RegExpExecArray | null;
       while ((memberMatch = memberPattern.exec(body)) !== null) {
         const parts = [memberMatch[1],
-          ...memberMatch[2].split(".").map((part) => part.trim().replace(/^\?/, ""))
-            .filter(Boolean)];
+          ...[...memberMatch[2].matchAll(/[\p{L}_$][\p{L}\p{N}_$]*/gu)]
+            .map((part) => part[0])];
         const method = parts[parts.length - 1];
         const receiver = parts[parts.length - 2];
-        const after = skipSpace(body, memberMatch.index + memberMatch[0].length);
+        let after = skipSpace(body, memberMatch.index + memberMatch[0].length);
+        if (body.startsWith("?.", after)) {
+          after = skipSpace(body, after + 2);
+        }
         if (!isCallAt(body, after)) continue;
         if (NOT_CALLS.has(method)) continue;
         const resolved = resolveMember(
@@ -1458,8 +2400,8 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         }
       }
 
-      // Plain calls: helper(), helper<T>(), await helper()
-      const callPattern = /(?<![\p{L}\p{N}_$])([\p{L}_$][\p{L}\p{N}_$]*)(?=\s*(?:\(|<))/gu;
+      // Plain calls: helper(), helper<T>(), helper?.(), await helper()
+      const callPattern = /(?<![\p{L}\p{N}_$])([\p{L}_$][\p{L}\p{N}_$]*)(?=\s*(?:\?\.)?\s*(?:\(|<))/gu;
       let callMatch: RegExpExecArray | null;
       while ((callMatch = callPattern.exec(body)) !== null) {
         const calleeName = callMatch[1];
@@ -1471,7 +2413,10 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         const prevWord = body.slice(Math.max(0, prev - 10), prev + 1)
           .match(/(function|class|new)$/)?.[1];
         if (prevWord === "function" || prevWord === "class") continue;
-        const after = skipSpace(body, callMatch.index + calleeName.length);
+        let after = skipSpace(body, callMatch.index + calleeName.length);
+        if (body.startsWith("?.", after)) {
+          after = skipSpace(body, after + 2);
+        }
         if (!isCallAt(body, after)) continue;
         // A method definition inside an object in the body:
         // { save() { ... } } is a declaration, not a call.
@@ -1499,7 +2444,8 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
           calledIds.add(target.id);
           addWire(block.node.id, target.id, "resolved");
         } else if (imports.has(calleeName)
-          && imports.get(calleeName)?.original !== "*") {
+          && imports.get(calleeName)?.original !== "*"
+          && !knownImported(calleeName)) {
           const guessId = `unresolved#${calleeName}`;
           if (!nodeById.has(guessId)) {
             const guess: GraphNode = {
@@ -1701,6 +2647,9 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       const component = context.blocks
         .find((block) => block.node.kind === "component");
       if (template && component) {
+        // Line offsets once for every handler, not once per
+        // handler (quadratic on handler-heavy templates).
+        const fileOffsets = lineOffsetsOf(file.text);
         VUE_HANDLER_PATTERN.lastIndex = 0;
         while ((handlerMatch = VUE_HANDLER_PATTERN.exec(template.content)) !== null) {
           const expression = handlerMatch[1];
@@ -1718,7 +2667,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
           }
           if (!target) continue;
           const line = lineAtOffset(
-            lineOffsetsOf(file.text), template.startOffset + handlerMatch.index);
+            fileOffsets, template.startOffset + handlerMatch.index);
           const external = externalNode(context, line);
           addWire(external.id, target.id, "guessed");
           externalTargetIds.add(target.id);

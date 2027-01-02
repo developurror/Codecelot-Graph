@@ -233,7 +233,7 @@ test("stripTypes handles annotations the old regex left behind", () => {
     ["let a: string, b: number = 2;", "let a, b = 2;"],
     ["const x = f({ a: 1, b: 2 });", "const x = f({ a: 1, b: 2 });"],
     ["enum Dir { Up, Down = 5, Left }",
-      "const Dir = { Up: 0, Down: 5, Left: 6 };"],
+      "const Dir = { Up: 0, Down: 5, Left: 6, \"0\": \"Up\", \"5\": \"Down\", \"6\": \"Left\" };"],
   ];
   for (const [source, expected] of cases) {
     assert.equal(stripTypes(source).trim(), expected, source);
