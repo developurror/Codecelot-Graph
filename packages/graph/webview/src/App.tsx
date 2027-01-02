@@ -18,10 +18,10 @@ import {
 } from "../../../shared/src/scope";
 import { NodeCard } from "./components/NodeCard";
 import { OcelotMark } from "./components/OcelotMark";
-import { DiffPanel } from "./components/DiffPanel";
+import { SidePanel } from "./components/SidePanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { DEFAULT_SETTINGS } from "../../../shared/src/settings";
-import { ProbePanel, type MockEditorSync } from "./components/ProbePanel";
+import type { MockEditorSync } from "./components/ProbePanel";
 import { demoBudgets, demoDiff, demoIndex, demoProbeResult } from "./demo";
 import {
   GRID_SIZE, NODE_HEIGHT, NODE_WIDTH, callOrder, chainOf,
@@ -59,6 +59,9 @@ export default function App() {
   const [hideFiltered, setHideFiltered] = useState(true);
   const [gridOn, setGridOn] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedDisplayId, setSelectedDisplayId] = useState<string | null>(null);
+  // Live hits per node this session, for route/performance panels.
+  const [liveHits, setLiveHits] = useState<Record<string, number>>({});
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [hoverId, setHoverId] = useState<string | null>(null);
@@ -183,6 +186,9 @@ export default function App() {
           applyProbeResult(message.result);
           break;
         case "liveEvent":
+          setLiveHits((old) => ({
+            ...old, [message.nodeId]: (old[message.nodeId] ?? 0) + 1,
+          }));
           enqueueLit([message.nodeId], 180);
           break;
         case "liveState":
@@ -348,17 +354,20 @@ export default function App() {
 
   const selectDisplay = (display: DisplayNode) => {
     if (dragMoved.current) return; // that press was a drag, not a click
-    if (display.drill) {
-      changeScope(display.drill);
-      return;
-    }
+    // Containers and edge stubs select first so the side panel can
+    // summarize them; double-click (or Open scope) drills in.
+    setSelectedDisplayId(display.id);
     if (display.realNodeId) {
       setSelectedId(display.realNodeId);
-      if (mode === "diff") {
-        if (!isDemo) postToHost({ type: "openDiff", nodeId: display.realNodeId });
-      } else {
-        postToHost({ type: "revealNode", nodeId: display.realNodeId });
+      if (!display.edge) {
+        if (mode === "diff") {
+          if (!isDemo) postToHost({ type: "openDiff", nodeId: display.realNodeId });
+        } else {
+          postToHost({ type: "revealNode", nodeId: display.realNodeId });
+        }
       }
+    } else {
+      setSelectedId(null);
     }
   };
 
@@ -575,8 +584,30 @@ export default function App() {
   }, [zoomAt]);
 
   const selectedNode = selectedId ? nodeById.get(selectedId) : undefined;
-  const selectedDisplayId = view?.nodes.find(
-    (display) => display.realNodeId === selectedId)?.id;
+  const selectedDisplay = view?.nodes.find(
+    (display) => display.id === selectedDisplayId)
+    ?? view?.nodes.find((display) => display.realNodeId === selectedId)
+    ?? (selectedNode ? {
+      id: selectedNode.id,
+      name: selectedNode.name,
+      kind: selectedNode.kind,
+      subtitle: `${selectedNode.range.file}:${selectedNode.range.startLine}`,
+      entryPoint: selectedNode.entryPoint,
+      sideEffects: selectedNode.sideEffects,
+      confidence: selectedNode.confidence,
+      memberIds: [selectedNode.id],
+      realNodeId: selectedNode.id,
+    } satisfies DisplayNode : undefined);
+  const callsOf = (nodeId: string | undefined) => !nodeId || !index
+    ? []
+    : index.wires.filter((wire) => wire.fromId === nodeId)
+      .map((wire) => nodeById.get(wire.toId))
+      .filter((node): node is NonNullable<typeof node> => node !== undefined);
+  const callersOf = (nodeId: string | undefined) => !nodeId || !index
+    ? []
+    : index.wires.filter((wire) => wire.toId === nodeId)
+      .map((wire) => nodeById.get(wire.fromId))
+      .filter((node): node is NonNullable<typeof node> => node !== undefined);
   const firstComponent = index?.nodes.find((node) => node.kind === "component");
   const scopeButtons: { level: Scope["level"]; label: string; target: Scope | null }[] = [
     { level: "app", label: "App", target: { level: "app" } },
@@ -923,7 +954,7 @@ export default function App() {
                     budgetMillis={display.realNodeId
                       ? budgets[display.realNodeId]
                       : undefined}
-                    selected={selectedDisplayId === display.id}
+                    selected={selectedDisplay?.id === display.id}
                     highlighted={highlightedId !== null &&
                       display.memberIds.includes(highlightedId)}
                     lit={litInside}
@@ -942,29 +973,58 @@ export default function App() {
           )}
         </div>
 
-        {selectedNode && mode === "diff" && (
-          <DiffPanel
-            node={selectedNode}
+        {selectedDisplay && (
+          <SidePanel
+            display={selectedDisplay}
+            node={selectedDisplay.realNodeId
+              ? nodeById.get(selectedDisplay.realNodeId) : undefined}
+            mode={mode}
+            calls={callsOf(selectedDisplay.realNodeId)}
+            calledBy={callersOf(selectedDisplay.realNodeId)}
+            members={selectedDisplay.memberIds
+              .map((id) => nodeById.get(id))
+              .filter((node): node is NonNullable<typeof node> =>
+                node !== undefined)}
+            handlersInside={selectedNode
+              ? (index?.nodes ?? []).filter((node) =>
+                node.range.file === selectedNode.range.file
+                && (node.kind === "function" || node.kind === "method"))
+              : []}
+            liveHits={selectedDisplay.realNodeId
+              ? liveHits[selectedDisplay.realNodeId] ?? 0 : 0}
+            memberLiveHits={selectedDisplay.memberIds.reduce(
+              (sum, id) => sum + (liveHits[id] ?? 0), 0)}
+            probeResult={probeResult}
+            run={selectedDisplay.realNodeId
+              ? runById.get(selectedDisplay.realNodeId) : undefined}
+            budgetMillis={selectedDisplay.realNodeId
+              ? budgets[selectedDisplay.realNodeId] : undefined}
             diff={diffState}
-            onOpenDiff={(nodeId) => {
-              if (!isDemo) postToHost({ type: "openDiff", nodeId });
-            }}
-            onClose={() => setSelectedId(null)}
-          />
-        )}
-        {selectedNode && mode !== "diff" && (
-          <ProbePanel
-            node={selectedNode}
-            result={probeResult}
             nodeName={(nodeId) => nodeById.get(nodeId)?.name ?? nodeId}
             onRun={runProbe}
-            onSelect={(nodeId) => {
+            onSelectNode={(nodeId) => {
               const display = view?.nodes.find(
                 (candidate) => candidate.realNodeId === nodeId);
               if (display) selectDisplay(display);
-              else setSelectedId(nodeId);
+              else {
+                setSelectedId(nodeId);
+                setSelectedDisplayId(null);
+              }
             }}
-            onClose={() => setSelectedId(null)}
+            onClose={() => {
+              setSelectedId(null);
+              setSelectedDisplayId(null);
+            }}
+            onReveal={(nodeId) => {
+              if (!isDemo) postToHost({ type: "revealNode", nodeId });
+            }}
+            onOpenDiff={(nodeId) => {
+              if (!isDemo) postToHost({ type: "openDiff", nodeId });
+            }}
+            onOpenScope={(display) => {
+              if (display.drill) changeScope(display.drill);
+            }}
+            onSetBudget={setBudget}
             onOpenMockEditor={isDemo ? undefined : (nodeId, inputName, jsonText) =>
               postToHost({ type: "openMockEditor", nodeId, inputName, jsonText })}
             mockSync={mockSync}
@@ -1010,7 +1070,7 @@ export default function App() {
         {isDemo && <span className="badge" title="Preview data, not a real index">demo data</span>}
         <span className="header-spacer" />
         <span title="Click selects or opens a scope. Double-click focuses the chain. Drag a node to move it, drag the background to pan.">
-          click: open/reveal · double-click: focus chain · drag node: move · drag: pan
+          click: select/reveal · double-click: open scope/focus chain · drag node: move · drag: pan
         </span>
       </footer>
     </div>

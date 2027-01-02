@@ -940,6 +940,49 @@ export function normalizeRoutePath(raw: string): string {
   return path;
 }
 
+// Middleware and handler names in one route registration, in
+// order. callOpen is the offset of the registration's "(" in the
+// masked script; the first argument is the path and is skipped.
+// Named handlers keep their name, factory calls keep "name()",
+// inline arrows/functions read "handler (inline)".
+export function parseRouteHandlerChain(
+  masked: string, callOpen: number,
+): string[] {
+  if (masked[callOpen] !== "(") return [];
+  const close = matchingBracketMasked(masked, callOpen);
+  const args = splitTopLevel(masked.slice(callOpen + 1, close), ",");
+  const chain: string[] = [];
+  const describe = (raw: string): void => {
+    const arg = raw.trim();
+    if (!arg) return;
+    if (arg.startsWith("[") && arg.endsWith("]")) {
+      for (const inner of splitTopLevel(arg.slice(1, -1), ",")) {
+        describe(inner);
+      }
+      return;
+    }
+    const named = arg.match(
+      /^(?:async\s+)?([\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)*)$/u);
+    if (named) {
+      chain.push(named[1]);
+      return;
+    }
+    const factory = arg.match(
+      /^([\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)*)\s*\(/u);
+    if (factory && !/^(?:async|function)\b/.test(arg)) {
+      chain.push(`${factory[1]}()`);
+      return;
+    }
+    if (/=>/.test(arg) || /^(?:async\s+)?function\b/.test(arg)) {
+      chain.push("handler (inline)");
+      return;
+    }
+    chain.push("handler (expression)");
+  };
+  for (const arg of args.slice(1)) describe(arg);
+  return chain.slice(0, 12);
+}
+
 // Path with parameter names erased: /users/:id and /users/:userId
 // share a key, so they match as a guess rather than not at all.
 function routeKey(path: string): string {
@@ -1020,15 +1063,20 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
   }
   const routes: RouteNode[] = [];
   const routeIds = new Set<string>();
-  const addRoute = (context: FileContext, method: string, rawPath: string, at: number) => {
+  const addRoute = (
+    context: FileContext, method: string, rawPath: string, at: number,
+    callOpen: number,
+  ) => {
     const path = normalizeRoutePath(rawPath);
     const name = `${method} ${path}`;
     const line = lineAtOffset(context.offsets, at);
+    const handlerChain = parseRouteHandlerChain(context.masked, callOpen);
     const node: GraphNode = {
       id: `${context.file.path}#route:${name}`, name, kind: "route",
       range: { file: context.file.path, startLine: line, endLine: line },
       entryPoint: true, inputs: [], sideEffects: ["network"],
       confidence: "resolved",
+      handlerChain: handlerChain.length ? handlerChain : undefined,
     };
     if (routeIds.has(node.id)) return;
     routeIds.add(node.id);
@@ -1040,12 +1088,16 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     ROUTE_PATTERN.lastIndex = 0;
     while ((routeMatch = ROUTE_PATTERN.exec(context.script)) !== null) {
       if (insideSpans(context.spans, routeMatch.index)) continue;
-      addRoute(context, routeMatch[1].toUpperCase(), routeMatch[2], routeMatch.index);
+      addRoute(context, routeMatch[1].toUpperCase(), routeMatch[2],
+        routeMatch.index,
+        context.masked.indexOf("(", routeMatch.index));
     }
     ROUTE_CHAIN_PATTERN.lastIndex = 0;
     while ((routeMatch = ROUTE_CHAIN_PATTERN.exec(context.script)) !== null) {
       if (insideSpans(context.spans, routeMatch.index)) continue;
-      addRoute(context, routeMatch[2].toUpperCase(), routeMatch[1], routeMatch.index);
+      addRoute(context, routeMatch[2].toUpperCase(), routeMatch[1],
+        routeMatch.index,
+        routeMatch.index + routeMatch[0].length - 1);
     }
   }
 
@@ -1515,36 +1567,40 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
       }
     }
 
-    // Route -> handler function named in the registration.
-    let routeMatch: RegExpExecArray | null;
-    ROUTE_PATTERN.lastIndex = 0;
-    while ((routeMatch = ROUTE_PATTERN.exec(script)) !== null) {
-      if (insideSpans(spans, routeMatch.index)) continue;
-      const name = `${routeMatch[1].toUpperCase()} ${normalizeRoutePath(routeMatch[2])}`;
-      const routeNode = routeNodeByFileAndName.get(`${file.path}\u0000${name}`);
-      if (!routeNode) continue;
-      const rest = script.slice(
-        routeMatch.index + routeMatch[0].length,
-        routeMatch.index + routeMatch[0].length + 200);
-      const handlerName = rest.match(
-        /^\s*,\s*(?:async\s*)?([\p{L}_$][\p{L}\p{N}_$]*)\s*[,)]/u)?.[1]
-        ?? rest.match(/^\s*,\s*(?:async\s*)?([\p{L}_$][\p{L}\p{N}_$]*)\.([\p{L}_$][\p{L}\p{N}_$]*)\s*[,)]/u)
-          ?.slice(1).join(".");
-      if (!handlerName || ["req", "res", "next"].includes(handlerName)) continue;
-      let handler: GraphNode | undefined;
-      if (handlerName.includes(".")) {
-        const [root, method] = handlerName.split(".");
-        const rootImport = imports.get(root);
-        if (rootImport) {
-          handler = pickCandidate(
-            nodesByFileAndName.get(`${rootImport.file}\u0000${method}`));
+    // Route -> every named middleware/handler in the registration.
+    for (const pattern of [ROUTE_PATTERN, ROUTE_CHAIN_PATTERN]) {
+      let routeMatch: RegExpExecArray | null;
+      pattern.lastIndex = 0;
+      while ((routeMatch = pattern.exec(script)) !== null) {
+        if (insideSpans(spans, routeMatch.index)) continue;
+        const chained = pattern === ROUTE_CHAIN_PATTERN;
+        const method = (chained ? routeMatch[2] : routeMatch[1]).toUpperCase();
+        const rawPath = chained ? routeMatch[1] : routeMatch[2];
+        const name = `${method} ${normalizeRoutePath(rawPath)}`;
+        const routeNode = routeNodeByFileAndName.get(`${file.path}\u0000${name}`);
+        if (!routeNode) continue;
+        for (const entry of routeNode.handlerChain ?? []) {
+          const handlerName = entry.replace(/\(\)$/, "");
+          if (handlerName.startsWith("handler (")
+            || ["req", "res", "next"].includes(handlerName)) continue;
+          let handler: GraphNode | undefined;
+          if (handlerName.includes(".")) {
+            const [root, member] = handlerName.split(".");
+            const rootImport = imports.get(root);
+            if (rootImport) {
+              handler = pickCandidate(
+                nodesByFileAndName.get(`${rootImport.file}\u0000${member}`));
+            }
+          } else {
+            handler = resolveName(
+              handlerName, lineAtOffset(offsets, routeMatch.index));
+          }
+          if (handler
+            && (handler.kind === "function" || handler.kind === "method")) {
+            calledIds.add(handler.id);
+            addWire(routeNode.id, handler.id, "resolved");
+          }
         }
-      } else {
-        handler = resolveName(handlerName, lineAtOffset(offsets, routeMatch.index));
-      }
-      if (handler && (handler.kind === "function" || handler.kind === "method")) {
-        calledIds.add(handler.id);
-        addWire(routeNode.id, handler.id, "resolved");
       }
     }
 

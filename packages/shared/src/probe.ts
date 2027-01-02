@@ -1371,16 +1371,25 @@ async function runProbeInner(
   const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
   const entry = index.nodes.find((node) => node.id === entryNodeId);
   if (!entry) return { entryNodeId, results: [], errorText: "Entry node not found in index." };
-  if (entry.kind === "component" || entry.kind === "store" || entry.kind === "route") {
-    const hint = entry.kind === "route"
-      ? "Probe the handler function it routes to instead."
-      : `Probe one of the functions inside ${entry.range.file} instead.`;
+  if (entry.kind === "component" || entry.kind === "store") {
+    const hint = `Probe one of the functions inside ${entry.range.file} instead.`;
     return { entryNodeId, results: [], errorText:
       `${entry.name} is a ${entry.kind} node, structure rather than a runnable chain. ${hint}` };
   }
 
   const entryNode = entry;
   const results = new Map<string, NodeRunResult>();
+  // Per-call durations (capped) for an honest p95, not just totals.
+  const durationSamples = new Map<string, number[]>();
+  const resultsList = (): NodeRunResult[] => [...results.values()].map(
+    (entry) => {
+      const samples = durationSamples.get(entry.nodeId);
+      if (!samples?.length) return entry;
+      const sorted = [...samples].sort((a, b) => a - b);
+      const at = Math.min(sorted.length - 1,
+        Math.ceil(sorted.length * 0.95) - 1);
+      return { ...entry, selfP95Millis: sorted[Math.max(0, at)] };
+    });
   // Node lookup by file and name; duplicate names keep the first,
   // matching what registration can see from a bare binding name.
   const nodeByFileAndName = new Map<string, GraphIndex["nodes"][number]>();
@@ -1490,14 +1499,21 @@ async function runProbeInner(
       };
       existing.callCount++;
       results.set(nodeId, existing);
+      const recordDuration = () => {
+        const millis = performance.now() - started;
+        existing.selfMillis += millis;
+        const samples = durationSamples.get(nodeId) ?? [];
+        if (samples.length < 200) samples.push(millis);
+        durationSamples.set(nodeId, samples);
+      };
       const recordOk = (value: unknown) => {
-        existing.selfMillis += performance.now() - started;
+        recordDuration();
         existing.status = "ok";
         existing.valueText = valueText(value);
         return value;
       };
       const recordError = (error: unknown) => {
-        existing.selfMillis += performance.now() - started;
+        recordDuration();
         existing.status = "error";
         existing.errorText = errorText(error);
         throw error;
@@ -1541,6 +1557,67 @@ async function runProbeInner(
         .some((suffix) => candidate === suffix || candidate.endsWith(`/${suffix}`)));
   }
 
+  // Route registrations captured while modules load, so a route
+  // node can be probed with a mock req/res. Express-shaped apps
+  // and routers record here; other frameworks keep the inert stub
+  // and the route probe says so plainly.
+  interface RegisteredRoute {
+    method: string;
+    path: string;
+    handlers: Array<(...args: unknown[]) => unknown>;
+    file: string;
+  }
+  const registeredRoutes: RegisteredRoute[] = [];
+  const makeRouterRecorder = (file: string) => {
+    const router: Record<string, unknown> = {};
+    for (const method of ["get", "post", "put", "patch", "delete", "all"]) {
+      router[method] = (path: unknown, ...handlers: unknown[]) => {
+        if (typeof path === "string") {
+          registeredRoutes.push({
+            method: method.toUpperCase(), path,
+            handlers: handlers.flat(Infinity).filter(
+              (handler): handler is RegisteredRoute["handlers"][number] =>
+                typeof handler === "function"),
+            file,
+          });
+        }
+        return router;
+      };
+    }
+    router.route = (path: unknown) => {
+      const chained: Record<string, unknown> = {};
+      for (const method of ["get", "post", "put", "patch", "delete", "all"]) {
+        chained[method] = (...handlers: unknown[]) => {
+          (router[method] as (...args: unknown[]) => unknown)(
+            path, ...handlers);
+          return chained;
+        };
+      }
+      return chained;
+    };
+    router.use = () => router;
+    return router;
+  };
+  const makeExpressStub = (file: string) => {
+    const app = makeRouterRecorder(file) as Record<string, unknown> & {
+      (...args: unknown[]): unknown;
+    };
+    const express = Object.assign(
+      () => app,
+      app,
+      {
+        Router: () => makeRouterRecorder(file),
+        json: () => (_req: unknown, _res: unknown, next: () => void) => next(),
+        urlencoded: () =>
+          (_req: unknown, _res: unknown, next: () => void) => next(),
+        static: () => (_req: unknown, _res: unknown, next: () => void) => next(),
+        default: undefined as unknown,
+      },
+    );
+    express.default = express;
+    return express as unknown as Record<string, unknown>;
+  };
+
   // Resolve an import: relative files load, everything else is a stub.
   function requireFrom(source: string, fromPath: string): Record<string, unknown> {
     if (source.startsWith("@/")) {
@@ -1557,6 +1634,7 @@ async function runProbeInner(
         return moduleCache.get(target)?.exports ?? {};
       }
     }
+    if (source === "express") return makeExpressStub(fromPath);
     stubbedImports.push(source);
     if (source === "react" || source === "react/jsx-runtime"
       || source === "react-dom" || source === "react-dom/client") {
@@ -1739,6 +1817,144 @@ async function runProbeInner(
     const entryModule = await withTimeout(
       loadModule(entry.range.file, new Set()),
       `loading ${entry.range.file}`);
+    if (entry.kind === "route") {
+      // Probe the registered handler chain with a mock req/res.
+      const [method, ...pathParts] = entry.name.split(" ");
+      const routePath = pathParts.join(" ") || "/";
+      const registered = registeredRoutes.find((route) =>
+        route.file === entry.range.file
+        && (route.method === method || route.method === "ALL")
+        && route.path === routePath)
+        ?? registeredRoutes.find((route) =>
+          (route.method === method || route.method === "ALL")
+          && (route.path === routePath
+            || routePath.endsWith(route.path)));
+      if (!registered || registered.handlers.length === 0) {
+        return { entryNodeId, results: resultsList(),
+          errorText: `No runnable handler was captured for ${entry.name} ` +
+            `while loading ${entry.range.file}. Route probe captures ` +
+            "Express-style router/app registrations; other frameworks " +
+            "or dynamically built routes cannot be probed this way yet. " +
+            "Probe a named handler function instead." };
+      }
+      const parseMockObject = (name: string): Record<string, unknown> => {
+        const raw = Object.prototype.hasOwnProperty.call(rawInputs, name)
+          ? rawInputs[name] : undefined;
+        if (!raw || raw.trim() === "") return {};
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error(`${name} mock must be a JSON object`);
+        }
+        return parsed as Record<string, unknown>;
+      };
+      let mockParams: Record<string, unknown>;
+      let mockQuery: Record<string, unknown>;
+      let mockBody: Record<string, unknown>;
+      let mockHeaders: Record<string, unknown>;
+      try {
+        mockParams = parseMockObject("params");
+        mockQuery = parseMockObject("query");
+        mockBody = parseMockObject("body");
+        mockHeaders = parseMockObject("headers");
+      } catch (error) {
+        return { entryNodeId, results: resultsList(),
+          errorText: `Mock request is not valid: ${errorText(error)}` };
+      }
+      for (const segment of routePath.split("/")) {
+        if (segment.startsWith(":") && !(segment.slice(1) in mockParams)) {
+          mockParams[segment.slice(1)] = "1";
+        }
+      }
+      const req: Record<string, unknown> = {
+        method, path: routePath, url: routePath, originalUrl: routePath,
+        params: mockParams, query: mockQuery, body: mockBody,
+        headers: mockHeaders, cookies: {}, session: {},
+        get: (name: string) => mockHeaders[name.toLowerCase()],
+        header: (name: string) => mockHeaders[name.toLowerCase()],
+      };
+      const captured: {
+        status: number; body: unknown; ended: boolean;
+        headers: Record<string, unknown>;
+      } = { status: 200, body: undefined, ended: false, headers: {} };
+      const res: Record<string, unknown> = {};
+      const chainable = (fn: (...args: unknown[]) => void) =>
+        (...args: unknown[]) => { fn(...args); return res; };
+      res.status = chainable((code: unknown) => {
+        captured.status = typeof code === "number" ? code : 200;
+      });
+      res.json = chainable((body: unknown) => {
+        captured.body = body; captured.ended = true;
+      });
+      res.send = chainable((body: unknown) => {
+        captured.body = body; captured.ended = true;
+      });
+      res.end = chainable((body?: unknown) => {
+        if (body !== undefined) captured.body = body;
+        captured.ended = true;
+      });
+      res.redirect = chainable((...args: unknown[]) => {
+        captured.status = typeof args[0] === "number" ? args[0] : 302;
+        captured.body = { redirect: args[args.length - 1] };
+        captured.ended = true;
+      });
+      res.set = chainable((name: unknown, value: unknown) => {
+        captured.headers[String(name)] = value;
+      });
+      res.setHeader = res.set;
+      res.cookie = chainable(() => {});
+      res.clearCookie = chainable(() => {});
+      // Run middleware then handler; next() advances, next(err)
+      // and throws stop the chain like Express error handling
+      // would surface them.
+      const started = performance.now();
+      let chainError: unknown;
+      const runChain = async (): Promise<void> => {
+        for (const handler of registered.handlers) {
+          if (captured.ended) break;
+          let nextCalled = false;
+          let nextError: unknown;
+          const next = (error?: unknown) => {
+            nextCalled = true;
+            if (error) nextError = error;
+          };
+          await handler(req, res, next);
+          if (nextError) throw nextError;
+          if (!nextCalled && !captured.ended) break;
+        }
+      };
+      sandbox.__routeCall = { run: runChain };
+      try {
+        const routeScript = new vm.Script("__routeCall.run()",
+          { filename: entry.range.file });
+        const pending = routeScript.runInContext(
+          context, { timeout: timeoutMs }) as Promise<void>;
+        await withTimeout(Promise.resolve(pending),
+          `running ${entry.name}`);
+      } catch (error) {
+        chainError = error;
+      }
+      const millis = performance.now() - started;
+      const note = stubbedImports.length
+        ? ` Stubbed imports: ${[...new Set(stubbedImports)].join(", ")}.`
+        : "";
+      if (chainError) {
+        results.set(entry.id, {
+          nodeId: entry.id, status: "error", callCount: 1,
+          selfMillis: millis, errorText: errorText(chainError),
+        });
+        return { entryNodeId, results: resultsList(),
+          errorText: errorText(chainError) + note };
+      }
+      const summary = captured.ended
+        ? `${captured.status} ${valueText(captured.body)}`
+        : "handler finished without sending a response";
+      results.set(entry.id, {
+        nodeId: entry.id, status: "ok", callCount: 1,
+        selfMillis: millis, valueText: summary,
+      });
+      return { entryNodeId, results: resultsList(),
+        returnText: summary + note };
+    }
     // Entry function: a direct export, a class method (static, or
     // instance on a freshly constructed object), a method on an
     // exported object, or a private binding published for us.
@@ -1774,7 +1990,7 @@ async function runProbeInner(
     const isPrivateMethod = entry.kind === "method"
       && entryLineText.includes(`#${entry.name}`);
     if (isPrivateMethod) {
-      return { entryNodeId, results: [...results.values()],
+      return { entryNodeId, results: resultsList(),
         errorText: `${entry.name} is a #private method of ` +
           `${entry.ownerName ?? "its class"}; #private members cannot ` +
           "be called from outside the class. Probe a public method " +
@@ -1830,7 +2046,7 @@ async function runProbeInner(
           try {
             instance = new cls(...ctorArgs);
           } catch (error) {
-            return { entryNodeId, results: [...results.values()],
+            return { entryNodeId, results: resultsList(),
               errorText: `Could not construct ${entry.ownerName} with ` +
                 `mocked constructor arguments` +
                 `${mockedNames.length ? ` (${mockedNames.join(", ")})` : ""}: ` +
@@ -1882,7 +2098,7 @@ async function runProbeInner(
         ? " The class or object holding it could not be loaded; " +
           "export it, or probe a function that creates it."
         : "";
-      return { entryNodeId, results: [...results.values()],
+      return { entryNodeId, results: resultsList(),
         errorText: `Could not load ${entry.name} from ${entry.range.file} in the probe sandbox.${hint}` };
     }
     // Empty form fields omit the argument, so defaults and
@@ -1926,7 +2142,7 @@ async function runProbeInner(
       : "");
     return {
       entryNodeId,
-      results: [...results.values()],
+      results: resultsList(),
       returnText: valueText(returned) + note,
     };
   } catch (error) {
@@ -1935,7 +2151,7 @@ async function runProbeInner(
       : "");
     return {
       entryNodeId,
-      results: [...results.values()],
+      results: resultsList(),
       errorText: errorText(error) + note,
     };
   } finally {

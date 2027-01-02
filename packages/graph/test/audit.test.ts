@@ -355,8 +355,10 @@ test("probe handles cycles, globals, defaults, enums, require", async () => {
   }]);
   const route = routeIndex.nodes.find((node) => node.kind === "route");
   assert.ok(route);
+  // No files loaded, so no handler was captured: honest error,
+  // not a dead refusal (route probe runs Express-style chains).
   const refused = await runProbe([], routeIndex, route.id, {});
-  assert.match(refused.errorText ?? "", /route node/);
+  assert.match(refused.errorText ?? "", /No runnable handler was captured/);
 });
 
 // O. Mock: generic substitution, Pick/Omit/Record, Map/Set revival,
