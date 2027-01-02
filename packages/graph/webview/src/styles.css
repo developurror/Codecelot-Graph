@@ -1664,3 +1664,116 @@ textarea:focus,
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Tab and section colours, standalone style: each tab's icon and
+   title carry its colour at reduced strength, hover brings it to
+   full, and the active tab fills with the colour (dark text). */
+.mode-button {
+  color: var(--tabColor, var(--vscode-descriptionForeground, #9d9d9d));
+  opacity: 0.78;
+}
+
+.mode-button:hover {
+  color: var(--tabColor, var(--vscode-editor-foreground, #cccccc));
+  background: color-mix(in srgb, var(--tabColor, var(--cc-accent)) 14%, transparent);
+  opacity: 1;
+}
+
+.mode-button-active {
+  background: var(--tabColor, var(--cc-accent));
+  border-color: var(--tabColor, var(--cc-accent));
+  color: #101216;
+  font-weight: 600;
+  opacity: 1;
+}
+
+.mode-button-active:hover {
+  color: #101216;
+  background: color-mix(in srgb, var(--tabColor, var(--cc-accent)) 88%, #ffffff);
+}
+
+/* Settings sections: heading and icon in the section colour with a
+   matching left bar, like the standalone panel headings. */
+.settings-heading {
+  padding-left: 10px;
+  box-shadow: inset 3px 0 0 var(--sectionColor, var(--cc-accent));
+  color: var(--sectionColor, var(--cc-accent));
+}
+
+.settings-heading-graph {
+  --sectionColor: #8b7cf6;
+}
+
+.settings-heading-live {
+  --sectionColor: #57c98a;
+}
+
+.settings-heading-probe {
+  --sectionColor: #d657c8;
+}
+
+/* Header row alignment: title, tabs, and Start live / Stop share one
+   height and baseline. Icon+text buttons are inline-flex so the
+   codicon centres on the text instead of sitting on its baseline. */
+.header {
+  align-items: center;
+  min-height: 46px;
+}
+
+.mode-buttons {
+  align-items: center;
+}
+
+.mode-button,
+.live-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  line-height: 1;
+  vertical-align: middle;
+}
+
+.mode-button .codicon,
+.live-button .codicon {
+  display: inline-flex;
+  align-items: center;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.live-button-stop {
+  margin-left: 0;
+}
+
+.header-title {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+}
+
+/* Same tidy for the toolbar and scope rows. */
+.toolbar-button,
+.breadcrumb,
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  line-height: 1;
+}
+
+.toolbar-button .codicon,
+.icon-button .codicon {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+}
+
+.scope-buttons .toolbar-button {
+  min-height: 26px;
+  padding: 0 12px;
+}

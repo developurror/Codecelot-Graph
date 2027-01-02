@@ -66,7 +66,7 @@ export function SettingsPanel({ settings, onUpdate }: Props) {
 
   return (
     <div className="settings-panel">
-      <h2 className="settings-heading">
+      <h2 className="settings-heading settings-heading-graph">
         <span className="codicon codicon-symbol-misc" aria-hidden="true" /> Graph
       </h2>
       <Row label="Dotted grid" description="Snap nodes to the grid while dragging">
@@ -87,7 +87,7 @@ export function SettingsPanel({ settings, onUpdate }: Props) {
         />
       </Row>
 
-      <h2 className="settings-heading">
+      <h2 className="settings-heading settings-heading-live">
         <span className="codicon codicon-debug-start" aria-hidden="true" /> Live run
       </h2>
       <Row
@@ -121,7 +121,7 @@ export function SettingsPanel({ settings, onUpdate }: Props) {
         {text("liveAttachUrl", "http://127.0.0.1:9229")}
       </Row>
 
-      <h2 className="settings-heading">
+      <h2 className="settings-heading settings-heading-probe">
         <span className="codicon codicon-beaker" aria-hidden="true" /> Probe
       </h2>
       <Row label="Timeout" description="Worker deadline per probe, in seconds">

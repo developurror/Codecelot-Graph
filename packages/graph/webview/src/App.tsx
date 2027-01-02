@@ -29,11 +29,13 @@ import {
 } from "./layout";
 import { getVsCodeApi, postToHost } from "./vscode";
 
-const MODES: { id: GraphMode; label: string; icon: string }[] = [
-  { id: "edition", label: "Edition", icon: "codicon-edit" },
-  { id: "debug", label: "Debug", icon: "codicon-debug-alt" },
-  { id: "performance", label: "Performance", icon: "codicon-pulse" },
-  { id: "diff", label: "Diff", icon: "codicon-diff" },
+// One colour per tab, from the standalone Codecelot tab palette:
+// icon and title carry it, the active tab fills with it.
+const MODES: { id: GraphMode; label: string; icon: string; color: string }[] = [
+  { id: "edition", label: "Edition", icon: "codicon-edit", color: "#82b4e0" },
+  { id: "debug", label: "Debug", icon: "codicon-debug-alt", color: "#e06c6c" },
+  { id: "performance", label: "Performance", icon: "codicon-pulse", color: "#e0a83e" },
+  { id: "diff", label: "Diff", icon: "codicon-diff", color: "#8b7cf6" },
 ];
 
 const MIN_ZOOM = 0.15;
@@ -579,6 +581,7 @@ export default function App() {
               className={!settingsOpen && mode === entry.id
                 ? "mode-button mode-button-active" : "mode-button"}
               title={`${entry.label} mode`}
+              style={{ "--tabColor": entry.color } as React.CSSProperties}
               onClick={() => { setSettingsOpen(false); changeMode(entry.id); }}
             >
               <span className={`codicon ${entry.icon}`} aria-hidden="true" /> {entry.label}
@@ -588,6 +591,7 @@ export default function App() {
             className={settingsOpen
               ? "mode-button mode-button-active" : "mode-button"}
             title="Settings"
+            style={{ "--tabColor": "#f2a65a" } as React.CSSProperties}
             aria-pressed={settingsOpen}
             onClick={() => setSettingsOpen((open) => !open)}
           >
