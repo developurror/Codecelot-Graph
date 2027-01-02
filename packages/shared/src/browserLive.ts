@@ -869,3 +869,20 @@ export function firefoxLaunchFailureGuidance(options: {
     "and no other process holds port 6000. Armed breakpoints " +
     "were removed; the backend side is unaffected.";
 }
+
+// Real home directory for Firefox profile paths. When VS Code
+// itself runs as a snap/flatpak, the extension host HOME is
+// rewritten into that app's data folder
+// (~/snap/code/common, ~/.var/app/com.visualstudio.code), so
+// ~/snap/firefox/common/... built from it lands in a place
+// Firefox never sees -- mkdir "succeeds" in the wrong tree or
+// fails silently, and Firefox falls back to its default
+// profile. Strip the confinement suffix back to the real home.
+export function resolveRealHomeDir(homeDir: string): string {
+  const home = homeDir.replace(/\/+$/, "");
+  const snap = /^(.+?)\/snap\/[^/]+\/common$/.exec(home);
+  if (snap) return snap[1];
+  const flatpak = /^(.+?)\/\.var\/app\/[^/]+(?:\/.*)?$/.exec(home);
+  if (flatpak && home.includes("/.var/app/")) return flatpak[1];
+  return home;
+}

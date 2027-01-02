@@ -44,6 +44,7 @@ import {
   classifyFirefoxLock, firefoxTmpDir,
   parseFirefoxProfilePath, parseParentLockPid,
   pickFirefoxExecutable, resolveFirefoxProfileDir,
+  resolveRealHomeDir,
   shouldAutoContinue, userActionNodesFor,
   type FirefoxInstallKind,
   type FrontendPreflight, type WebRootCandidate,
@@ -90,7 +91,7 @@ function safeRealpath(candidate: string): string | undefined {
 
 // Seed debugger prefs into a dev profile without clobbering
 // changes made inside it: append only the missing lines.
-function seedFirefoxDevPrefs(profileDir: string): void {
+function seedFirefoxDevPrefs(profileDir: string): string | undefined {
   try {
     mkdirSync(profileDir, { recursive: true });
     const prefsPath = path.join(profileDir, "prefs.js");
@@ -103,7 +104,16 @@ function seedFirefoxDevPrefs(profileDir: string): void {
     else if (missing.length) {
       appendFileSync(prefsPath, missing.join("\n") + "\n");
     }
-  } catch { /* launch guidance covers a profile failure */ }
+    // Verify: a profile Firefox cannot see is worse than a
+    // loud failure -- it silently falls back to the locked
+    // default profile ("already running" dialog).
+    if (!existsSync(prefsPath)) {
+      return `profile prefs not created at ${prefsPath}`;
+    }
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }
 
 function firefoxLockState(profileDir: string) {
@@ -1127,7 +1137,7 @@ async function startLiveChosen(
           const kind = detectedFirefox?.kind;
           if (kind === "snap" || kind === "flatpak") {
             const iniPath = firefoxProfilesIniPath({
-              kind, homeDir: homedir(),
+              kind, homeDir: resolveRealHomeDir(homedir()),
             });
             const readProfileDir = (): string | undefined => {
               try {
@@ -1159,7 +1169,7 @@ async function startLiveChosen(
             profileDir = firefoxDevProfileDir({
               kind,
               globalStorageDir: context.globalStorageUri.fsPath,
-              homeDir: homedir(),
+              homeDir: resolveRealHomeDir(homedir()),
             });
           }
           if (profileDir) {
@@ -1172,14 +1182,25 @@ async function startLiveChosen(
               const legacyDir = firefoxDevProfileDir({
                 kind,
                 globalStorageDir: context.globalStorageUri.fsPath,
-                homeDir: homedir(),
+                homeDir: resolveRealHomeDir(homedir()),
               });
               if (legacyDir !== profileDir) {
                 await repairFirefoxDevProfile(legacyDir);
                 if (cb.isCancelled()) return;
               }
             }
-            seedFirefoxDevPrefs(profileDir);
+            const seedError = seedFirefoxDevPrefs(profileDir);
+            if (seedError) {
+              cb.onState(false,
+                "Live browser attach: could not prepare the " +
+                `Firefox dev profile at ${profileDir}: ` +
+                `${seedError}. Check that folder is writable ` +
+                "(snap Firefox profiles live under " +
+                "~/snap/firefox/common/.mozilla/firefox/), " +
+                "then Start live again. Nothing was armed; " +
+                "the backend side is unaffected.");
+              return;
+            }
           }
         }
         const launch = buildBrowserAutoLaunchCommand({
@@ -1297,7 +1318,7 @@ async function startLiveChosen(
       firefoxTmp = firefoxTmpDir({
         kind: detected?.kind,
         globalStorageDir: context.globalStorageUri.fsPath,
-        homeDir: homedir(),
+        homeDir: resolveRealHomeDir(homedir()),
       });
       try {
         mkdirSync(firefoxTmp, { recursive: true });
