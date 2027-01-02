@@ -32,6 +32,8 @@ export interface BrowserDebugConfig {
   pauseForSourceMap?: boolean;
   runtimeExecutable?: string;
   firefoxExecutable?: string;
+  // Firefox adapter: directory for its temporary profile.
+  tmpDir?: string;
   // Firefox adapter (Debugger for Firefox) fields.
   reAttach?: boolean;
   pathMappings?: { url: string; path: string }[];
@@ -52,6 +54,7 @@ export function buildBrowserDebugConfig(options: {
   debugType?: string;
   kind?: BrowserKind;
   executable?: string;
+  tmpDir?: string;
 }): BrowserDebugConfig {
   const kind = options.kind ?? "chrome";
   const executable = options.executable?.trim() || undefined;
@@ -71,6 +74,7 @@ export function buildBrowserDebugConfig(options: {
       ...base, type: "firefox", sourceMaps: true, reAttach: true,
       pathMappings: firefoxPathMappings(base.url, options.webRoot),
       ...(executable ? { firefoxExecutable: executable } : {}),
+      ...(options.tmpDir ? { tmpDir: options.tmpDir } : {}),
     };
   }
   const override = options.debugType?.trim();
@@ -362,4 +366,107 @@ export function assessSourceMaps(
       "and few or no client nodes will light. Fix: " +
       SOURCE_MAP_FIX + ". Starting anyway.",
   };
+}
+
+// --- Firefox launch on Linux ----------------------------------
+// The Debugger for Firefox adapter launches Firefox with a
+// temporary profile and connects to its debugger server on
+// port 6000. Ubuntu's snap Firefox is confined: it cannot use
+// a profile under /tmp or a hidden home directory (~/.config,
+// ~/.cache), so the debugger server never starts and VS Code
+// shows "connect ECONNREFUSED 127.0.0.1:6000". A non-hidden
+// folder directly under $HOME works with the snap.
+
+export type FirefoxInstallKind = "native" | "snap" | "flatpak";
+
+export interface FirefoxCandidate {
+  path: string;
+  exists: boolean;
+  // Resolved symlink target, when the host could read it.
+  realPath?: string;
+}
+
+export function classifyFirefoxExecutable(
+  candidate: FirefoxCandidate,
+): FirefoxInstallKind {
+  const target = candidate.realPath ?? candidate.path;
+  if (target.startsWith("/snap/") || candidate.path.startsWith("/snap/")
+    || target.includes("/snap/firefox/")) return "snap";
+  if (target.includes("flatpak") || candidate.path.includes("flatpak")) {
+    return "flatpak";
+  }
+  return "native";
+}
+
+// Preference order: a native install beats snap/flatpak (no
+// confinement surprises), snap beats flatpak. The Ubuntu
+// /usr/bin/firefox shim resolves into the snap, so classify by
+// real path, not by the shim's own location.
+export function pickFirefoxExecutable(
+  candidates: FirefoxCandidate[],
+): { path: string; kind: FirefoxInstallKind } | undefined {
+  const rank: Record<FirefoxInstallKind, number> = {
+    native: 0, snap: 1, flatpak: 2,
+  };
+  const found = candidates.filter((c) => c.exists)
+    .map((c) => ({ path: c.path, kind: classifyFirefoxExecutable(c) }))
+    .sort((a, b) => rank[a.kind] - rank[b.kind]);
+  return found[0];
+}
+
+export const FIREFOX_EXECUTABLE_CANDIDATES = [
+  "/usr/bin/firefox",
+  "/usr/lib/firefox/firefox",
+  "/opt/firefox/firefox",
+  "/snap/bin/firefox",
+  "/var/lib/flatpak/exports/bin/org.mozilla.firefox",
+];
+
+// Where the adapter may put its temporary profile. Native
+// installs use extension global storage; snap/flatpak need a
+// non-hidden folder under $HOME or confinement blocks the
+// profile and port 6000 never opens.
+export function firefoxTmpDir(options: {
+  kind: FirefoxInstallKind | undefined;
+  globalStorageDir: string;
+  homeDir: string;
+}): string {
+  const home = options.homeDir.replace(/\/+$/, "");
+  if (options.kind === "snap") {
+    // The snap's own common folder: always inside its
+    // confinement, unlike /tmp or hidden home folders.
+    return `${home}/snap/firefox/common/codecelot-graph-firefox`;
+  }
+  if (options.kind === "flatpak") {
+    return `${home}/codecelot-graph-firefox`;
+  }
+  return `${options.globalStorageDir.replace(/\/+$/, "")}` +
+    "/firefox-profile";
+}
+
+export function firefoxLaunchFailureGuidance(options: {
+  executable?: string;
+  kind?: FirefoxInstallKind;
+}): string {
+  const snapNote = options.kind === "snap"
+    ? " The detected Firefox is the Ubuntu snap build" +
+      (options.executable ? ` (${options.executable})` : "") +
+      ": snap confinement can stop its debugger server " +
+      "(port 6000) from starting when the temporary profile " +
+      "sits somewhere the snap cannot read. We already point " +
+      "the profile inside the snap's own folder " +
+      "(~/snap/firefox/common); if it still fails, " +
+      "install the non-snap " +
+      "Firefox build (Mozilla apt repository / tarball) and " +
+      "set Frontend browser executable to its path."
+    : " If Firefox is the Ubuntu snap build, its confinement " +
+      "can stop the debugger server (port 6000) from " +
+      "starting; a non-snap Firefox build avoids that.";
+  return "Live browser: the Firefox debug session ended before " +
+    "connecting (VS Code may show connect ECONNREFUSED " +
+    "127.0.0.1:6000, the Firefox debugger port)." + snapNote +
+    " Also check: Debugger for Firefox extension enabled, " +
+    "Frontend browser executable points at a real Firefox, " +
+    "and no other process holds port 6000. Armed breakpoints " +
+    "were removed; the backend side is unaffected.";
 }
