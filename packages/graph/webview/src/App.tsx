@@ -85,6 +85,12 @@ export default function App() {
   }, [toast]);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
+  // Mirrors for the native wheel listener, which lives outside
+  // React renders and must never read stale pan/zoom.
+  const panRef = useRef(pan);
+  const zoomRef = useRef(zoom);
+  useEffect(() => { panRef.current = pan; }, [pan]);
+  useEffect(() => { zoomRef.current = zoom; }, [zoom]);
   const [litId, setLitId] = useState<string | null>(null);
   const [mockSync, setMockSync] = useState<MockEditorSync | null>(null);
   const mockSyncSeq = useRef(0);
@@ -401,8 +407,31 @@ export default function App() {
     postToHost({ type: "setBudget", nodeId, budgetMillis });
   };
 
-  const changeZoom = (factor: number) =>
-    setZoom((current) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current * factor)));
+  // Zoom keeping the world point under the anchor fixed on screen:
+  // wheel passes the cursor, buttons pass the viewport centre.
+  const zoomAt = useCallback((factor: number, anchorX: number, anchorY: number) => {
+    const currentZoom = zoomRef.current;
+    const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, currentZoom * factor));
+    if (nextZoom === currentZoom) return;
+    const currentPan = panRef.current;
+    const nextPan = {
+      x: anchorX - ((anchorX - currentPan.x) / currentZoom) * nextZoom,
+      y: anchorY - ((anchorY - currentPan.y) / currentZoom) * nextZoom,
+    };
+    zoomRef.current = nextZoom;
+    panRef.current = nextPan;
+    setZoom(nextZoom);
+    setPan(nextPan);
+  }, []);
+
+  const changeZoom = (factor: number) => {
+    const viewport = viewportRef.current;
+    zoomAt(
+      factor,
+      viewport ? viewport.clientWidth / 2 : 0,
+      viewport ? viewport.clientHeight / 2 : 0,
+    );
+  };
 
   // Fit the whole scope in the viewport, centred.
   const fitView = () => {
@@ -518,18 +547,32 @@ export default function App() {
     panDrag.current = null;
   };
 
-  // Wheel zoom. Attached natively so the page itself does not scroll.
+  // Wheel zoom toward the cursor. Attached natively (non-passive)
+  // so the page itself does not scroll. A callback ref, not a
+  // mount effect: the Settings tab unmounts the viewport, and the
+  // listener must re-attach when the graph comes back.
   const viewportRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const viewport = viewportRef.current;
+  const wheelCleanup = useRef<(() => void) | null>(null);
+  const setViewport = useCallback((viewport: HTMLDivElement | null) => {
+    wheelCleanup.current?.();
+    wheelCleanup.current = null;
+    viewportRef.current = viewport;
     if (!viewport) return;
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      changeZoom(event.deltaY < 0 ? 1.1 : 0.9);
+      // Normalize line/page deltas to pixels; ctrl+wheel (trackpad
+      // pinch) arrives with small deltas and needs a bigger step.
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+      const delta = event.deltaY * unit;
+      if (delta === 0) return;
+      const factor = Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.0015));
+      const rect = viewport.getBoundingClientRect();
+      zoomAt(factor, event.clientX - rect.left, event.clientY - rect.top);
     };
     viewport.addEventListener("wheel", onWheel, { passive: false });
-    return () => viewport.removeEventListener("wheel", onWheel);
-  }, []);
+    wheelCleanup.current = () =>
+      viewport.removeEventListener("wheel", onWheel);
+  }, [zoomAt]);
 
   const selectedNode = selectedId ? nodeById.get(selectedId) : undefined;
   const selectedDisplayId = view?.nodes.find(
@@ -762,7 +805,7 @@ export default function App() {
             backgroundSize: `${GRID_SIZE * zoom}px ${GRID_SIZE * zoom}px`,
             backgroundPosition: `${pan.x}px ${pan.y}px`,
           } : undefined}
-          ref={viewportRef}
+          ref={setViewport}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={endDrag}
