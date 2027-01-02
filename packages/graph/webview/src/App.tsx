@@ -32,7 +32,7 @@ import { DEFAULT_SETTINGS } from "../../../shared/src/settings";
 import type { MockEditorSync } from "./components/ProbePanel";
 import { demoBudgets, demoDiff, demoIndex, demoProbeResult } from "./demo";
 import {
-  GRID_SIZE, NODE_HEIGHT, NODE_WIDTH, callOrder, chainOf,
+  GRID_SIZE, NODE_HEIGHT, callOrder, cardWidthFor, chainOf,
   layoutHierarchy, snapToGrid,
 } from "./layout";
 import { getVsCodeApi, postToHost } from "./vscode";
@@ -427,17 +427,25 @@ export default function App() {
 
   // Hierarchy layout, with dragged positions overriding their nodes.
   const layout = useMemo(
-    () => layoutHierarchy(visibleNodes, visibleWires),
+    () => layoutHierarchy(
+      visibleNodes.map((display) => ({
+        ...display,
+        width: cardWidthFor(display),
+      })),
+      visibleWires),
     [visibleNodes, visibleWires],
   );
   const placedById = useMemo(() => {
-    const map = new Map<string, { display: DisplayNode; x: number; y: number }>();
+    const map = new Map<string, {
+      display: DisplayNode; x: number; y: number; width: number;
+    }>();
     for (const placed of layout.placed) {
       const manual = manualPositions[placed.node.id];
       map.set(placed.node.id, {
         display: placed.node,
         x: manual?.x ?? placed.x,
         y: manual?.y ?? placed.y,
+        width: placed.width,
       });
     }
     return map;
@@ -446,7 +454,7 @@ export default function App() {
     let width = layout.width;
     let height = layout.height;
     for (const placed of placedById.values()) {
-      width = Math.max(width, placed.x + NODE_WIDTH + 24);
+      width = Math.max(width, placed.x + placed.width + 24);
       height = Math.max(height, placed.y + NODE_HEIGHT + 24);
     }
     return { width, height };
@@ -1075,9 +1083,9 @@ export default function App() {
                   const sideOffset = reciprocal
                     ? (wire.fromId < wire.toId ? -16 : 16)
                     : 0;
-                  const x1 = from.x + NODE_WIDTH / 2 + sideOffset;
+                  const x1 = from.x + from.width / 2 + sideOffset;
                   const y1 = fromExternal ? from.y + 58 : from.y + NODE_HEIGHT;
-                  const x2 = to.x + NODE_WIDTH / 2 + sideOffset;
+                  const x2 = to.x + to.width / 2 + sideOffset;
                   const y2 = toExternal ? to.y + 2 : to.y;
                   const bend = Math.max(36, Math.abs(y2 - y1) / 2);
                   // End the line at the arrowhead base; the marker
@@ -1141,6 +1149,7 @@ export default function App() {
                     node={realNode}
                     x={placed.x}
                     y={placed.y}
+                    width={placed.width}
                     mode={mode}
                     calleeNames={display.realNodeId
                       ? calleeNames.get(display.realNodeId) ?? []
