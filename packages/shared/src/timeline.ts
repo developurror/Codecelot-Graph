@@ -7,6 +7,9 @@ export interface TimelineEvent {
   nodeId: string;
   atMillis: number;
   kind: "live" | "probe" | "debugger";
+  // Which live side produced the hit, when known: backend and
+  // frontend hits merge into one chronological timeline.
+  side?: "backend" | "frontend";
   // Tracked values at the hit (frame locals, probe result),
   // already capped and redacted by sanitizeTrackedValues.
   values?: Record<string, string>;
@@ -84,4 +87,34 @@ export function trackedValuesAt(
     }
   }
   return out;
+}
+
+// Merge event streams from both live sides into one timeline,
+// chronological, stable for equal timestamps (arrival order kept
+// by the sequence id the recorder assigned).
+export function mergeTimelineEvents(
+  ...streams: TimelineEvent[][]
+): TimelineEvent[] {
+  return streams.flat().sort((a, b) =>
+    a.atMillis - b.atMillis || a.id - b.id);
+}
+
+// Cross-boundary read: a frontend hit followed shortly by a
+// backend hit on a wired node is one request chain. Returns the
+// frontend node id when the pair links, else undefined.
+export function crossBoundarySource(
+  events: TimelineEvent[],
+  backendEvent: TimelineEvent,
+  wires: { fromId: string; toId: string }[],
+  windowMillis = 5000,
+): string | undefined {
+  if (backendEvent.side !== "backend") return undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (backendEvent.atMillis - event.atMillis > windowMillis) break;
+    if (event.side !== "frontend") continue;
+    if (wires.some((wire) => wire.fromId === event.nodeId
+      && wire.toId === backendEvent.nodeId)) return event.nodeId;
+  }
+  return undefined;
 }

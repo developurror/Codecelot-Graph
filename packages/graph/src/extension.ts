@@ -41,6 +41,9 @@ import {
   diagnosticCountsByNode, type ScmSummary,
 } from "../../shared/src/surfaces.ts";
 import {
+  LiveSessionManager, liveSideForChoice, type LiveSide,
+} from "../../shared/src/liveSessions.ts";
+import {
   classifyComposeService, composeOverrideYaml, detectPackageScripts,
   findComposeFile, liveRunSourceOrder, parseComposeServices,
   type ComposeService, type NodeServiceClassification,
@@ -63,13 +66,25 @@ let panel: vscode.WebviewPanel | undefined;
 let sidebarView: vscode.WebviewView | undefined;
 let currentIndex: GraphIndex | undefined;
 let currentFiles: SourceFile[] = [];
-let liveSession: LiveSession | undefined;
-let liveStarting = false;
-// Incremented by Stop/reset so an in-flight start (picker, compose
-// up, inspector wait) cannot resurrect live state after Stop.
-let liveGeneration = 0;
+// Backend and frontend live sessions run simultaneously, keyed
+// by side: starting/stopping one never touches the other. Each
+// side has its own generation so Stop/replace invalidates only
+// that side's in-flight start.
+const liveSessions = new LiveSessionManager<LiveSession>();
+let livePickerOpen = false;
 let livePickerCancellation: vscode.CancellationTokenSource | undefined;
-let lastLiveState: { running: boolean; note: string } | undefined;
+
+// Broadcast combined live state: running when any side runs,
+// note carries each side's line (armed counts included).
+function postLiveState(noteOverride?: string, reset = false): void {
+  post({
+    type: "liveState",
+    running: liveSessions.anyRunning(),
+    note: noteOverride ?? liveSessions.combinedNote(),
+    reset: reset || undefined,
+    sessions: liveSessions.summary(),
+  });
+}
 let refreshSequence = 0;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 let errorDecoration: vscode.TextEditorDecorationType | undefined;
@@ -148,7 +163,8 @@ function readSettings(context: vscode.ExtensionContext): GraphSettings {
   const config = vscode.workspace.getConfiguration("codecelotGraph");
   const raw: Record<string, unknown> = {};
   for (const key of [
-    "gridOn", "hideFilteredDefault", "liveRunSource", "liveComposeFile",
+    "gridOn", "hideFilteredDefault", "liveRunSource", "liveBackendSource", "liveFrontendSource",
+    "liveComposeFile",
     "liveComposeService", "livePackageScript", "liveCommand",
     "liveAttachUrl", "liveBrowserUrl", "liveBrowserDebugType",
     "liveBrowserWebRoot", "liveBrowserCdpUrl",
@@ -525,7 +541,17 @@ type LiveRunChoice =
   | { kind: "package"; script: string }
   | { kind: "compose"; service: string }
   | { kind: "browser" }
-  | { kind: "browserCdp" };
+  | { kind: "browserCdp" }
+  | { kind: "stop"; side: LiveSide }
+  | { kind: "configured" };
+
+// Callbacks bound to one side and one start generation.
+interface SideCallbacks {
+  onNode: (nodeId: string, values?: Record<string, string>) => void;
+  onState: (running: boolean, note: string) => void;
+  isCancelled: () => boolean;
+  register: (session: LiveSession, choiceKind: string) => void;
+}
 
 // Start live from the starting point the user actually wants:
 // a compose service run with a temporary inspector override, a
@@ -538,28 +564,43 @@ type LiveRunChoice =
 // while their app sat in a container.
 async function startLiveChosen(
   context: vscode.ExtensionContext,
-  generation: number,
+  mode: "picker" | "configured",
 ): Promise<void> {
   if (!currentIndex) return;
   const index = currentIndex;
   const config = vscode.workspace.getConfiguration("codecelotGraph");
-  const isCancelled = () => generation !== liveGeneration;
-  const onNode = (nodeId: string, values?: Record<string, string>) => {
-    if (isCancelled()) return;
-    post({ type: "liveEvent", nodeId, atMillis: Date.now(), values });
-    // The click that caused the handler lights with it.
-    for (const action of userActionNodesFor(index, nodeId)) {
-      post({
-        type: "liveEvent", nodeId: action.id,
-        atMillis: Date.now(), label: "user action",
-      });
-    }
-  };
-  const onState = (running: boolean, note: string) => {
-    if (isCancelled()) return;
-    lastLiveState = { running, note };
-    post({ type: "liveState", running, note });
-    if (!running) liveSession = undefined;
+  const settings = readSettings(context);
+  const callbacksFor = (side: LiveSide): SideCallbacks => {
+    // Starting a side replaces only that side: stop its old
+    // session, bump its generation, leave the other running.
+    liveSessions.stopSide(side);
+    const generation = liveSessions.bumpGeneration(side);
+    const isCancelled = () => !liveSessions.isCurrent(side, generation);
+    return {
+      isCancelled,
+      onNode: (nodeId, values) => {
+        if (isCancelled()) return;
+        post({
+          type: "liveEvent", nodeId, atMillis: Date.now(), values, side,
+        });
+        // The click that caused the handler lights with it.
+        for (const action of userActionNodesFor(index, nodeId)) {
+          post({
+            type: "liveEvent", nodeId: action.id,
+            atMillis: Date.now(), label: "user action", side,
+          });
+        }
+      },
+      onState: (running, note) => {
+        if (isCancelled()) return;
+        liveSessions.setNote(side, running, note);
+        postLiveState();
+      },
+      register: (session, choiceKind) => {
+        if (isCancelled()) { session.stop(); return; }
+        liveSessions.setSession(side, session, choiceKind);
+      },
+    };
   };
   const attachUrl = stringSetting(
     config, "liveAttachUrl", "http://127.0.0.1:9229");
@@ -621,43 +662,44 @@ async function startLiveChosen(
     packageScripts = [];
   }
 
-  const runAttach = () => {
-    liveSession = startLiveAttach({
+  const runAttach = (cb: SideCallbacks) => {
+    cb.register(startLiveAttach({
       attachUrl,
       pathMap: pathMapSetting(config),
       workspaceRoot: root,
-    }, index, onNode, onState);
+    }, index, cb.onNode, cb.onState), "attach");
   };
-  const runCommand = () => {
-    liveSession = startLive(command, root, index, onNode, onState);
+  const runCommand = (cb: SideCallbacks) => {
+    cb.register(
+      startLive(command, root, index, cb.onNode, cb.onState), "command");
   };
-  const runPackage = async (scriptName: string): Promise<void> => {
+  const runPackage = async (scriptName: string, cb: SideCallbacks): Promise<void> => {
     const script = packageScripts.find((s) => s.name === scriptName)
       ?? packageScripts[0];
     if (!script) {
-      onState(false,
+      cb.onState(false,
         "Live package mode: no scripts found in package.json. " +
         "Add a dev/start script, or set codecelotGraph.liveRunSource " +
         "to command or compose.");
       return;
     }
     if (await portInUse(9229)) {
-      onState(false,
+      cb.onState(false,
         "Live package mode: port 9229 is already in use, so the " +
         "inspector cannot bind there. Stop whatever holds it, or " +
         "choose Attach if that is your app already running.");
       return;
     }
-    if (isCancelled()) return;
+    if (cb.isCancelled()) return;
     // Script runs exactly as written (watch included); the
     // inspector rides in through NODE_OPTIONS.
-    liveSession = startLive(
-      `npm run ${script.name}`, root, index, onNode, onState,
-      { nodeOptionsInspect: true });
+    cb.register(startLive(
+      `npm run ${script.name}`, root, index, cb.onNode, cb.onState,
+      { nodeOptionsInspect: true }), "package");
   };
-  const runCompose = async (serviceName: string): Promise<void> => {
+  const runCompose = async (serviceName: string, cb: SideCallbacks): Promise<void> => {
     if (!composeFile) {
-      onState(false,
+      cb.onState(false,
         "Live Docker mode: no compose file found in the workspace " +
         "root (docker-compose.yml, docker-compose.yaml, compose.yml, " +
         "compose.yaml). Set codecelotGraph.liveComposeFile if yours " +
@@ -669,12 +711,12 @@ async function startLiveChosen(
       ?? composeServices.find((s) => s.classification.status === "unknown")
       ?? composeServices[0];
     if (!service) {
-      onState(false,
+      cb.onState(false,
         `Live Docker mode: no services found in ${composeFile}.`);
       return;
     }
     if (service.classification.status === "non-node") {
-      onState(false,
+      cb.onState(false,
         `Live Docker mode: service "${service.name}" in ${composeFile} ` +
         `does not look node-based (${service.classification.reason}), ` +
         "so an inspector override would not light anything. " +
@@ -683,19 +725,19 @@ async function startLiveChosen(
     }
     const nodeWarning = service.classification.warning;
     if (await portInUse(9229)) {
-      onState(false,
+      cb.onState(false,
         "Live Docker mode: port 9229 is already in use on this " +
         "machine, so the container cannot publish it. Stop whatever " +
         "holds it, or choose Attach if that is your app already " +
         "running with the inspector.");
       return;
     }
-    if (isCancelled()) return;
+    if (cb.isCancelled()) return;
     const version = await runExternal(
       "docker", ["compose", "version"], root);
-    if (isCancelled()) return;
+    if (cb.isCancelled()) return;
     if (!version.ok) {
-      onState(false,
+      cb.onState(false,
         "Live Docker mode: docker compose is not available " +
         `(${version.output.split("\n")[0] || "docker not found"}). ` +
         "Install/start Docker, or use package/command/attach instead.");
@@ -711,7 +753,7 @@ async function startLiveChosen(
     const composeArgs = [
       "compose", "-f", composeFile, "-f", overridePath,
     ];
-    onState(true,
+    cb.onState(true,
       `Live Docker: starting service "${service.name}" from ` +
       `${composeFile} with a temporary inspector override...` +
       (nodeWarning ? ` ${nodeWarning}` : ""));
@@ -724,14 +766,14 @@ async function startLiveChosen(
     };
     const up = await runExternal(
       "docker", [...composeArgs, "up", "-d", service.name], root);
-    if (isCancelled()) {
+    if (cb.isCancelled()) {
       // Stop/reset landed while compose was starting. Do not
       // attach or resurrect state; stop what the runner started.
       if (up.ok) stopService();
       return;
     }
     if (!up.ok) {
-      onState(false,
+      cb.onState(false,
         `Live Docker: docker compose up failed for "${service.name}": ` +
         `${up.output.split("\n").slice(0, 5).join(" | ")}`);
       return;
@@ -739,20 +781,20 @@ async function startLiveChosen(
     // Wait for the inspector, then attach like attach mode.
     const deadline = Date.now() + 30000;
     let listening = false;
-    while (!isCancelled() && Date.now() < deadline) {
+    while (!cb.isCancelled() && Date.now() < deadline) {
       if (await inspectorListening("http://127.0.0.1:9229")) {
         listening = true;
         break;
       }
       await new Promise((resolve) => setTimeout(resolve, 700));
     }
-    if (isCancelled()) {
+    if (cb.isCancelled()) {
       stopService();
       return;
     }
     if (!listening) {
       stopService();
-      onState(false,
+      cb.onState(false,
         `Live Docker: service "${service.name}" started but no ` +
         "inspector answered on 127.0.0.1:9229 within 30s. " +
         (nodeWarning
@@ -767,29 +809,29 @@ async function startLiveChosen(
       attachUrl: "http://127.0.0.1:9229",
       pathMap: pathMapSetting(config),
       workspaceRoot: root,
-    }, index, onNode, (running, note) => {
+    }, index, cb.onNode, (running, note) => {
       if (!running) stopService();
       // Armed-count and hot-node notes from the session pass
       // through; only the plain connected note gets the Docker
       // framing, so silent no-light stays diagnosable.
       const sessionNote = /nodes armed|is hot|resolved outside/.test(note);
-      onState(running, running && !sessionNote
+      cb.onState(running, running && !sessionNote
         ? `Live Docker: attached to "${service.name}" with the ` +
           "temporary inspector override. Stop live detaches and " +
           "stops the service." +
           (nodeWarning ? ` ${nodeWarning}` : "")
         : note);
     });
-    liveSession = {
+    cb.register({
       stop: () => {
         attachSession.stop();
         stopService();
-        onState(false,
+        cb.onState(false,
           `Live Docker: detached and stopped service "${service.name}". ` +
           "Your compose file was not modified; docker compose up " +
           "restores the plain service.");
       },
-    };
+    }, "compose");
   };
 
   // Frontend live, preferred path: VS Code's own debugger
@@ -821,16 +863,16 @@ async function startLiveChosen(
     return detectWebRoot(candidates);
   };
   const browserWebRoot = detectBrowserWebRoot();
-  const runBrowser = async (): Promise<void> => {
+  const runBrowser = async (cb: SideCallbacks): Promise<void> => {
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) {
-      onState(false, "Live browser: no workspace folder is open.");
+      cb.onState(false, "Live browser: no workspace folder is open.");
       return;
     }
     const webRoot = browserWebRoot ?? "";
     const armable = clientArmableNodes(index, webRoot);
     if (!armable.length) {
-      onState(false,
+      cb.onState(false,
         "Live browser: no client functions found" +
         (webRoot ? ` under ${webRoot}/` : "") +
         ". Set codecelotGraph.liveBrowserWebRoot to the folder " +
@@ -865,7 +907,7 @@ async function startLiveChosen(
       webRoot: webRoot ? path.join(root, webRoot) : root,
       debugType,
     });
-    onState(true,
+    cb.onState(true,
       `Live browser: launching ${browserUrl} through the VS Code ` +
       `debugger (${debugType}), ${armedIds.size} client node(s) ` +
       "armed" + (webRoot ? ` under ${webRoot}/` : "") +
@@ -874,7 +916,7 @@ async function startLiveChosen(
       "the breakpoints we added.");
     const started = await vscode.debug.startDebugging(
       folder, debugConfig as unknown as vscode.DebugConfiguration);
-    if (isCancelled()) {
+    if (cb.isCancelled()) {
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
@@ -884,7 +926,7 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
-      onState(false,
+      cb.onState(false,
         `Live browser: VS Code could not start a "${debugType}" ` +
         "debug session. This editor may not provide that debug " +
         "type (forks sometimes use pwa-chrome: set " +
@@ -894,7 +936,7 @@ async function startLiveChosen(
         "--remote-debugging-port=9222 and pick it instead.");
       return;
     }
-    liveSession = {
+    cb.register({
       stop: () => {
         vscode.debug.removeBreakpoints(browserArmedBreakpoints);
         browserArmedBreakpoints = [];
@@ -902,32 +944,95 @@ async function startLiveChosen(
         const session = browserDebugSession;
         browserDebugSession = undefined;
         if (session) void vscode.debug.stopDebugging(session);
-        onState(false,
+        cb.onState(false,
           "Live browser stopped. Session ended and the " +
           "breakpoints we added were removed; your own " +
           "breakpoints are untouched.");
       },
-    };
+    }, "browser");
   };
-  const runBrowserCdp = (): void => {
-    liveSession = startLiveBrowserAttach({
+  const runBrowserCdp = (cb: SideCallbacks): void => {
+    cb.register(startLiveBrowserAttach({
       cdpUrl: stringSetting(
         config, "liveBrowserCdpUrl", "http://127.0.0.1:9222"),
       appUrl: browserUrl,
       webRoot: browserWebRoot ?? "",
       workspaceRoot: root,
-    }, index, onNode, onState);
+    }, index, cb.onNode, cb.onState), "browserCdp");
   };
   const runChoice = async (choice: LiveRunChoice): Promise<void> => {
+    if (choice.kind === "configured") {
+      const choices = configuredChoices();
+      await Promise.all(choices.map((entry) => runChoice(entry)));
+      return;
+    }
+    if (choice.kind === "stop") {
+      const error = liveSessions.stopSide(choice.side);
+      liveSessions.setNote(choice.side, false,
+        `Live ${choice.side} stopped.` +
+        (error ? ` Stopping reported: ${error}` : ""));
+      postLiveState();
+      return;
+    }
+    const cb = callbacksFor(liveSideForChoice(choice.kind));
     switch (choice.kind) {
-      case "attach": runAttach(); break;
-      case "command": runCommand(); break;
-      case "package": await runPackage(choice.script); break;
-      case "compose": await runCompose(choice.service); break;
-      case "browser": await runBrowser(); break;
-      case "browserCdp": runBrowserCdp(); break;
+      case "attach": runAttach(cb); break;
+      case "command": runCommand(cb); break;
+      case "package": await runPackage(choice.script, cb); break;
+      case "compose": await runCompose(choice.service, cb); break;
+      case "browser": await runBrowser(cb); break;
+      case "browserCdp": runBrowserCdp(cb); break;
     }
   };
+
+  // Configured sides from Settings: Start live starts every
+  // configured side together. Backend "auto" resolves from the
+  // remembered choice / detected starting points.
+  const configuredChoices = (): LiveRunChoice[] => {
+    const choices: LiveRunChoice[] = [];
+    const backend = settings.liveBackendSource;
+    if (backend === "attach") choices.push({ kind: "attach" });
+    else if (backend === "command") choices.push({ kind: "command" });
+    else if (backend === "compose") {
+      const name = settings.liveComposeService
+        || composeServices.find(
+          (s) => s.classification.status === "node")?.name
+        || composeServices[0]?.name;
+      if (name) choices.push({ kind: "compose", service: name });
+    } else if (backend === "package") {
+      const name = settings.livePackageScript || packageScripts[0]?.name;
+      if (name) choices.push({ kind: "package", script: name });
+    } else if (backend === "auto"
+      && settings.liveFrontendSource !== "off") {
+      const remembered = context.workspaceState.get<LiveRunChoice>(
+        "liveRunChoice");
+      if (remembered && remembered.kind !== "stop"
+        && liveSideForChoice(remembered.kind) === "backend") {
+        choices.push(remembered);
+      } else if (composeServices.length) {
+        const service = composeServices.find(
+          (s) => s.classification.status === "node")
+          ?? composeServices[0];
+        choices.push({ kind: "compose", service: service.name });
+      } else if (packageScripts.length) {
+        choices.push({ kind: "package", script: packageScripts[0].name });
+      } else choices.push({ kind: "command" });
+    }
+    if (settings.liveFrontendSource === "browser") {
+      choices.push({ kind: "browser" });
+    } else if (settings.liveFrontendSource === "browserCdp") {
+      choices.push({ kind: "browserCdp" });
+    }
+    return choices;
+  };
+  if (mode === "configured") {
+    const choices = configuredChoices();
+    if (choices.length) {
+      await Promise.all(choices.map((choice) => runChoice(choice)));
+      return;
+    }
+    // Nothing configured explicitly: fall through to the picker.
+  }
 
   // Start live always offers the picker. Explicit settings and
   // the remembered choice only preselect/order the first item;
@@ -983,7 +1088,6 @@ async function startLiveChosen(
   }
 
   const listening = await inspectorListening(attachUrl);
-  if (isCancelled()) return;
   const order = liveRunSourceOrder({
     configured: runSource,
     hasCompose: composeServices.length > 0,
@@ -1071,6 +1175,54 @@ async function startLiveChosen(
   });
   if (!listening) items.push(attachItem);
 
+  // First/default entry: the Settings configuration, both
+  // sides together. Other entries are one-run overrides.
+  const describeChoice = (choice: LiveRunChoice): string => {
+    switch (choice.kind) {
+      case "compose": return `Docker ${choice.service}`;
+      case "package": return `npm run ${choice.script}`;
+      case "command": return `command ${command}`;
+      case "attach": return `attach ${attachUrl}`;
+      case "browser": return `Browser ${browserUrl}`;
+      case "browserCdp": return `Browser CDP ${browserUrl}`;
+      default: return choice.kind;
+    }
+  };
+  const configured = configuredChoices();
+  const configuredSummary = configured.length
+    ? configured.map((choice) =>
+      `${liveSideForChoice(choice.kind) === "backend"
+        ? "Backend" : "Frontend"}: ${describeChoice(choice)}`).join(" · ")
+    : "Nothing configured yet";
+  items.unshift({
+    label: "Use settings configuration",
+    description: configuredSummary,
+    detail: configured.length
+      ? "Starts every configured side together (Settings → Live run). " +
+        "Entries below override for one run."
+      : "Set Backend/Frontend sources in Settings → Live run, or " +
+        "pick a starting point below; auto-detect preselects the " +
+        "last used / detected source.",
+    choice: { kind: "configured" },
+  });
+  // Running sides are marked; picking one restarts that side
+  // only, and each running side gets its own Stop entry.
+  for (const item of items) {
+    if (item.choice.kind === "configured") continue;
+    const side = liveSideForChoice(item.choice.kind);
+    if (liveSessions.isRunning(side)) {
+      item.description =
+        `● ${side} running — pick to restart · ${item.description ?? ""}`;
+    }
+  }
+  for (const side of liveSessions.runningSides()) {
+    items.splice(1, 0, {
+      label: `Stop ${side} live`,
+      description: liveSessions.choiceKind(side) ?? "running",
+      detail: `Stops only the ${side} session; the other side keeps running.`,
+      choice: { kind: "stop", side },
+    });
+  }
   const sameChoice = (a: LiveRunChoice, b: LiveRunChoice) =>
     a.kind === b.kind
     && (a.kind !== "compose" || (b.kind === "compose"
@@ -1084,17 +1236,21 @@ async function startLiveChosen(
       [preferredItem] = items.splice(at, 1);
       preferredItem.description =
         `${preferredItem.description ?? ""} — ${preferredWhy}`.trim();
-      items.unshift(preferredItem);
+      items.splice(configured.length ? 1 : 0, 0, preferredItem);
     }
   }
 
   const picker = vscode.window.createQuickPick<PickItem>();
-  picker.title = "Start live: how is your app running?";
+  livePickerOpen = true;
+  picker.title = liveSessions.anyRunning()
+    ? "Live: add or restart a side (backend and frontend can run together)"
+    : "Start live: how is your app running?";
   picker.placeholder = listening
     ? "An inspector already answers on 9229 (Docker?)"
     : "Pick a starting point; the last choice is first, never forced";
   picker.items = items;
-  if (preferredItem) picker.activeItems = [preferredItem];
+  picker.activeItems = [configured.length || !preferredItem
+    ? items[0] : preferredItem];
   picker.matchOnDescription = true;
   picker.matchOnDetail = true;
   const cancellation = new vscode.CancellationTokenSource();
@@ -1115,17 +1271,34 @@ async function startLiveChosen(
     picker.show();
   });
   picker.dispose();
+  const wasCancelled = cancellation.token.isCancellationRequested;
   cancellation.dispose();
   if (livePickerCancellation === cancellation) {
     livePickerCancellation = undefined;
   }
-  if (isCancelled()) return;
+  livePickerOpen = false;
+  if (wasCancelled) return;
   if (!picked) {
-    onState(false, "Live start cancelled.");
+    postLiveState(liveSessions.anyRunning()
+      ? undefined : "Live start cancelled.");
     return;
   }
-  await context.workspaceState.update("liveRunChoice", picked.choice);
-  if (isCancelled()) return;
+  if (picked.choice.kind === "configured" && !configured.length) {
+    // Nothing configured: guide via auto-detect fallback choice.
+    const fallback = preferred ?? items.find(
+      (item) => item.choice.kind !== "configured"
+        && item.choice.kind !== "stop")?.choice;
+    if (fallback && fallback.kind !== "stop"
+      && fallback.kind !== "configured") {
+      await context.workspaceState.update("liveRunChoice", fallback);
+      await runChoice(fallback);
+    }
+    return;
+  }
+  if (picked.choice.kind !== "stop"
+    && picked.choice.kind !== "configured") {
+    await context.workspaceState.update("liveRunChoice", picked.choice);
+  }
   await runChoice(picked.choice);
 }
 
@@ -1252,6 +1425,9 @@ async function handleDebugStopped(
       atMillis: Date.now(),
       values: depth === 0 ? values : undefined,
       source: "debugger",
+      side: session === browserDebugSession
+        || session.name === BROWSER_SESSION_NAME
+        ? "frontend" : "backend",
       label: depth === 0
         ? `stopped (${reason})`
         : `stack frame ${depth}`,
@@ -1261,7 +1437,7 @@ async function handleDebugStopped(
         post({
           type: "liveEvent", nodeId: action.id,
           atMillis: Date.now(), source: "debugger",
-          label: "user action",
+          side: "frontend", label: "user action",
         });
       }
     }
@@ -1285,13 +1461,10 @@ async function handleDebugStopped(
     }
     return;
   }
-  post({
-    type: "liveState",
-    running: false,
-    note: `VS Code debugger stopped in ${mapped[0].node.name} ` +
-      `(${reason}); ${mapped.length} stack node(s) lit. ` +
-      "Variables and watch stay in the Run and Debug view.",
-  });
+  postLiveState(
+    `VS Code debugger stopped in ${mapped[0].node.name} ` +
+    `(${reason}); ${mapped.length} stack node(s) lit. ` +
+    "Variables and watch stay in the Run and Debug view.");
 }
 
 // Language-server diagnostics mapped onto nodes: error/warning
@@ -1440,12 +1613,8 @@ async function handleMessageInner(
       await refreshIndex(context);
       // A surface that opens (or reloads) during a live session
       // learns the current state instead of showing Start.
-      if (lastLiveState) {
-        post({
-          type: "liveState",
-          running: lastLiveState.running,
-          note: lastLiveState.note,
-        });
+      if (liveSessions.anyRunning() || liveSessions.combinedNote()) {
+        postLiveState();
       }
       break;
     case "revealNode":
@@ -1466,54 +1635,32 @@ async function handleMessageInner(
       break;
     }
     case "startLive": {
-      if (!currentIndex) break;
-      if (liveSession || liveStarting) {
-        // Already running (started from the other surface): replay
-        // the state so this surface shows Stop, not a dead Start.
-        if (lastLiveState) {
-          post({
-            type: "liveState",
-            running: lastLiveState.running,
-            note: lastLiveState.note,
-          });
-        }
-        break;
-      }
-      liveStarting = true;
-      const generation = liveGeneration;
-      try {
-        await startLiveChosen(context, generation);
-      } finally {
-        // Stop/reset may have cleared this and a newer start may
-        // already be in flight; only the current generation owns
-        // the starting flag.
-        if (generation === liveGeneration) liveStarting = false;
-      }
+      if (!currentIndex || livePickerOpen) break;
+      // Picker stays available while sides run: add the other
+      // side, restart one, or stop one. Configured mode starts
+      // every configured side together.
+      await startLiveChosen(context, message.mode ?? "picker");
       break;
     }
     case "stopLive": {
-      // Always-available reset, idempotent from running, starting,
-      // error, stuck, or idle states. Invalidate in-flight work
-      // first so picker/compose/inspector waits cannot resurrect
-      // live state, then stop whatever session exists: spawn
-      // sessions kill their process group, attach sessions detach,
-      // compose sessions also stop the override service.
-      liveGeneration++;
-      liveStarting = false;
+      // Stop button stops all; a side stops only that session.
+      // Idempotent from running/starting/error/idle states.
       livePickerCancellation?.cancel();
-      const session = liveSession;
-      liveSession = undefined;
-      let stopError = "";
-      try {
-        session?.stop();
-      } catch (error) {
-        stopError = error instanceof Error ? error.message : String(error);
+      if (message.side) {
+        const error = liveSessions.stopSide(message.side);
+        liveSessions.setNote(message.side, false,
+          `Live ${message.side} stopped. State reset.` +
+          (error ? ` Stopping reported: ${error}` : ""));
+        postLiveState(undefined, !liveSessions.anyRunning());
+      } else {
+        const error = liveSessions.stopAll();
+        for (const side of ["backend", "frontend"] as const) {
+          liveSessions.setNote(side, false, "");
+        }
+        postLiveState(error
+          ? `Live state reset. Stopping reported: ${error}`
+          : "Live stopped. State reset.", true);
       }
-      const note = stopError
-        ? `Live state reset. Stopping reported: ${stopError}`
-        : "Live stopped. State reset.";
-      lastLiveState = { running: false, note };
-      post({ type: "liveState", running: false, note, reset: true });
       break;
     }
     case "toggleBreakpoint":
@@ -1581,8 +1728,7 @@ function openPanel(context: vscode.ExtensionContext): void {
   panel.onDidDispose(() => {
     panel = undefined;
     if (!graphOpen()) {
-      liveSession?.stop();
-      liveSession = undefined;
+      liveSessions.stopAll();
     }
   });
 }
@@ -1601,8 +1747,7 @@ class GraphViewProvider implements vscode.WebviewViewProvider {
     view.onDidDispose(() => {
       if (sidebarView === view) sidebarView = undefined;
       if (!graphOpen()) {
-        liveSession?.stop();
-        liveSession = undefined;
+        liveSessions.stopAll();
       }
     });
   }
@@ -1650,11 +1795,9 @@ export function activate(context: vscode.ExtensionContext): void {
         browserDebugSession = session;
       }
       if (graphOpen()) {
-        post({
-          type: "liveState", running: false,
-          note: `VS Code debug session "${session.name}" started; ` +
-            "stopped frames will light on the graph.",
-        });
+        postLiveState(
+          `VS Code debug session "${session.name}" started; ` +
+          "stopped frames will light on the graph.");
       }
     }),
     vscode.debug.onDidTerminateDebugSession((session) => {
@@ -1668,13 +1811,10 @@ export function activate(context: vscode.ExtensionContext): void {
           browserArmedBreakpoints = [];
         }
         browserArmedNodeIds = new Set();
-        if (liveSession) {
-          liveSession = undefined;
-          lastLiveState = {
-            running: false,
-            note: "Live browser session ended; armed breakpoints removed.",
-          };
-          post({ type: "liveState", ...lastLiveState });
+        if (liveSessions.isRunning("frontend")) {
+          liveSessions.setNote("frontend", false,
+            "Live browser session ended; armed breakpoints removed.");
+          postLiveState();
         }
       }
     }),
@@ -1728,7 +1868,7 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
-  liveSession?.stop();
+  liveSessions.stopAll();
   probeClient?.dispose();
   probeClient = undefined;
 }

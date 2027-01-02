@@ -6,6 +6,9 @@ import type { GraphSettings } from "../../../../shared/src/types";
 interface Props {
   settings: GraphSettings;
   onUpdate: (key: keyof GraphSettings, value: unknown) => void;
+  liveSessions?: Record<"backend" | "frontend",
+    { running: boolean; note: string }>;
+  onStopSide?: (side: "backend" | "frontend") => void;
 }
 
 function Row({ label, description, children }: {
@@ -41,7 +44,7 @@ function Toggle({ on, label, onChange }: {
   );
 }
 
-export function SettingsPanel({ settings, onUpdate }: Props) {
+export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: Props) {
   const text = (
     key: "liveComposeFile" | "liveComposeService" | "livePackageScript"
       | "liveCommand" | "liveAttachUrl" | "liveBrowserUrl"
@@ -93,21 +96,29 @@ export function SettingsPanel({ settings, onUpdate }: Props) {
         <span className="codicon codicon-debug-start" aria-hidden="true" /> Live run
       </h2>
       <Row
-        label="Starting point"
-        description="Preselected in the Start live picker, never forced"
+        label="Backend source"
+        description="Start live starts configured sides together; picker overrides one run"
       >
         <select
           className="settings-input"
-          value={settings.liveRunSource}
-          onChange={(event) => onUpdate("liveRunSource", event.target.value)}
+          value={settings.liveBackendSource}
+          onChange={(event) => onUpdate("liveBackendSource", event.target.value)}
         >
-          <option value="auto">Auto (last used)</option>
+          <option value="auto">Auto (detect / last used)</option>
           <option value="compose">Docker compose service</option>
           <option value="package">Package.json script</option>
           <option value="command">Plain command</option>
-          <option value="browser">Browser (frontend)</option>
+          <option value="attach">Attach to running app</option>
+          <option value="off">Off</option>
         </select>
       </Row>
+      {liveSessions?.backend.running && (
+        <Row label="Backend live" description={liveSessions.backend.note || "Running"}>
+          <button className="toolbar-button" onClick={() => onStopSide?.("backend")}>
+            Stop backend
+          </button>
+        </Row>
+      )}
       <Row label="Compose file" description="Empty auto-detects docker-compose.yml and friends">
         {text("liveComposeFile", "docker-compose.yml")}
       </Row>
@@ -123,6 +134,27 @@ export function SettingsPanel({ settings, onUpdate }: Props) {
       <Row label="Attach URL" description="Inspector address for attach mode">
         {text("liveAttachUrl", "http://127.0.0.1:9229")}
       </Row>
+      <Row
+        label="Frontend source"
+        description="Browser live runs beside the backend, same timeline"
+      >
+        <select
+          className="settings-input"
+          value={settings.liveFrontendSource}
+          onChange={(event) => onUpdate("liveFrontendSource", event.target.value)}
+        >
+          <option value="off">Off</option>
+          <option value="browser">Browser debugger (VS Code)</option>
+          <option value="browserCdp">Browser CDP attach</option>
+        </select>
+      </Row>
+      {liveSessions?.frontend.running && (
+        <Row label="Frontend live" description={liveSessions.frontend.note || "Running"}>
+          <button className="toolbar-button" onClick={() => onStopSide?.("frontend")}>
+            Stop frontend
+          </button>
+        </Row>
+      )}
       <Row label="Browser URL" description="Frontend app Browser live mode opens; the app must already be running">
         {text("liveBrowserUrl", "http://localhost:3000")}
       </Row>

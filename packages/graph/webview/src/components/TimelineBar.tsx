@@ -75,10 +75,10 @@ export function TimelineBar(props: Props) {
         >
           <span className="codicon codicon-debug-step-over" aria-hidden="true" />
         </button>
-        <span className="timeline-label" title={current ? `${props.nodeName(current.nodeId)} · ${current.kind}` : undefined}>
+        <span className="timeline-label" title={current ? `${props.nodeName(current.nodeId)} · ${current.side ?? current.kind}` : undefined}>
           {current
             ? `${(scrubIndex ?? events.length - 1) + 1}/${events.length} · ` +
-              `${props.nodeName(current.nodeId)} · ${current.kind}` +
+              `${props.nodeName(current.nodeId)} · ${current.side ?? current.kind}` +
               `${current.error ? " · error" : ""} · ` +
               new Date(current.atMillis).toLocaleTimeString()
             : "No hits yet — Start live or run a probe"}

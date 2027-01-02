@@ -100,8 +100,8 @@ export type WebviewMessage =
   | { type: "ready" }
   | { type: "revealNode"; nodeId: string }
   | { type: "probe"; nodeId: string; inputs: Record<string, string> }
-  | { type: "startLive" }
-  | { type: "stopLive" }
+  | { type: "startLive"; mode?: "picker" | "configured" }
+  | { type: "stopLive"; side?: "backend" | "frontend" }
   | { type: "setBudget"; nodeId: string; budgetMillis: number }
   | { type: "setGrid"; gridOn: boolean }
   | { type: "updateSetting"; key: string; value: unknown }
@@ -142,6 +142,9 @@ export type HostMessage =
       // "debugger" when the hit came from the user's own VS Code
       // debug session rather than our CDP live mode.
       source?: "live" | "debugger";
+      // Backend and frontend sessions run simultaneously; hits
+      // carry their side so lighting/timeline can tag them.
+      side?: "backend" | "frontend";
       label?: string;
     }
   | {
@@ -151,6 +154,9 @@ export type HostMessage =
       // Explicit Stop/reset: clear lit queue, badges, and errors
       // on every surface, not only the one that clicked Stop.
       reset?: boolean;
+      // Per-side state when both sessions may run at once.
+      sessions?: Record<"backend" | "frontend",
+        { running: boolean; note: string }>;
     }
   | { type: "error"; message: string }
   | { type: "diff"; diff: DiffState }

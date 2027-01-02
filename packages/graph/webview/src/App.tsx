@@ -23,7 +23,8 @@ import { TimelineBar } from "./components/TimelineBar";
 import { scmSummaryText } from "../../../shared/src/surfaces";
 import type { NodeDiagnostics, ScmSummary } from "../../../shared/src/types";
 import {
-  appendTimelineEvent, clampScrubIndex, filterTimeline,
+  appendTimelineEvent, clampScrubIndex, crossBoundarySource,
+  filterTimeline,
   sanitizeTrackedValues, trackedValuesAt, type TimelineEvent,
 } from "../../../shared/src/timeline";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -88,16 +89,19 @@ export default function App() {
   const [multiSelected, setMultiSelected] = useState<ReadonlySet<string>>(
     new Set());
   const timelineSeq = useRef(0);
+  const indexRef = useRef<GraphIndex | null>(null);
+  useEffect(() => { indexRef.current = index; }, [index]);
   const scrubRef = useRef<number | null>(null);
   useEffect(() => { scrubRef.current = scrubIndex; }, [scrubIndex]);
   const recordTimeline = useCallback((
     nodeId: string, kind: TimelineEvent["kind"],
     values?: Record<string, string>, error?: boolean, label?: string,
+    side?: TimelineEvent["side"],
   ) => {
     timelineSeq.current += 1;
     const event: TimelineEvent = {
       id: timelineSeq.current, nodeId, atMillis: Date.now(), kind,
-      values: sanitizeTrackedValues(values), error, label,
+      values: sanitizeTrackedValues(values), error, label, side,
     };
     setTimeline((old) => {
       const appended = appendTimelineEvent(old, event);
@@ -114,6 +118,15 @@ export default function App() {
   const [diffState, setDiffState] = useState<DiffState | undefined>(
     isDemo ? demoDiff : undefined);
   const [liveRunning, setLiveRunning] = useState(false);
+  const [liveSessions, setLiveSessions] = useState<
+    Record<"backend" | "frontend", { running: boolean; note: string }>
+  >({
+    backend: { running: false, note: "" },
+    frontend: { running: false, note: "" },
+  });
+  // Last frontend hit, for cross-boundary wire pulses.
+  const lastFrontendHit = useRef<{ nodeId: string; at: number } | null>(null);
+  const [crossWire, setCrossWire] = useState<string | null>(null);
   // Feedback toast: latest message only, never a stack. Info
   // auto-expires; errors stay until dismissed or replaced. Live
   // armed-count updates rewrite the same toast.
@@ -184,6 +197,10 @@ export default function App() {
     }
     setLitId(null);
     setLiveRunning(false);
+    setLiveSessions({
+      backend: { running: false, note: "" },
+      frontend: { running: false, note: "" },
+    });
     setToast(null);
   }, []);
 
@@ -244,14 +261,39 @@ export default function App() {
           }));
           recordTimeline(message.nodeId,
             message.source === "debugger" ? "debugger" : "live",
-            message.values, false, message.label);
+            message.values, false, message.label, message.side);
+          if (message.side === "frontend") {
+            lastFrontendHit.current =
+              { nodeId: message.nodeId, at: message.atMillis };
+          }
           if (scrubRef.current === null) {
             enqueueLit([message.nodeId], 180);
+            // Cross-boundary chain: backend hit right after a
+            // wired frontend hit pulses the client->route wire.
+            if (message.side === "backend" && lastFrontendHit.current) {
+              const source = crossBoundarySource(
+                [{
+                  id: 0, nodeId: lastFrontendHit.current.nodeId,
+                  atMillis: lastFrontendHit.current.at,
+                  kind: "live", side: "frontend",
+                }],
+                {
+                  id: 1, nodeId: message.nodeId,
+                  atMillis: message.atMillis,
+                  kind: "live", side: "backend",
+                },
+                indexRef.current?.wires ?? []);
+              if (source) {
+                setCrossWire(`${source}->${message.nodeId}`);
+                window.setTimeout(() => setCrossWire(null), 1200);
+              }
+            }
           }
           break;
         case "liveState":
           if (message.reset) clearLiveVisuals();
           setLiveRunning(message.running);
+          if (message.sessions) setLiveSessions(message.sessions);
           // Failures read as errors and stay; progress notes are
           // info and expire. Armed-count updates land here too.
           showToast(message.running
@@ -485,13 +527,16 @@ export default function App() {
     }
   };
 
-  const startLive = () => {
+  const startLive = (mode: "picker" | "configured" = "configured") => {
     if (isDemo) {
       setLiveRunning(true);
       showToast("info", "Demo live events");
     } else {
-      postToHost({ type: "startLive" });
+      postToHost({ type: "startLive", mode });
     }
+  };
+  const stopLiveSide = (side: "backend" | "frontend") => {
+    if (!isDemo) postToHost({ type: "stopLive", side });
   };
 
   // Always available, even from error or stuck states. Reset this
@@ -803,17 +848,30 @@ export default function App() {
         <button
           className={liveRunning ? "live-button live-button-running" : "live-button"}
           title={liveRunning
-            ? "Live is running; use Stop to reset"
-            : "Highlight nodes as they run; pick a starting point"}
-          disabled={liveRunning}
-          onClick={startLive}
+            ? "Start configured sides / add the other side (backend and frontend can run together)"
+            : "Start live with the Settings configuration (backend + frontend together)"}
+          onClick={() => startLive("configured")}
         >
           <span className="codicon codicon-debug-start" aria-hidden="true" />{" "}
           Start live
+          {(liveSessions.backend.running || liveSessions.frontend.running) && (
+            <span className="live-sides">
+              {liveSessions.backend.running ? " backend" : ""}
+              {liveSessions.frontend.running ? " frontend" : ""}
+            </span>
+          )}
+        </button>
+        <button
+          className="live-button"
+          title="Pick a starting point for one run (override)"
+          aria-label="Pick live starting point"
+          onClick={() => startLive("picker")}
+        >
+          <span className="codicon codicon-list-selection" aria-hidden="true" />
         </button>
         <button
           className="live-button live-button-stop"
-          title="Stop live and reset live state"
+          title="Stop all live sessions and reset live state"
           onClick={stopLive}
         >
           <span className="codicon codicon-debug-stop" aria-hidden="true" />{" "}
@@ -953,7 +1011,12 @@ export default function App() {
 
       {settingsOpen ? (
         <div className="main">
-          <SettingsPanel settings={settings} onUpdate={updateSetting} />
+          <SettingsPanel
+              settings={settings}
+              onUpdate={updateSetting}
+              liveSessions={liveSessions}
+              onStopSide={stopLiveSide}
+            />
         </div>
       ) : (
       <div className="main">
@@ -1026,8 +1089,14 @@ export default function App() {
                       wire.fromId !== activeId && wire.toId !== activeId);
                   const hot = neighbourIds !== null &&
                     (wire.fromId === activeId || wire.toId === activeId);
-                  const lit = litId !== null &&
-                    to.display.memberIds.includes(litId);
+                  const lit = (litId !== null &&
+                    to.display.memberIds.includes(litId))
+                    || (crossWire !== null && wire.fromId !== undefined
+                      && crossWire.split("->")[1] !== undefined
+                      && to.display.memberIds.includes(
+                        crossWire.split("->")[1])
+                      && from.display.memberIds.includes(
+                        crossWire.split("->")[0]));
                   return (
                     <g key={`${wire.fromId}->${wire.toId}`}>
                       <path

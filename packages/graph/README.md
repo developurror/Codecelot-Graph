@@ -68,14 +68,18 @@ probe a function inside it instead.
 ## Live lighting
 
 **Start live** lights nodes in the order they run while you use
-the app. It always asks for a starting point; the last choice (or
-configured source) is first and preselected, never forced, so a
-failed choice can immediately be replaced by another. **Stop** is
-always visible beside it and resets live state from running,
-starting, error, or stuck states: it detaches the inspector, kills
-a spawned process group, stops a compose service the runner
-started, and clears lit badges, queued events, and the error
-banner. Auto-detection offers, in order:
+the app. Backend and frontend sessions run **simultaneously**:
+configure both sides in Settings → Live run (Backend source,
+Frontend source) and Start live starts them together, one merged
+timeline, hits tagged backend/frontend, a frontend api call
+followed by its backend route reading as one chain. The picker
+button beside Start live overrides for one run: its first entry,
+**Use settings configuration**, shows the configured summary
+(e.g. Backend: Docker sample · Frontend: Browser
+localhost:3000); entries below add/restart one side, running
+sides are marked, and each running side has its own Stop entry.
+**Stop** stops all sessions and resets live state. Starting
+points:
 
 - **Docker: run with inspector (temporary override)** — when a
   compose file (`docker-compose.yml`, `docker-compose.yaml`,
@@ -152,7 +156,8 @@ Settings, when you want a preferred starting point preselected:
 
 ```json
 {
-  "codecelotGraph.liveRunSource": "auto",
+  "codecelotGraph.liveBackendSource": "compose",
+  "codecelotGraph.liveFrontendSource": "browser",
   "codecelotGraph.livePackageScript": "dev",
   "codecelotGraph.liveComposeFile": "docker-compose.yml",
   "codecelotGraph.liveComposeService": "server",
@@ -166,8 +171,10 @@ Settings, when you want a preferred starting point preselected:
 }
 ```
 
-`liveRunSource` is `auto`, `package`, `compose`, `command`, or `browser`;
-the configured source is preselected in the picker, not forced.
+`liveBackendSource` is `auto`, `compose`, `package`, `command`,
+`attach`, or `off`; `liveFrontendSource` is `off`, `browser`, or
+`browserCdp`. Start live starts every configured side together.
+The older single `liveRunSource` migrates to the matching side.
 `livePackageScript`, `liveComposeFile`, and `liveComposeService`
 pin the preferred script/file/service; empty means auto-detect.
 The older `liveMode` (`spawn`/`attach`) preselects the plain
