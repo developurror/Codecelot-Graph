@@ -21,12 +21,16 @@ import {
   sourceIndexForFile, type DecodedSourceMap,
 } from "../../shared/src/sourceMap.ts";
 import { appendNodeOptions } from "../../shared/src/liveRun.ts";
+import { sanitizeTrackedValues } from "../../shared/src/timeline.ts";
 
 export interface LiveSession {
   stop: () => void;
 }
 
-type OnNode = (nodeId: string) => void;
+// Tracked values captured at a hit: primitive frame locals,
+// capped and redacted in shared timeline sanitization.
+export type LiveHitValues = Record<string, string>;
+type OnNode = (nodeId: string, values?: LiveHitValues) => void;
 type OnState = (running: boolean, note: string) => void;
 
 const CONFIG = {
@@ -219,12 +223,16 @@ function connectInspector(
     }, armed);
   };
 
-  const lightNode = (nodeId: string) => {
+  const lightNode = (nodeId: string, values?: LiveHitValues): boolean => {
     const now = Date.now();
-    if (now - (lastLitAt.get(nodeId) ?? 0) < CONFIG.lightCoalesceMillis) return;
+    if (now - (lastLitAt.get(nodeId) ?? 0) < CONFIG.lightCoalesceMillis) {
+      return false;
+    }
     lastLitAt.set(nodeId, now);
-    onNode(nodeId);
+    onNode(nodeId, values);
+    return true;
   };
+  const lastCaptureAt = new Map<string, number>();
 
   const coolDown = (armed: ArmedBreakpoint) => {
     if (armed.breakpointId) {
@@ -383,6 +391,10 @@ function connectInspector(
         callFrames?: Array<{
           functionName?: string;
           location?: { lineNumber?: number };
+          scopeChain?: Array<{
+            type?: string;
+            object?: { objectId?: string };
+          }>;
         }>;
       };
     };
@@ -480,10 +492,10 @@ function connectInspector(
         }
       }
       if (message.method === "Debugger.paused") {
-        send("Debugger.resume");
         const now = Date.now();
         const frame = message.params?.callFrames?.[0];
         const frameLine = frame?.location?.lineNumber;
+        const validHits: ArmedBreakpoint[] = [];
         for (const breakpointId of message.params?.hitBreakpoints ?? []) {
           const armed = breakpoints.get(breakpointId);
           if (!armed) continue;
@@ -518,8 +530,63 @@ function connectInspector(
           armed.hitTimes = armed.hitTimes
             .filter((at) => now - at < CONFIG.hotWindowMillis);
           armed.hitTimes.push(now);
-          lightNode(armed.nodeId);
-          if (armed.hitTimes.length > CONFIG.hotHitLimit) coolDown(armed);
+          validHits.push(armed);
+        }
+        const finishHits = (values?: LiveHitValues) => {
+          for (const armed of validHits) {
+            lightNode(armed.nodeId, values);
+            if (armed.hitTimes.length > CONFIG.hotHitLimit) coolDown(armed);
+          }
+        };
+        // Capture primitive locals from the top frame for the
+        // timeline, at most a few times a second per node so a hot
+        // function is not held paused on every hit. Resume happens
+        // after capture, or on a short deadline, whichever first.
+        const captureNode = validHits[0]?.nodeId;
+        const localScope = frame?.scopeChain?.find(
+          (scope) => scope.type === "local" && scope.object?.objectId);
+        const captureDue = captureNode !== undefined
+          && now - (lastCaptureAt.get(captureNode) ?? 0) >= 250;
+        if (localScope?.object?.objectId && captureDue && !closed) {
+          lastCaptureAt.set(captureNode, now);
+          let resumed = false;
+          const resume = (values?: LiveHitValues) => {
+            if (resumed) return;
+            resumed = true;
+            send("Debugger.resume");
+            finishHits(values);
+          };
+          const deadline = setTimeout(() => resume(undefined), 150);
+          send("Runtime.getProperties", {
+            objectId: localScope.object.objectId,
+            ownProperties: true,
+            generatePreview: false,
+          }, undefined, (result) => {
+            clearTimeout(deadline);
+            const raw: Record<string, unknown> = {};
+            const properties = Array.isArray(result.result)
+              ? result.result as Array<{
+                name?: string;
+                value?: { type?: string; value?: unknown; description?: string };
+              }>
+              : [];
+            for (const property of properties) {
+              if (!property.name || !property.value) continue;
+              const { type, value, description } = property.value;
+              if (type === "string" || type === "number"
+                || type === "boolean") {
+                raw[property.name] = value;
+              } else if (type === "undefined") {
+                raw[property.name] = "undefined";
+              } else if (description && type !== "function") {
+                raw[property.name] = description;
+              }
+            }
+            resume(sanitizeTrackedValues(raw));
+          });
+        } else {
+          send("Debugger.resume");
+          finishHits(undefined);
         }
       }
     } catch {

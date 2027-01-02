@@ -19,6 +19,11 @@ import {
 import { NodeCard } from "./components/NodeCard";
 import { OcelotMark } from "./components/OcelotMark";
 import { SidePanel } from "./components/SidePanel";
+import { TimelineBar } from "./components/TimelineBar";
+import {
+  appendTimelineEvent, clampScrubIndex, filterTimeline,
+  sanitizeTrackedValues, trackedValuesAt, type TimelineEvent,
+} from "../../../shared/src/timeline";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { DEFAULT_SETTINGS } from "../../../shared/src/settings";
 import type { MockEditorSync } from "./components/ProbePanel";
@@ -62,6 +67,34 @@ export default function App() {
   const [selectedDisplayId, setSelectedDisplayId] = useState<string | null>(null);
   // Live hits per node this session, for route/performance panels.
   const [liveHits, setLiveHits] = useState<Record<string, number>>({});
+  // Debug timeline: recorded hits, scrub position (null follows
+  // live), replay, and the shift-click multi-selection filtering it.
+  const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
+  const [timelineDropped, setTimelineDropped] = useState(0);
+  const [scrubIndex, setScrubIndex] = useState<number | null>(null);
+  const [replaying, setReplaying] = useState(false);
+  const [multiSelected, setMultiSelected] = useState<ReadonlySet<string>>(
+    new Set());
+  const timelineSeq = useRef(0);
+  const scrubRef = useRef<number | null>(null);
+  useEffect(() => { scrubRef.current = scrubIndex; }, [scrubIndex]);
+  const recordTimeline = useCallback((
+    nodeId: string, kind: TimelineEvent["kind"],
+    values?: Record<string, string>, error?: boolean, label?: string,
+  ) => {
+    timelineSeq.current += 1;
+    const event: TimelineEvent = {
+      id: timelineSeq.current, nodeId, atMillis: Date.now(), kind,
+      values: sanitizeTrackedValues(values), error, label,
+    };
+    setTimeline((old) => {
+      const appended = appendTimelineEvent(old, event);
+      if (appended.dropped) {
+        setTimelineDropped((count) => count + appended.dropped);
+      }
+      return appended.events;
+    });
+  }, []);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [hoverId, setHoverId] = useState<string | null>(null);
@@ -145,12 +178,20 @@ export default function App() {
   const applyProbeResult = useCallback(
     (result: ProbeResult) => {
       setProbeResult(result);
+      for (const entry of result.results) {
+        if (entry.status === "not-run") continue;
+        recordTimeline(entry.nodeId, "probe",
+          entry.status === "error"
+            ? { error: entry.errorText ?? "error" }
+            : { value: entry.valueText ?? "ok" },
+          entry.status === "error");
+      }
       enqueueLit(
         result.results.filter((entry) => entry.status !== "not-run").map((entry) => entry.nodeId),
         350,
       );
     },
-    [enqueueLit],
+    [enqueueLit, recordTimeline],
   );
 
   // Host messages in, "ready" out. Demo mode needs neither.
@@ -189,7 +230,12 @@ export default function App() {
           setLiveHits((old) => ({
             ...old, [message.nodeId]: (old[message.nodeId] ?? 0) + 1,
           }));
-          enqueueLit([message.nodeId], 180);
+          recordTimeline(message.nodeId,
+            message.source === "debugger" ? "debugger" : "live",
+            message.values, false, message.label);
+          if (scrubRef.current === null) {
+            enqueueLit([message.nodeId], 180);
+          }
           break;
         case "liveState":
           if (message.reset) clearLiveVisuals();
@@ -222,7 +268,8 @@ export default function App() {
     window.addEventListener("message", onMessage);
     postToHost({ type: "ready" });
     return () => window.removeEventListener("message", onMessage);
-  }, [isDemo, applyProbeResult, enqueueLit, clearLiveVisuals, showToast]);
+  }, [isDemo, applyProbeResult, enqueueLit, clearLiveVisuals, showToast,
+    recordTimeline]);
 
   // Demo live mode: walk the export chain on a timer.
   useEffect(() => {
@@ -232,11 +279,13 @@ export default function App() {
     const order = callOrder(index, entry.id);
     let step = 0;
     const timer = window.setInterval(() => {
-      enqueueLit([order[step % order.length]], 600);
+      const nodeId = order[step % order.length];
+      recordTimeline(nodeId, "live", { step: String(step) });
+      if (scrubRef.current === null) enqueueLit([nodeId], 600);
       step += 1;
     }, 700);
     return () => window.clearInterval(timer);
-  }, [isDemo, liveRunning, index, enqueueLit]);
+  }, [isDemo, liveRunning, index, enqueueLit, recordTimeline]);
 
   // Escape clears the focused chain.
   useEffect(() => {
@@ -352,8 +401,24 @@ export default function App() {
     setFocusId(null);
   };
 
-  const selectDisplay = (display: DisplayNode) => {
+  const selectDisplay = (display: DisplayNode, shiftKey = false) => {
     if (dragMoved.current) return; // that press was a drag, not a click
+    if (shiftKey) {
+      // Multi-select for the timeline chain filter; groups toggle
+      // all their members. No reveal, no drill.
+      setMultiSelected((old) => {
+        const next = new Set(old);
+        const allIn = display.memberIds.every((id) => next.has(id));
+        for (const id of display.memberIds) {
+          if (allIn) next.delete(id);
+          else next.add(id);
+        }
+        return next;
+      });
+      if (display.realNodeId) setSelectedId(display.realNodeId);
+      setSelectedDisplayId(display.id);
+      return;
+    }
     // Containers and edge stubs select first so the side panel can
     // summarize them; double-click (or Open scope) drills in.
     setSelectedDisplayId(display.id);
@@ -642,6 +707,41 @@ export default function App() {
           : null,
     },
   ];
+
+  const filteredTimeline = useMemo(
+    () => filterTimeline(timeline, multiSelected),
+    [timeline, multiSelected]);
+  const effectiveScrub = clampScrubIndex(
+    scrubIndex, filteredTimeline.length);
+  const scrubEvent = filteredTimeline.length
+    ? filteredTimeline[effectiveScrub ?? filteredTimeline.length - 1]
+    : undefined;
+  // Scrubbing lights the hit node and points the panel at it,
+  // without revealing in the editor or re-running anything.
+  useEffect(() => {
+    if (effectiveScrub === null || !scrubEvent) return;
+    setLitId(scrubEvent.nodeId);
+    setSelectedId(scrubEvent.nodeId);
+  }, [effectiveScrub, scrubEvent]);
+  useEffect(() => {
+    if (!replaying) return;
+    const timer = window.setInterval(() => {
+      setScrubIndex((current) => {
+        const at = current ?? 0;
+        if (at >= filteredTimeline.length - 1) {
+          setReplaying(false);
+          return null;
+        }
+        return at + 1;
+      });
+    }, 650);
+    return () => window.clearInterval(timer);
+  }, [replaying, filteredTimeline.length]);
+  const trackedAtScrub = useMemo(
+    () => trackedValuesAt(
+      filteredTimeline, [...multiSelected],
+      effectiveScrub ?? filteredTimeline.length - 1),
+    [filteredTimeline, multiSelected, effectiveScrub]);
 
   return (
     <div className="app">
@@ -954,7 +1054,8 @@ export default function App() {
                     budgetMillis={display.realNodeId
                       ? budgets[display.realNodeId]
                       : undefined}
-                    selected={selectedDisplay?.id === display.id}
+                    selected={selectedDisplay?.id === display.id
+                      || display.memberIds.some((id) => multiSelected.has(id))}
                     highlighted={highlightedId !== null &&
                       display.memberIds.includes(highlightedId)}
                     lit={litInside}
@@ -1029,6 +1130,9 @@ export default function App() {
               postToHost({ type: "openMockEditor", nodeId, inputName, jsonText })}
             mockSync={mockSync}
             mockDefaultView={settings.mockDefaultView}
+            timelineHit={scrubEvent
+              && scrubEvent.nodeId === selectedDisplay.realNodeId
+              ? scrubEvent : undefined}
           />
         )}
         {toast && (
@@ -1053,6 +1157,39 @@ export default function App() {
           </div>
         )}
       </div>
+      )}
+
+      {!settingsOpen && mode === "debug"
+        && (timeline.length > 0 || liveRunning) && (
+        <TimelineBar
+          events={filteredTimeline}
+          totalEvents={timeline.length}
+          dropped={timelineDropped}
+          scrubIndex={effectiveScrub}
+          playing={replaying}
+          selectedCount={multiSelected.size}
+          tracked={trackedAtScrub}
+          nodeName={(nodeId) => nodeById.get(nodeId)?.name ?? nodeId}
+          onScrub={(at) => { setReplaying(false); setScrubIndex(at); }}
+          onPlayPause={() => {
+            if (!replaying && effectiveScrub === null) setScrubIndex(0);
+            setReplaying((playing) => !playing);
+          }}
+          onStep={(delta) => {
+            setReplaying(false);
+            const at = (effectiveScrub
+              ?? filteredTimeline.length - 1) + delta;
+            setScrubIndex(at >= filteredTimeline.length - 1
+              ? null : Math.max(0, at));
+          }}
+          onClear={() => {
+            setTimeline([]);
+            setTimelineDropped(0);
+            setScrubIndex(null);
+            setReplaying(false);
+          }}
+          onClearSelection={() => setMultiSelected(new Set())}
+        />
       )}
 
       <footer className="footer">

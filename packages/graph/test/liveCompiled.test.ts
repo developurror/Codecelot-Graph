@@ -105,13 +105,16 @@ test("attach lights compiled dist nodes by name, banner counts armed", async () 
     const loadFeed = index.nodes.find((node) => node.name === "loadFeed");
     assert.ok(loadFeed, JSON.stringify(index.nodes.map((n) => n.name)));
     const lit: string[] = [];
+    const captured: Array<Record<string, string> | undefined> = [];
     const states: string[] = [];
     const session = startLiveAttach(
       { attachUrl: url, workspaceRoot: dir }, index,
-      (nodeId) => lit.push(nodeId),
+      (nodeId, values) => { lit.push(nodeId); captured.push(values); },
       (_running, note) => states.push(note));
     const deadline = Date.now() + 6000;
-    while (!lit.includes(loadFeed.id) && Date.now() < deadline) {
+    while ((!lit.includes(loadFeed.id)
+      || !captured.some((values) => values?.page === "1"))
+      && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     assert.ok(lit.includes(loadFeed.id),
@@ -119,6 +122,9 @@ test("attach lights compiled dist nodes by name, banner counts armed", async () 
       `states ${states.join(" | ")}`);
     assert.ok(states.some((note) => /armed/.test(note)),
       `expected armed count banner, got ${states.join(" | ")}`);
+    // Timeline tracked values: primitive locals at the breakpoint.
+    assert.ok(captured.some((values) => values?.page === "1"),
+      `expected captured local page=1, got ${JSON.stringify(captured)}`);
     session.stop();
   } finally {
     child.kill();
