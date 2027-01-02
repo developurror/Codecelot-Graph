@@ -11,7 +11,11 @@ import {
   buildBrowserDebugConfig, waitForPortListening,
   clientArmableNodes, resolveBrowserAttachPort,
   classifyFirefoxExecutable, firefoxLaunchFailureGuidance,
-  FIREFOX_DEV_PROFILE_PREFS, firefoxDevProfileDir,
+  FIREFOX_DEV_PROFILE_NAME, FIREFOX_DEV_PROFILE_PREFS,
+  buildFirefoxCreateProfileCommand, firefoxDevProfileDir,
+  classifyFirefoxLock, firefoxProfilesIniPath,
+  parseFirefoxProfilePath,
+  parseParentLockPid, resolveFirefoxProfileDir,
   firefoxTmpDir, pickFirefoxExecutable,
   detectWebRoot, firefoxPathMappings, frontendScriptUrls,
   pickBrowserTarget, pickMainBundle, shouldAutoContinue,
@@ -432,7 +436,7 @@ test("attach auto-launch command per browser family", () => {
     args: [
       "--profile",
       "/home/u/snap/firefox/common/codecelot-graph-dev-profile",
-      "-no-remote",
+      "--new-instance",
       "-start-debugger-server", "6000", "http://localhost:3000",
     ],
   });
@@ -488,7 +492,7 @@ test("auto-launch failure guidance: running instance, flags, spawn", () => {
   const firefox = browserAutoLaunchFailureGuidance({
     kind: "firefox", port: 6000, url: "http://localhost:3000",
   });
-  assert.match(firefox, /separate dev profile, -no-remote/);
+  assert.match(firefox, /separate dev profile, --new-instance/);
   assert.match(firefox, /should not need quitting/);
   assert.match(firefox, /quit Firefox completely/);
   const spawn = browserAutoLaunchFailureGuidance({
@@ -523,4 +527,66 @@ test("firefox dev profile dir respects snap confinement, prefs seeded", () => {
     /devtools\.chrome\.enabled", true/);
   assert.match(FIREFOX_DEV_PROFILE_PREFS,
     /devtools\.debugger\.prompt-connection", false/);
+});
+
+test("snap firefox: registered named profile, not --profile path", () => {
+  // -no-remote was removed in Firefox 131; --new-instance and
+  // a profiles.ini-registered name are the supported route.
+  assert.deepEqual(buildBrowserAutoLaunchCommand({
+    kind: "firefox", url: "http://localhost:3000", port: 6000,
+    executable: "/snap/bin/firefox",
+    profileName: FIREFOX_DEV_PROFILE_NAME,
+    profileDir: "/ignored",
+  }).args, [
+    "-P", "codecelot-graph-dev", "--new-instance",
+    "-start-debugger-server", "6000", "http://localhost:3000",
+  ]);
+  assert.deepEqual(buildFirefoxCreateProfileCommand({
+    executable: "/snap/bin/firefox",
+  }), {
+    command: "/snap/bin/firefox",
+    args: ["--new-instance", "-CreateProfile", "codecelot-graph-dev"],
+  });
+  assert.equal(firefoxProfilesIniPath({
+    kind: "snap", homeDir: "/home/u",
+  }), "/home/u/snap/firefox/common/.mozilla/firefox/profiles.ini");
+  const ini = [
+    "[Profile1]", "Name=default-release", "IsRelative=1",
+    "Path=abc.default-release", "",
+    "[Profile0]", "Name=codecelot-graph-dev", "IsRelative=1",
+    "Path=xyz.codecelot-graph-dev", "Default=1", "",
+    "[General]", "StartWithLastProfile=1",
+  ].join("\n");
+  assert.equal(parseFirefoxProfilePath(ini, "codecelot-graph-dev"),
+    "xyz.codecelot-graph-dev");
+  assert.equal(parseFirefoxProfilePath(ini, "missing"), undefined);
+  assert.equal(resolveFirefoxProfileDir(
+    "/home/u/snap/firefox/common/.mozilla/firefox/profiles.ini",
+    "xyz.codecelot-graph-dev"),
+  "/home/u/snap/firefox/common/.mozilla/firefox/" +
+    "xyz.codecelot-graph-dev");
+  assert.equal(resolveFirefoxProfileDir("/a/profiles.ini", "/abs/p"),
+    "/abs/p");
+});
+
+test("stale parentlock pid parsing and stderr in guidance", () => {
+  assert.equal(parseParentLockPid("127.0.1.1:+12345"), 12345);
+  assert.equal(parseParentLockPid("garbage"), undefined);
+  const guidance = browserAutoLaunchFailureGuidance({
+    kind: "firefox", port: 6000, url: "http://localhost:3000",
+    stderrTail: "Firefox is already running",
+  });
+  assert.match(guidance, /already running/);
+  assert.match(guidance, /quit Firefox completely/);
+});
+
+test("firefox lock classification: stale vs live vs none", () => {
+  assert.equal(classifyFirefoxLock({ lockPresent: false }), "none");
+  assert.equal(classifyFirefoxLock({
+    lockPresent: true, pid: 123, pidAlive: true,
+  }), "live");
+  assert.equal(classifyFirefoxLock({
+    lockPresent: true, pid: 123, pidAlive: false,
+  }), "stale");
+  assert.equal(classifyFirefoxLock({ lockPresent: true }), "stale");
 });

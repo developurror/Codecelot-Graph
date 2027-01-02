@@ -6,8 +6,8 @@
 import * as vscode from "vscode";
 import { execFile, spawn } from "node:child_process";
 import {
-  existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
-  writeFileSync,
+  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync,
+  readlinkSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { connect } from "node:net";
@@ -38,8 +38,12 @@ import {
   clientArmableNodes, resolveBrowserAttachPort,
   detectWebRoot, pickMainBundle, frontendScriptUrls,
   FIREFOX_EXECUTABLE_CANDIDATES, firefoxLaunchFailureGuidance,
-  FIREFOX_DEV_PROFILE_PREFS, firefoxDevProfileDir,
-  firefoxTmpDir, pickFirefoxExecutable,
+  FIREFOX_DEV_PROFILE_NAME, FIREFOX_DEV_PROFILE_PREFS,
+  FIREFOX_PROFILE_LOCK_FILES, buildFirefoxCreateProfileCommand,
+  firefoxDevProfileDir, firefoxProfilesIniPath,
+  classifyFirefoxLock, firefoxTmpDir,
+  parseFirefoxProfilePath, parseParentLockPid,
+  pickFirefoxExecutable, resolveFirefoxProfileDir,
   shouldAutoContinue, userActionNodesFor,
   type FirefoxInstallKind,
   type FrontendPreflight, type WebRootCandidate,
@@ -81,6 +85,77 @@ function safeRealpath(candidate: string): string | undefined {
     return realpathSync(candidate);
   } catch {
     return undefined;
+  }
+}
+
+// Seed debugger prefs into a dev profile without clobbering
+// changes made inside it: append only the missing lines.
+function seedFirefoxDevPrefs(profileDir: string): void {
+  try {
+    mkdirSync(profileDir, { recursive: true });
+    const prefsPath = path.join(profileDir, "prefs.js");
+    const existing = existsSync(prefsPath)
+      ? readFileSync(prefsPath, "utf8") : "";
+    const missing = FIREFOX_DEV_PROFILE_PREFS.split("\n")
+      .filter((line) => line && !existing.includes(
+        line.split(",")[0].replace('user_pref("', "")));
+    if (!existing) writeFileSync(prefsPath, FIREFOX_DEV_PROFILE_PREFS);
+    else if (missing.length) {
+      appendFileSync(prefsPath, missing.join("\n") + "\n");
+    }
+  } catch { /* launch guidance covers a profile failure */ }
+}
+
+function firefoxLockState(profileDir: string) {
+  for (const name of FIREFOX_PROFILE_LOCK_FILES) {
+    const lockPath = path.join(profileDir, name);
+    if (!existsSync(lockPath)) continue;
+    let pid: number | undefined;
+    try {
+      pid = parseParentLockPid(readlinkSync(lockPath));
+    } catch { /* regular file lock: no pid */ }
+    let pidAlive = false;
+    if (pid !== undefined) {
+      try {
+        process.kill(pid, 0);
+        pidAlive = true;
+      } catch { /* dead */ }
+    }
+    return classifyFirefoxLock({ lockPresent: true, pid, pidAlive });
+  }
+  return classifyFirefoxLock({ lockPresent: false });
+}
+
+function anyFirefoxProcessRunning(): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile("pgrep", ["-x", "firefox"], { timeout: 5_000 },
+      (error, stdout) => resolve(!error && stdout.trim().length > 0));
+  });
+}
+
+// A failed first launch leaves a stale .parentlock in the dev
+// profile; every later launch then shows "Firefox is already
+// running, but is not responding" -- even after quitting
+// Firefox fully, because the lock file stays. When the lock
+// is stale and no Firefox process runs, delete the whole dev
+// profile directory (ours and disposable; it may also be
+// half-created under snap) and let it be recreated clean.
+// Stale lock but Firefox running: remove lock files only.
+// Live lock: hands off.
+async function repairFirefoxDevProfile(
+  profileDir: string,
+): Promise<void> {
+  const state = firefoxLockState(profileDir);
+  if (state !== "stale") return;
+  if (!await anyFirefoxProcessRunning()) {
+    try {
+      rmSync(profileDir, { recursive: true, force: true });
+    } catch { /* fall through to lock removal */ }
+  }
+  for (const name of FIREFOX_PROFILE_LOCK_FILES) {
+    try {
+      rmSync(path.join(profileDir, name), { force: true });
+    } catch { /* already gone */ }
   }
 }
 
@@ -1035,40 +1110,97 @@ async function startLiveChosen(
             mkdirSync(userDataDir, { recursive: true });
           } catch { /* browser will report if it cannot use it */ }
         }
-        // Firefox: dedicated dev profile with -no-remote, so
-        // it opens as a second window beside the user's
-        // normal Firefox instead of forwarding into it.
-        // URL and port come from Settings (Browser URL /
-        // Browser attach port). The about:config debugger
-        // flags are per-profile, so seed them in prefs.js on
-        // first use; later changes in that profile stick.
+        // Firefox: dedicated dev profile with --new-instance
+        // (-no-remote was removed in Firefox 131), so it opens
+        // as a second window beside the user's normal Firefox.
+        // Confined installs (snap/flatpak) use a registered
+        // profile launched by name (-P): Firefox creates it
+        // inside its confinement, so no absolute --profile
+        // path crosses snap path translation -- that fallback
+        // to the locked default profile was the "already
+        // running" dialog. Native uses a profile folder.
+        // URL/port come from Settings; debugger prefs are
+        // per-profile, seeded without clobbering.
         let profileDir: string | undefined;
+        let profileName: string | undefined;
         if (browserKind === "firefox") {
-          profileDir = firefoxDevProfileDir({
-            kind: detectedFirefox?.kind,
-            globalStorageDir: context.globalStorageUri.fsPath,
-            homeDir: homedir(),
-          });
-          try {
-            mkdirSync(profileDir, { recursive: true });
-            const prefs = path.join(profileDir, "prefs.js");
-            if (!existsSync(prefs)) {
-              writeFileSync(prefs, FIREFOX_DEV_PROFILE_PREFS);
+          const kind = detectedFirefox?.kind;
+          if (kind === "snap" || kind === "flatpak") {
+            const iniPath = firefoxProfilesIniPath({
+              kind, homeDir: homedir(),
+            });
+            const readProfileDir = (): string | undefined => {
+              try {
+                const entry = parseFirefoxProfilePath(
+                  readFileSync(iniPath, "utf8"),
+                  FIREFOX_DEV_PROFILE_NAME);
+                return entry
+                  ? resolveFirefoxProfileDir(iniPath, entry)
+                  : undefined;
+              } catch {
+                return undefined;
+              }
+            };
+            profileDir = readProfileDir();
+            if (!profileDir) {
+              const create = buildFirefoxCreateProfileCommand({
+                executable,
+              });
+              await new Promise<void>((resolve) => {
+                execFile(create.command, create.args,
+                  { timeout: 20_000 }, () => resolve());
+              });
+              if (cb.isCancelled()) return;
+              profileDir = readProfileDir();
             }
-          } catch { /* launch guidance covers a profile failure */ }
+            if (profileDir) profileName = FIREFOX_DEV_PROFILE_NAME;
+          }
+          if (!profileName) {
+            profileDir = firefoxDevProfileDir({
+              kind,
+              globalStorageDir: context.globalStorageUri.fsPath,
+              homeDir: homedir(),
+            });
+          }
+          if (profileDir) {
+            await repairFirefoxDevProfile(profileDir);
+            if (cb.isCancelled()) return;
+            // The old unregistered snap dev-profile folder can
+            // hold the same stale lock; clear it too so no
+            // fallback path trips over it.
+            if (kind === "snap" || kind === "flatpak") {
+              const legacyDir = firefoxDevProfileDir({
+                kind,
+                globalStorageDir: context.globalStorageUri.fsPath,
+                homeDir: homedir(),
+              });
+              if (legacyDir !== profileDir) {
+                await repairFirefoxDevProfile(legacyDir);
+                if (cb.isCancelled()) return;
+              }
+            }
+            seedFirefoxDevPrefs(profileDir);
+          }
         }
         const launch = buildBrowserAutoLaunchCommand({
           kind: browserKind, url: browserUrl, port: attachPort,
-          executable, userDataDir, profileDir,
+          executable, userDataDir,
+          profileDir: profileName ? undefined : profileDir,
+          profileName,
         });
         cb.onState(true,
           `Live browser attach: no debugger server on ` +
           `127.0.0.1:${attachPort}, launching ${browserLabel} ` +
           "with its debugger flag and waiting for the port…");
         let spawnError: string | undefined;
+        let stderrTail = "";
         try {
           const child = spawn(launch.command, launch.args, {
-            detached: true, stdio: "ignore",
+            detached: true, stdio: ["ignore", "ignore", "pipe"],
+          });
+          child.stderr?.on("data", (chunk: Buffer) => {
+            stderrTail = (stderrTail + chunk.toString())
+              .slice(-2000);
           });
           child.on("error", (error) => {
             spawnError = error.message;
@@ -1087,7 +1219,7 @@ async function startLiveChosen(
         if (!listening) {
           cb.onState(false, browserAutoLaunchFailureGuidance({
             kind: browserKind, port: attachPort, url: browserUrl,
-            executable: launch.command, spawnError,
+            executable: launch.command, spawnError, stderrTail,
           }));
           return;
         }
