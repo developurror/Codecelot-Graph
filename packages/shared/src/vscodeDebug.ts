@@ -4,6 +4,9 @@
 
 import type { GraphIndex, GraphNode } from "./types.js";
 import { sanitizeTrackedValues } from "./timeline.ts";
+import { nodeAtLocation } from "./surfaces.ts";
+
+export { nodeAtLocation } from "./surfaces.ts";
 
 export interface DapStackFrame {
   id?: number;
@@ -27,25 +30,6 @@ export function parseStoppedEvent(message: unknown):
     threadId,
     reason: typeof body?.reason === "string" ? body.reason : "stopped",
   };
-}
-
-// Node containing a workspace-relative file/line, smallest range
-// wins so a nested handler beats its outer function.
-export function nodeAtLocation(
-  index: GraphIndex, file: string, line: number,
-): GraphNode | undefined {
-  const normalized = file.replace(/\\/g, "/");
-  let best: GraphNode | undefined;
-  for (const node of index.nodes) {
-    if (node.range.file !== normalized) continue;
-    if (line < node.range.startLine || line > node.range.endLine) continue;
-    if (!best
-      || node.range.endLine - node.range.startLine
-        < best.range.endLine - best.range.startLine) {
-      best = node;
-    }
-  }
-  return best;
 }
 
 // Stack frames mapped to nodes, top frame first, duplicates and

@@ -1875,3 +1875,13 @@ textarea:focus,
   color: #e06c6c;
   border: 1px solid #e06c6c;
 }
+.badge-diagnostic-error {
+  background: rgba(224, 108, 108, 0.18);
+  color: #e06c6c;
+  border: 1px solid #e06c6c;
+}
+.badge-diagnostic-warning {
+  background: rgba(224, 168, 62, 0.16);
+  color: #e0a83e;
+  border: 1px solid #e0a83e;
+}

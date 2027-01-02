@@ -48,6 +48,13 @@ interface Props {
   // Editor breakpoints inside this node (VS Code debugger sync).
   breakpointCount?: number;
   onToggleBreakpoint?: (nodeId: string) => void;
+  diagnostics?: { errors: number; warnings: number };
+  scmText?: string;
+  semantic?: {
+    calls: { name: string; nodeId?: string; detail: string }[];
+    note?: string;
+  };
+  onRequestSemantic?: (nodeId: string) => void;
 }
 
 function Section({ title, children }: {
@@ -334,6 +341,13 @@ export function SidePanel(props: Props) {
             {props.breakpointCount !== undefined && (
               <Row label="editor breakpoints" value={props.breakpointCount} />
             )}
+            {props.diagnostics
+              && (props.diagnostics.errors > 0
+                || props.diagnostics.warnings > 0) && (
+              <Row label="diagnostics"
+                value={`${props.diagnostics.errors} error(s), ` +
+                  `${props.diagnostics.warnings} warning(s)`} />
+            )}
           </Section>
           <Section title="Calls">
             <NodeList nodes={props.calls} empty="Calls nothing indexed."
@@ -343,6 +357,42 @@ export function SidePanel(props: Props) {
             <NodeList nodes={props.calledBy} empty="No indexed callers."
               onSelectNode={props.onSelectNode} />
           </Section>
+          {props.onRequestSemantic && (
+            <Section title="Semantic calls (VS Code / LSP)">
+              {props.semantic ? (
+                props.semantic.calls.length ? (
+                  <ul className="probe-results">
+                    {props.semantic.calls.map((call, at) => (
+                      <li key={`${call.name}-${at}`}>
+                        <button
+                          className="probe-result-row"
+                          title={call.detail}
+                          disabled={!call.nodeId}
+                          onClick={() => call.nodeId
+                            && props.onSelectNode(call.nodeId)}
+                        >
+                          <span className="probe-result-name">{call.name}</span>
+                          <span className="probe-result-value">{call.detail}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="node-muted">
+                    {props.semantic.note ?? "No outgoing calls reported."}
+                  </div>
+                )
+              ) : (
+                <button
+                  className="toolbar-button"
+                  title="Ask VS Code's language server for resolved outgoing calls"
+                  onClick={() => props.onRequestSemantic?.(node.id)}
+                >
+                  Ask VS Code (call hierarchy)
+                </button>
+              )}
+            </Section>
+          )}
           <button
             className="primary-button panel-cta"
             title="Reveal this node in the editor"
@@ -429,6 +479,9 @@ export function SidePanel(props: Props) {
       {kind === "diff" && (
         <>
           <Section title="Changes vs HEAD">
+            {props.scmText && (
+              <div className="node-muted">Git: {props.scmText}</div>
+            )}
             {!props.diff && <div className="node-muted">Reading git diff…</div>}
             {props.diff && !props.diff.isGitRepo && (
               <div className="probe-error">

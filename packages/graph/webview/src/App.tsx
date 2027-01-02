@@ -20,6 +20,8 @@ import { NodeCard } from "./components/NodeCard";
 import { OcelotMark } from "./components/OcelotMark";
 import { SidePanel } from "./components/SidePanel";
 import { TimelineBar } from "./components/TimelineBar";
+import { scmSummaryText } from "../../../shared/src/surfaces";
+import type { NodeDiagnostics, ScmSummary } from "../../../shared/src/types";
 import {
   appendTimelineEvent, clampScrubIndex, filterTimeline,
   sanitizeTrackedValues, trackedValuesAt, type TimelineEvent,
@@ -69,6 +71,14 @@ export default function App() {
   const [liveHits, setLiveHits] = useState<Record<string, number>>({});
   const [breakpointCounts, setBreakpointCounts] =
     useState<Record<string, number>>({});
+  const [diagnosticCounts, setDiagnosticCounts] =
+    useState<Record<string, NodeDiagnostics>>({});
+  const [scmSummary, setScmSummary] = useState<ScmSummary | undefined>(
+    undefined);
+  const [semantic, setSemantic] = useState<Record<string, {
+    calls: { name: string; nodeId?: string; detail: string }[];
+    note?: string;
+  }>>({});
   // Debug timeline: recorded hits, scrub position (null follows
   // live), replay, and the shift-click multi-selection filtering it.
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
@@ -257,6 +267,18 @@ export default function App() {
           break;
         case "breakpoints":
           setBreakpointCounts(message.counts);
+          break;
+        case "diagnostics":
+          setDiagnosticCounts(message.counts);
+          break;
+        case "scm":
+          setScmSummary(message.summary);
+          break;
+        case "semantic":
+          setSemantic((old) => ({
+            ...old,
+            [message.nodeId]: { calls: message.calls, note: message.note },
+          }));
           break;
         case "mockEditorSync":
           mockSyncSeq.current += 1;
@@ -1061,6 +1083,13 @@ export default function App() {
                       : undefined}
                     breakpointCount={display.memberIds.reduce(
                       (sum, id) => sum + (breakpointCounts[id] ?? 0), 0)}
+                    diagnostics={display.memberIds.reduce(
+                      (sum, id) => ({
+                        errors: sum.errors
+                          + (diagnosticCounts[id]?.errors ?? 0),
+                        warnings: sum.warnings
+                          + (diagnosticCounts[id]?.warnings ?? 0),
+                      }), { errors: 0, warnings: 0 })}
                     selected={selectedDisplay?.id === display.id
                       || display.memberIds.some((id) => multiSelected.has(id))}
                     highlighted={highlightedId !== null &&
@@ -1142,6 +1171,13 @@ export default function App() {
               : undefined}
             onToggleBreakpoint={isDemo ? undefined : (nodeId) =>
               postToHost({ type: "toggleBreakpoint", nodeId })}
+            diagnostics={selectedDisplay.realNodeId
+              ? diagnosticCounts[selectedDisplay.realNodeId] : undefined}
+            scmText={scmSummaryText(scmSummary)}
+            semantic={selectedDisplay.realNodeId
+              ? semantic[selectedDisplay.realNodeId] : undefined}
+            onRequestSemantic={isDemo ? undefined : (nodeId) =>
+              postToHost({ type: "requestSemantic", nodeId })}
             timelineHit={scrubEvent
               && scrubEvent.nodeId === selectedDisplay.realNodeId
               ? scrubEvent : undefined}

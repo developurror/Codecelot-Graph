@@ -23,6 +23,7 @@ interface Props {
   budgetMillis: number | undefined;
   // Editor breakpoints inside this card (VS Code debugger sync).
   breakpointCount?: number;
+  diagnostics?: { errors: number; warnings: number };
   selected: boolean;
   highlighted: boolean;
   lit: boolean;
@@ -101,6 +102,18 @@ export function NodeCard(props: Props) {
             {display.entryPoint && (
               <span className="badge badge-entry" title="Entry point">
                 entry
+              </span>
+            )}
+            {(props.diagnostics?.errors ?? 0) > 0 && (
+              <span className="badge badge-diagnostic-error"
+                title={`${props.diagnostics?.errors} error(s) from the language server`}>
+                ✖ {props.diagnostics?.errors}
+              </span>
+            )}
+            {(props.diagnostics?.warnings ?? 0) > 0 && (
+              <span className="badge badge-diagnostic-warning"
+                title={`${props.diagnostics?.warnings} warning(s) from the language server`}>
+                ⚠ {props.diagnostics?.warnings}
               </span>
             )}
             {(props.breakpointCount ?? 0) > 0 && (
