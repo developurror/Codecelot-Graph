@@ -3,7 +3,7 @@
 // owns the stable vscode.debug API calls; see docs/VSCODE_DEBUGGER.md.
 
 import type { GraphIndex, GraphNode } from "./types.js";
-import { sanitizeTrackedValues } from "./timeline.js";
+import { sanitizeTrackedValues } from "./timeline.ts";
 
 export interface DapStackFrame {
   id?: number;
