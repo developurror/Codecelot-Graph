@@ -18,8 +18,17 @@ export interface LiveSideState<S> {
   session?: S;
   choiceKind?: string;
   running: boolean;
+  failed: boolean;
   note: string;
   generation: number;
+}
+
+// A not-running note that reads as a failure. Configured sides
+// fail independently: backend running must never mask a failed
+// frontend note as expiring info (Semy's silent CDP failure).
+export function liveNoteIsError(note: string): boolean {
+  return /fail|error|could not|cannot|already in use|not available|no services|no compose|no scripts|no client|no workspace|not found|closed|unreachable|refused/i
+    .test(note);
 }
 
 // Per-side session registry. Replacing a side stops only that
@@ -30,7 +39,7 @@ export class LiveSessionManager<S extends { stop: () => void }> {
   private state(side: LiveSide): LiveSideState<S> {
     let entry = this.sides.get(side);
     if (!entry) {
-      entry = { running: false, note: "", generation: 0 };
+      entry = { running: false, failed: false, note: "", generation: 0 };
       this.sides.set(side, entry);
     }
     return entry;
@@ -56,6 +65,7 @@ export class LiveSessionManager<S extends { stop: () => void }> {
     entry.session = session;
     entry.choiceKind = choiceKind;
     entry.running = true;
+    entry.failed = false;
   }
 
   session(side: LiveSide): S | undefined {
@@ -70,6 +80,7 @@ export class LiveSessionManager<S extends { stop: () => void }> {
     const entry = this.state(side);
     entry.running = running;
     entry.note = note;
+    entry.failed = !running && liveNoteIsError(note);
     if (!running) {
       entry.session = undefined;
       entry.choiceKind = undefined;
@@ -101,17 +112,18 @@ export class LiveSessionManager<S extends { stop: () => void }> {
       .join(" · ");
   }
 
-  summary(): Record<LiveSide, { running: boolean; note: string }> {
-    return {
-      backend: {
-        running: this.isRunning("backend"),
-        note: this.state("backend").note,
-      },
-      frontend: {
-        running: this.isRunning("frontend"),
-        note: this.state("frontend").note,
-      },
-    };
+  anyFailed(): boolean {
+    return LIVE_SIDES.some((side) => this.state(side).failed);
+  }
+
+  summary(): Record<LiveSide,
+    { running: boolean; failed: boolean; note: string }> {
+    const side = (name: LiveSide) => ({
+      running: this.isRunning(name),
+      failed: this.state(name).failed,
+      note: this.state(name).note,
+    });
+    return { backend: side("backend"), frontend: side("frontend") };
   }
 
   // Stop one side only. Returns an error string when the
@@ -123,6 +135,7 @@ export class LiveSessionManager<S extends { stop: () => void }> {
     entry.session = undefined;
     entry.choiceKind = undefined;
     entry.running = false;
+    entry.failed = false;
     try {
       session?.stop();
       return "";

@@ -26,7 +26,8 @@ import {
   type LiveSession,
 } from "./live.js";
 import {
-  BROWSER_SESSION_NAME, buildBrowserDebugConfig, clientArmableNodes,
+  BROWSER_KIND_LABELS, BROWSER_SESSION_NAME,
+  buildBrowserDebugConfig, clientArmableNodes,
   detectWebRoot, shouldAutoContinue, userActionNodesFor,
   type WebRootCandidate,
 } from "../../shared/src/browserLive.ts";
@@ -81,6 +82,7 @@ function postLiveState(noteOverride?: string, reset = false): void {
     type: "liveState",
     running: liveSessions.anyRunning(),
     note: noteOverride ?? liveSessions.combinedNote(),
+    failed: liveSessions.anyFailed() || undefined,
     reset: reset || undefined,
     sessions: liveSessions.summary(),
   });
@@ -166,7 +168,8 @@ function readSettings(context: vscode.ExtensionContext): GraphSettings {
     "gridOn", "hideFilteredDefault", "liveRunSource", "liveBackendSource", "liveFrontendSource",
     "liveComposeFile",
     "liveComposeService", "livePackageScript", "liveCommand",
-    "liveAttachUrl", "liveBrowserUrl", "liveBrowserDebugType",
+    "liveAttachUrl", "liveBrowserUrl", "liveBrowserKind",
+    "liveBrowserExecutable", "liveBrowserDebugType",
     "liveBrowserWebRoot", "liveBrowserCdpUrl",
     "probeTimeoutMs", "mockDefaultView",
   ]) {
@@ -900,16 +903,33 @@ async function startLiveChosen(
     browserArmedBreakpoints = added;
     browserArmedNodeIds = armedIds;
     vscode.debug.addBreakpoints(added);
+    const browserKind = settings.liveBrowserKind;
+    const browserLabel = BROWSER_KIND_LABELS[browserKind];
+    if (browserKind === "firefox"
+      && !vscode.extensions.getExtension(
+        "firefox-devtools.vscode-firefox-debug")) {
+      cb.onState(false,
+        "Live browser: Firefox live needs the Debugger for " +
+        "Firefox extension (firefox-devtools.vscode-firefox-debug), " +
+        "which is not installed. Install it from the Extensions " +
+        "view, or pick a Chromium-family browser in Settings " +
+        "→ Live run → Frontend browser. The backend side is " +
+        "unaffected.");
+      return;
+    }
     const debugType = stringSetting(
       config, "liveBrowserDebugType", "chrome");
     const debugConfig = buildBrowserDebugConfig({
       url: browserUrl,
       webRoot: webRoot ? path.join(root, webRoot) : root,
       debugType,
+      kind: browserKind,
+      executable: settings.liveBrowserExecutable,
     });
     cb.onState(true,
-      `Live browser: launching ${browserUrl} through the VS Code ` +
-      `debugger (${debugType}), ${armedIds.size} client node(s) ` +
+      `Live browser: launching ${browserLabel} on ${browserUrl} ` +
+      `through the VS Code debugger (${debugConfig.type}), ` +
+      `${armedIds.size} client node(s) ` +
       "armed" + (webRoot ? ` under ${webRoot}/` : "") +
       ". Click around the app; hit nodes light and the page " +
       "keeps running. Stop live ends the session and removes " +
@@ -926,14 +946,21 @@ async function startLiveChosen(
       vscode.debug.removeBreakpoints(added);
       browserArmedBreakpoints = [];
       browserArmedNodeIds = new Set();
-      cb.onState(false,
-        `Live browser: VS Code could not start a "${debugType}" ` +
-        "debug session. This editor may not provide that debug " +
-        "type (forks sometimes use pwa-chrome: set " +
-        "codecelotGraph.liveBrowserDebugType), or Chrome is not " +
-        "installed. The Browser CDP attach option works without " +
-        "the debugger: start Chrome with " +
-        "--remote-debugging-port=9222 and pick it instead.");
+      cb.onState(false, browserKind === "firefox"
+        ? "Live browser: VS Code could not start a Firefox debug " +
+          "session. Check the Debugger for Firefox extension is " +
+          "enabled and Firefox is installed (set Frontend browser " +
+          "executable in Settings if it lives elsewhere), or pick " +
+          "a Chromium-family browser instead. The backend side " +
+          "is unaffected."
+        : `Live browser: VS Code could not start a "${debugConfig.type}" ` +
+          `debug session for ${browserLabel}. This editor may not ` +
+          "provide that debug type (forks sometimes use pwa-chrome: " +
+          "set codecelotGraph.liveBrowserDebugType), or the browser " +
+          "is not installed (set Frontend browser executable in " +
+          "Settings). Browser CDP attach (Chromium only) works " +
+          "without the debugger: start a Chromium browser with " +
+          "--remote-debugging-port=9222 and pick it instead.");
       return;
     }
     cb.register({
@@ -1154,11 +1181,13 @@ async function startLiveChosen(
   const clientCount = clientArmableNodes(
     index, browserWebRoot ?? "").length;
   items.push({
-    label: "Browser (frontend): VS Code debugger",
+    label: `Browser (frontend): ${BROWSER_KIND_LABELS[settings.liveBrowserKind]} via VS Code debugger`,
     description: `${browserUrl}` +
       (browserWebRoot ? ` · web root ${browserWebRoot}/` : "") +
       ` · ${clientCount} client node(s)`,
-    detail: "Launches Chrome through js-debug with breakpoints " +
+    detail: "Launches your configured browser (Settings → " +
+      "Frontend browser: Chrome/Edge/Opera/Brave/Chromium/Firefox) " +
+      "through the VS Code debugger with breakpoints " +
       "armed at client node bodies (Vue handlers, store actions, " +
       "api helpers). Hits light nodes and the page keeps " +
       "running; Stop removes the breakpoints we added. Make " +
@@ -1166,8 +1195,8 @@ async function startLiveChosen(
     choice: { kind: "browser" },
   });
   items.push({
-    label: "Browser CDP attach (9222)",
-    description: "Chrome already running with --remote-debugging-port",
+    label: "Browser CDP attach (9222, Chromium only)",
+    description: "Chromium browser already running with --remote-debugging-port; Firefox cannot use CDP",
     detail: "Fallback when the editor has no chrome debug type: " +
       "direct CDP to the page target, Vite source maps arm " +
       "client nodes, Stop detaches and the page keeps running.",
@@ -1183,8 +1212,8 @@ async function startLiveChosen(
       case "package": return `npm run ${choice.script}`;
       case "command": return `command ${command}`;
       case "attach": return `attach ${attachUrl}`;
-      case "browser": return `Browser ${browserUrl}`;
-      case "browserCdp": return `Browser CDP ${browserUrl}`;
+      case "browser": return `${BROWSER_KIND_LABELS[settings.liveBrowserKind]} ${browserUrl}`;
+      case "browserCdp": return `Browser CDP (Chromium) ${browserUrl}`;
       default: return choice.kind;
     }
   };

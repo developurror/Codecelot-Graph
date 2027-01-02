@@ -8,39 +8,68 @@ import type { GraphIndex, GraphNode } from "./types.js";
 
 export const BROWSER_SESSION_NAME = "Codecelot Graph: Browser (frontend)";
 
+export type BrowserKind =
+  "chrome" | "edge" | "opera" | "brave" | "chromium" | "firefox";
+
+export const BROWSER_KIND_LABELS: Record<BrowserKind, string> = {
+  chrome: "Chrome", edge: "Edge", opera: "Opera", brave: "Brave",
+  chromium: "Chromium", firefox: "Firefox",
+};
+
+// Default executable names for Chromium-family kinds js-debug
+// does not know by name; liveBrowserExecutable overrides.
+const BROWSER_EXECUTABLES: Partial<Record<BrowserKind, string>> = {
+  opera: "opera", brave: "brave-browser", chromium: "chromium",
+};
+
 export interface BrowserDebugConfig {
   name: string;
   type: string;
   request: "launch";
   url: string;
   webRoot: string;
-  sourceMaps: boolean;
-  // Keep the page running when our breakpoints hit is handled by
-  // auto-continue in the host; this only stops js-debug pausing
-  // on uncaught exceptions the user did not ask about.
-  pauseForSourceMap: boolean;
+  sourceMaps?: boolean;
+  pauseForSourceMap?: boolean;
+  runtimeExecutable?: string;
+  firefoxExecutable?: string;
 }
 
-// js-debug launch configuration for Chrome/Chromium. `type` is
-// "chrome" in current VS Code (js-debug), "pwa-chrome" in older
-// builds and some forks, "msedge" for Edge; the setting lets the
-// user pick what their editor actually provides. webRoot must be
-// the folder Vite serves from (the one holding index.html), or
-// source maps resolve to paths outside the workspace and frames
-// never map back to nodes.
+// Launch configuration per browser kind. Chromium family rides
+// js-debug ("chrome", "msedge" for Edge, runtimeExecutable for
+// Opera/Brave/Chromium). Firefox rides the Debugger for Firefox
+// extension (type "firefox"); without it VS Code cannot start
+// the session and the host names the extension to install.
+// liveBrowserDebugType stays an advanced override for forks
+// (pwa-chrome/pwa-msedge); Firefox ignores it.
 export function buildBrowserDebugConfig(options: {
   url: string;
   webRoot: string;
   debugType?: string;
+  kind?: BrowserKind;
+  executable?: string;
 }): BrowserDebugConfig {
-  return {
+  const kind = options.kind ?? "chrome";
+  const executable = options.executable?.trim() || undefined;
+  const base = {
     name: BROWSER_SESSION_NAME,
-    type: options.debugType?.trim() || "chrome",
-    request: "launch",
+    request: "launch" as const,
     url: options.url.trim() || "http://localhost:3000",
     webRoot: options.webRoot,
-    sourceMaps: true,
-    pauseForSourceMap: true,
+  };
+  if (kind === "firefox") {
+    return {
+      ...base, type: "firefox", sourceMaps: true,
+      ...(executable ? { firefoxExecutable: executable } : {}),
+    };
+  }
+  const override = options.debugType?.trim();
+  const type = kind === "edge"
+    ? (override === "pwa-msedge" ? override : "msedge")
+    : (override || "chrome");
+  const runtimeExecutable = executable ?? BROWSER_EXECUTABLES[kind];
+  return {
+    ...base, type, sourceMaps: true, pauseForSourceMap: true,
+    ...(runtimeExecutable ? { runtimeExecutable } : {}),
   };
 }
 

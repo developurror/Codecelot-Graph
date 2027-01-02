@@ -202,3 +202,29 @@ test("browser settings validate and default", () => {
     validateSetting("liveBrowserWebRoot", "client"),
     { key: "liveBrowserWebRoot", value: "client" });
 });
+
+test("browser kind configs: chromium family and firefox", () => {
+  const base = { url: "http://localhost:3000", webRoot: "/ws/client" };
+  assert.equal(buildBrowserDebugConfig({ ...base, kind: "edge" }).type,
+    "msedge");
+  const opera = buildBrowserDebugConfig({ ...base, kind: "opera" });
+  assert.equal(opera.type, "chrome");
+  assert.equal(opera.runtimeExecutable, "opera");
+  assert.equal(buildBrowserDebugConfig({ ...base, kind: "brave" })
+    .runtimeExecutable, "brave-browser");
+  assert.equal(buildBrowserDebugConfig({
+    ...base, kind: "chromium", executable: "/opt/chromium/chrome",
+  }).runtimeExecutable, "/opt/chromium/chrome");
+  const firefox = buildBrowserDebugConfig({
+    ...base, kind: "firefox", debugType: "chrome",
+    executable: "/usr/bin/firefox",
+  });
+  assert.equal(firefox.type, "firefox");
+  assert.equal(firefox.firefoxExecutable, "/usr/bin/firefox");
+  assert.equal(firefox.runtimeExecutable, undefined);
+  assert.equal(validateSetting("liveBrowserKind", "firefox")?.value,
+    "firefox");
+  assert.equal(validateSetting("liveBrowserKind", "safari"), undefined);
+  assert.equal(normalizeSettings({ liveBrowserKind: "opera" })
+    .liveBrowserKind, "opera");
+});

@@ -7,7 +7,7 @@ interface Props {
   settings: GraphSettings;
   onUpdate: (key: keyof GraphSettings, value: unknown) => void;
   liveSessions?: Record<"backend" | "frontend",
-    { running: boolean; note: string }>;
+    { running: boolean; failed?: boolean; note: string }>;
   onStopSide?: (side: "backend" | "frontend") => void;
 }
 
@@ -48,7 +48,8 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
   const text = (
     key: "liveComposeFile" | "liveComposeService" | "livePackageScript"
       | "liveCommand" | "liveAttachUrl" | "liveBrowserUrl"
-      | "liveBrowserDebugType" | "liveBrowserWebRoot"
+      | "liveBrowserExecutable" | "liveBrowserDebugType"
+      | "liveBrowserWebRoot"
       | "liveBrowserCdpUrl",
     placeholder: string,
   ) => (
@@ -145,7 +146,7 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
         >
           <option value="off">Off</option>
           <option value="browser">Browser debugger (VS Code)</option>
-          <option value="browserCdp">Browser CDP attach</option>
+          <option value="browserCdp">Browser CDP attach (Chromium only)</option>
         </select>
       </Row>
       {liveSessions?.frontend.running && (
@@ -155,16 +156,36 @@ export function SettingsPanel({ settings, onUpdate, liveSessions, onStopSide }: 
           </button>
         </Row>
       )}
+      <Row
+        label="Frontend browser"
+        description="Firefox needs the Debugger for Firefox extension; CDP attach is Chromium only"
+      >
+        <select
+          className="settings-input"
+          value={settings.liveBrowserKind}
+          onChange={(event) => onUpdate("liveBrowserKind", event.target.value)}
+        >
+          <option value="chrome">Chrome</option>
+          <option value="edge">Edge</option>
+          <option value="opera">Opera</option>
+          <option value="brave">Brave</option>
+          <option value="chromium">Chromium</option>
+          <option value="firefox">Firefox</option>
+        </select>
+      </Row>
+      <Row label="Frontend browser executable" description="Empty uses the browser's usual install/PATH name">
+        {text("liveBrowserExecutable", "/usr/bin/firefox")}
+      </Row>
       <Row label="Browser URL" description="Frontend app Browser live mode opens; the app must already be running">
         {text("liveBrowserUrl", "http://localhost:3000")}
       </Row>
-      <Row label="Browser debug type" description="chrome, pwa-chrome on older builds/forks, msedge for Edge">
+      <Row label="Browser debug type" description="Advanced override: pwa-chrome/pwa-msedge on older builds/forks; Firefox ignores it">
         {text("liveBrowserDebugType", "chrome")}
       </Row>
       <Row label="Browser web root" description="Folder served by the dev server, empty auto-detects">
         {text("liveBrowserWebRoot", "client")}
       </Row>
-      <Row label="Browser CDP URL" description="Chrome remote debugging address for the CDP fallback">
+      <Row label="Browser CDP URL" description="Chromium-only remote debugging address for the CDP fallback">
         {text("liveBrowserCdpUrl", "http://127.0.0.1:9222")}
       </Row>
 

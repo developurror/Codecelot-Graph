@@ -17,6 +17,9 @@ export interface GraphSettings {
   liveCommand: string;
   liveAttachUrl: string;
   liveBrowserUrl: string;
+  liveBrowserKind:
+    "chrome" | "edge" | "opera" | "brave" | "chromium" | "firefox";
+  liveBrowserExecutable: string;
   liveBrowserDebugType: string;
   liveBrowserWebRoot: string;
   liveBrowserCdpUrl: string;
@@ -36,6 +39,8 @@ export const DEFAULT_SETTINGS: GraphSettings = {
   liveCommand: "node src/server.ts",
   liveAttachUrl: "http://127.0.0.1:9229",
   liveBrowserUrl: "http://localhost:3000",
+  liveBrowserKind: "chrome",
+  liveBrowserExecutable: "",
   liveBrowserDebugType: "chrome",
   liveBrowserWebRoot: "",
   liveBrowserCdpUrl: "http://127.0.0.1:9222",
@@ -49,7 +54,8 @@ export const PROBE_TIMEOUT_MAX_MS = 60000;
 const STRING_KEYS = [
   "liveComposeFile", "liveComposeService", "livePackageScript",
   "liveCommand", "liveAttachUrl", "liveBrowserUrl",
-  "liveBrowserDebugType", "liveBrowserWebRoot", "liveBrowserCdpUrl",
+  "liveBrowserExecutable", "liveBrowserDebugType",
+  "liveBrowserWebRoot", "liveBrowserCdpUrl",
 ] as const;
 
 // Validate one setting update from the webview. Returns the value
@@ -67,6 +73,9 @@ export function validateSetting(
         ? { key, value } : undefined;
     case "liveBackendSource":
       return ["auto", "compose", "package", "command", "attach", "off"]
+        .includes(value as string) ? { key, value } as never : undefined;
+    case "liveBrowserKind":
+      return ["chrome", "edge", "opera", "brave", "chromium", "firefox"]
         .includes(value as string) ? { key, value } as never : undefined;
     case "liveFrontendSource":
       return ["off", "browser", "browserCdp"].includes(value as string)
