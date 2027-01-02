@@ -69,6 +69,7 @@ import {
 } from "../../shared/src/liveSessions.ts";
 import {
   classifyComposeService, composeOverrideYaml, detectPackageScripts,
+  dockerDaemonGuidance, dockerSubprocessEnv, isDockerDaemonFailure,
   findComposeFile, findConfiguredLiveEntry,
   isFlagLikeLiveName, liveRunSourceOrder, parseComposeServices,
   parseNodeOptionsInspect,
@@ -922,14 +923,23 @@ function portInUse(port: number): Promise<boolean> {
 // Run one external command, capturing output; never throws.
 function runExternal(
   file: string, args: string[], cwd: string,
+  env?: Record<string, string>,
 ): Promise<{ ok: boolean; output: string }> {
   return new Promise((resolve) => {
-    execFile(file, args, { cwd, maxBuffer: 4 * 1024 * 1024 },
+    execFile(file, args, { cwd, env, maxBuffer: 4 * 1024 * 1024 },
       (error, stdout, stderr) => resolve({
         ok: !error,
         output: `${stdout ?? ""}${stderr ?? ""}`.trim(),
       }));
   });
+}
+
+// Docker subprocesses get a sanitized env: snap VS Code HOME
+// rewriting and stale DOCKER_* pins make the CLI talk to the
+// daemon with a config/API version Docker Desktop rejects
+// (500 on _ping, container stuck in Created).
+function dockerEnv(): Record<string, string> {
+  return dockerSubprocessEnv(process.env, passwdHomeDir());
 }
 
 type LiveRunChoice =
@@ -1210,13 +1220,36 @@ async function startLiveChosen(
     }
     if (cb.isCancelled()) return;
     const version = await runExternal(
-      "docker", ["compose", "version"], root);
+      "docker", ["compose", "version"], root, dockerEnv());
     if (cb.isCancelled()) return;
     if (!version.ok) {
       cb.onState(false,
         "Live Docker mode: docker compose is not available " +
         `(${redactSecrets(version.output.split("\n")[0] || "docker not found")}). ` +
         "Install/start Docker, or use package/command/attach instead.");
+      return;
+    }
+    // Daemon preflight: a wedged Docker Desktop answers _ping
+    // with a 500 and compose up leaves the container Created,
+    // serving nothing, while the frontend attaches to a dead
+    // app. Fail here, plainly, before either side misleads.
+    let daemon = await runExternal(
+      "docker", ["version", "--format", "{{.Server.Version}}"],
+      root, dockerEnv());
+    if (!daemon.ok && isDockerDaemonFailure(daemon.output)
+      && !cb.isCancelled()) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      daemon = await runExternal(
+        "docker", ["version", "--format", "{{.Server.Version}}"],
+        root, dockerEnv());
+    }
+    if (cb.isCancelled()) return;
+    if (!daemon.ok) {
+      cb.onState(false, isDockerDaemonFailure(daemon.output)
+        ? `Live Docker mode: ${dockerDaemonGuidance(redactSecrets(daemon.output))}`
+        : "Live Docker mode: docker daemon did not answer " +
+          `(${redactSecrets(daemon.output.split("\n")[0] || "no output")}). ` +
+          "Start Docker, then Start live again.");
       return;
     }
     // Temporary override in extension storage; the user's compose
@@ -1238,10 +1271,12 @@ async function startLiveChosen(
       if (serviceStopRequested) return;
       serviceStopRequested = true;
       void runExternal(
-        "docker", [...composeArgs, "stop", service.name], root);
+        "docker", [...composeArgs, "stop", service.name], root,
+        dockerEnv());
     };
     const up = await runExternal(
-      "docker", [...composeArgs, "up", "-d", service.name], root);
+      "docker", [...composeArgs, "up", "-d", service.name], root,
+      dockerEnv());
     if (cb.isCancelled()) {
       // Stop/reset landed while compose was starting. Do not
       // attach or resurrect state; stop what the runner started.
@@ -1249,9 +1284,16 @@ async function startLiveChosen(
       return;
     }
     if (!up.ok) {
-      cb.onState(false,
-        `Live Docker: docker compose up failed for "${service.name}": ` +
-        `${redactSecrets(up.output.split("\n").slice(0, 5).join(" | "))}`);
+      // Best effort: clear a container left in Created state so
+      // its ports are not held by a service that never ran.
+      void runExternal(
+        "docker", [...composeArgs, "stop", service.name], root,
+        dockerEnv());
+      cb.onState(false, isDockerDaemonFailure(up.output)
+        ? `Live Docker: docker compose up failed for ` +
+          `"${service.name}": ${dockerDaemonGuidance(redactSecrets(up.output))}`
+        : `Live Docker: docker compose up failed for "${service.name}": ` +
+          `${redactSecrets(up.output.split("\n").slice(0, 5).join(" | "))}`);
       return;
     }
     // Wait for the inspector, then attach like attach mode.
@@ -1803,10 +1845,35 @@ async function startLiveChosen(
       cb.onState(running, note + suffix);
     }), "browserCdp");
   };
+  // Configured sides start backend first: when the backend
+  // fails (dead daemon, bad service), launching the browser
+  // anyway attaches logpoints to an app that serves nothing
+  // and looks like a frontend bug. The picker can still start
+  // the frontend alone on purpose.
+  const runConfiguredChoices = async (
+    choices: LiveRunChoice[],
+  ): Promise<void> => {
+    const backend = choices.filter(
+      (entry) => liveSideForChoice(entry.kind) === "backend");
+    const frontend = choices.filter(
+      (entry) => liveSideForChoice(entry.kind) === "frontend");
+    for (const entry of backend) await runChoice(entry);
+    if (backend.length && frontend.length
+      && liveSessions.summary().backend.failed) {
+      liveSessions.setNote("frontend", false,
+        "Live frontend not started: the backend failed to " +
+        "start, so the app would serve nothing. Fix the " +
+        "backend error above, then Start live again (the " +
+        "picker can start the frontend alone).");
+      postLiveState();
+      return;
+    }
+    for (const entry of frontend) await runChoice(entry);
+  };
   const runChoice = async (choice: LiveRunChoice): Promise<void> => {
     if (choice.kind === "configured") {
       const choices = configuredChoices();
-      await Promise.all(choices.map((entry) => runChoice(entry)));
+      await runConfiguredChoices(choices);
       return;
     }
     if (choice.kind === "stop") {
@@ -1885,7 +1952,7 @@ async function startLiveChosen(
   if (mode === "configured") {
     const choices = configuredChoices();
     if (choices.length) {
-      await Promise.all(choices.map((choice) => runChoice(choice)));
+      await runConfiguredChoices(choices);
       return;
     }
     // Nothing configured explicitly: fall through to the picker.

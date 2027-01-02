@@ -21,6 +21,7 @@ interface Props {
   diff: NodeDiff | undefined;
   // Aggregates for group/file cards.
   changedCount: number;
+  changedFileCount?: number;
   budgetMillis: number | undefined;
   // Editor breakpoints inside this card (VS Code debugger sync).
   breakpointCount?: number;
@@ -226,14 +227,16 @@ function ExternalBody({ display, calleeNames, liveBadge }: Props) {
 }
 
 // Group/file card: member counts, side effects, diff aggregate.
-function GroupBody({ display, mode, changedCount, lit, liveBadge }: Props) {
+function GroupBody({ display, mode, changedCount, changedFileCount, lit, liveBadge }: Props) {
   return (
     <>
       <div className="node-line node-muted">
         {mode === "diff"
           ? changedCount > 0
             ? `${changedCount} changed node(s) inside`
-            : "unchanged inside"
+            : (changedFileCount ?? 0) > 0
+              ? `${changedFileCount} changed file(s) inside · outside nodes`
+              : "unchanged inside"
           : lit || liveBadge
             ? "running inside…"
             : display.edge

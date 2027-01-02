@@ -944,3 +944,53 @@ export function findConfiguredLiveEntry<T extends { name: string }>(
       : `"${configuredName}" was not found (none available)`,
   };
 }
+
+// Environment for docker subprocesses. A snap/flatpak VS Code
+// host rewrites HOME and can carry stale DOCKER_* values; the
+// docker CLI then reads contexts/config from a tree Docker
+// Desktop never wrote, and a pinned DOCKER_API_VERSION makes
+// the daemon answer _ping with a 500 "check the server supports
+// the requested API version". Anchor HOME to the passwd home
+// and drop the version/TLS pins; DOCKER_HOST/CONTEXT survive
+// unless they point inside the snap/flatpak sandbox tree.
+export function dockerSubprocessEnv(
+  env: Record<string, string | undefined>,
+  passwdHome?: string,
+): Record<string, string> {
+  const cleaned: Record<string, string> = {};
+  const sandboxPath = /\/(?:snap\/code|\.var\/app)\//;
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (["DOCKER_API_VERSION", "COMPOSE_API_VERSION",
+      "DOCKER_TLS", "DOCKER_TLS_VERIFY"].includes(name)) continue;
+    if ((name === "DOCKER_HOST" || name === "DOCKER_CONTEXT"
+      || name === "DOCKER_CONFIG" || name === "DOCKER_CERT_PATH")
+      && sandboxPath.test(value)) continue;
+    cleaned[name] = value;
+  }
+  if (passwdHome && (!cleaned.HOME || sandboxPath.test(cleaned.HOME))) {
+    cleaned.HOME = passwdHome;
+  }
+  return cleaned;
+}
+
+// Daemon-side failure shapes: the CLI reached a socket but the
+// daemon refused or never answered. Distinct from compose-file
+// or service errors, which name the file/service instead.
+export function isDockerDaemonFailure(output: string): boolean {
+  return /500 Internal Server Error|_ping|requested API version|Cannot connect to the Docker daemon|docker daemon (?:is )?not running|error during connect/i
+    .test(output);
+}
+
+// Plain guidance for a daemon failure: nothing in the compose
+// file or override fixes a wedged daemon, so say what does.
+export function dockerDaemonGuidance(output: string): string {
+  const first = output.split("\n").find((line) => line.trim()) ?? "";
+  return "the Docker daemon itself refused the request" +
+    (first ? ` (${first.trim().slice(0, 200)})` : "") +
+    ". This is a Docker Desktop/daemon state problem, not your " +
+    "compose file: restart Docker Desktop (or the docker " +
+    "service), wait until `docker ps` answers in a terminal, " +
+    "then Start live again. A container left in Created state " +
+    "never started and serves nothing on its ports.";
+}

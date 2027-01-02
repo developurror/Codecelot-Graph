@@ -20,6 +20,7 @@ import { NodeCard } from "./components/NodeCard";
 import { OcelotMark } from "./components/OcelotMark";
 import { SidePanel } from "./components/SidePanel";
 import { TimelineBar } from "./components/TimelineBar";
+import { memberDiffSummary } from "../../../shared/src/diff";
 import { scmSummaryText } from "../../../shared/src/surfaces";
 import type { NodeDiagnostics, ScmSummary } from "../../../shared/src/types";
 import {
@@ -1158,6 +1159,12 @@ export default function App() {
                     diff={display.realNodeId ? diffState?.nodes[display.realNodeId] : undefined}
                     changedCount={display.memberIds.filter(
                       (id) => diffState?.nodes[id]?.changed).length}
+                    changedFileCount={memberDiffSummary(
+                      diffState,
+                      display.memberIds
+                        .map((id) => nodeById.get(id))
+                        .filter((member) => member !== undefined),
+                    ).changedFiles.length}
                     budgetMillis={display.realNodeId
                       ? budgets[display.realNodeId]
                       : undefined}

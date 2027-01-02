@@ -473,3 +473,43 @@ export function buildDiffState(
     nodes: mapDiffToNodes(index, diffs),
   };
 }
+
+export interface MemberDiffSummary {
+  changedNodeIds: string[];
+  // Changed files among the members, whether or not any node
+  // overlaps the changed lines.
+  changedFiles: Array<Omit<FileDiff, "addedLines" | "removedAtLines">>;
+  // Changed files whose lines fall outside every indexed node
+  // (comment-only, imports, top-level wiring): the file changed
+  // even though no node did, and summaries must say so.
+  fileLevelOnlyFiles: Array<Omit<FileDiff, "addedLines" | "removedAtLines">>;
+}
+
+// Honest aggregate for a file/group selection: node overlaps
+// plus file-level changes. "Nothing changed inside" is only
+// true when both lists are empty.
+export function memberDiffSummary(
+  diff: DiffState | undefined,
+  members: Array<{ id: string; range: { file: string } }>,
+): MemberDiffSummary {
+  if (!diff) {
+    return { changedNodeIds: [], changedFiles: [], fileLevelOnlyFiles: [] };
+  }
+  const changedNodeIds = members
+    .filter((member) => diff.nodes[member.id]?.changed)
+    .map((member) => member.id);
+  const changedNodeFiles = new Set(members
+    .filter((member) => diff.nodes[member.id]?.changed)
+    .map((member) => member.range.file));
+  const memberFiles = new Set(members.map((member) => member.range.file));
+  const changedFiles = diff.files.filter(
+    (file) => memberFiles.has(file.file)
+      && (file.added + file.removed > 0 || file.status !== "modified"
+        || file.untracked));
+  return {
+    changedNodeIds,
+    changedFiles,
+    fileLevelOnlyFiles: changedFiles.filter(
+      (file) => !changedNodeFiles.has(file.file)),
+  };
+}

@@ -9,6 +9,7 @@ import type {
 } from "../../../../shared/src/types";
 import type { DisplayNode } from "../../../../shared/src/scope";
 import { panelKindFor, routeMockParams } from "../../../../shared/src/panel";
+import { memberDiffSummary } from "../../../../shared/src/diff";
 import { ProbePanel, ProbeResultView, type MockEditorSync } from "./ProbePanel";
 
 export const MODE_COLORS: Record<GraphMode, string> = {
@@ -218,6 +219,7 @@ export function SidePanel(props: Props) {
     : display.subtitle;
   const changedMembers = props.members.filter(
     (member) => props.diff?.nodes[member.id]?.changed);
+  const memberSummary = memberDiffSummary(props.diff, props.members);
   const nodeDiff = node ? props.diff?.nodes[node.id] : undefined;
   const fileDiff = node
     ? props.diff?.files.find((file) => file.file === node.range.file)
@@ -516,11 +518,31 @@ export function SidePanel(props: Props) {
                   </ul>
                 )}
                 {fileDiff ? (
-                  <div className="diff-file-summary">
-                    {fileDiff.untracked ? "Untracked file" : "File"}:{" "}
-                    <span className="diff-added">+{fileDiff.added}</span>{" "}
-                    <span className="diff-removed">−{fileDiff.removed}</span>
-                  </div>
+                  <>
+                    <div className="diff-file-summary">
+                      {fileDiff.untracked ? "Untracked file" : "File"}:{" "}
+                      <span className="diff-added">+{fileDiff.added}</span>{" "}
+                      <span className="diff-removed">−{fileDiff.removed}</span>
+                      {!nodeDiff.changed && (
+                        <span className="node-muted">
+                          {" "}outside this node (comment, import, or
+                          top-level lines)
+                        </span>
+                      )}
+                    </div>
+                    {fileDiff.ranges.length > 0 && (
+                      <ul className="probe-results">
+                        {fileDiff.ranges.map((range) => (
+                          <li key={`file-${range.startLine}-${range.endLine}`}
+                            className="diff-range">
+                            file lines {range.startLine}
+                            {range.endLine !== range.startLine
+                              ? `–${range.endLine}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </>
                 ) : (
                   <div className="diff-file-summary node-muted">
                     File unchanged.
@@ -540,9 +562,37 @@ export function SidePanel(props: Props) {
               <>
                 <Row label="changed nodes inside"
                   value={`${changedMembers.length} / ${props.members.length}`} />
+                <Row label="changed files inside"
+                  value={memberSummary.changedFiles.length} />
+                {memberSummary.changedFiles.length > 0 && (
+                  <ul className="probe-results">
+                    {memberSummary.changedFiles.map((file) => (
+                      <li key={file.file} className="diff-range">
+                        {file.file}:{" "}
+                        <span className="diff-added">+{file.added}</span>{" "}
+                        <span className="diff-removed">−{file.removed}</span>
+                        {file.ranges.length > 0 && (
+                          <> lines {file.ranges.map((range) =>
+                            range.endLine !== range.startLine
+                              ? `${range.startLine}–${range.endLine}`
+                              : `${range.startLine}`).join(", ")}</>
+                        )}
+                        {memberSummary.fileLevelOnlyFiles
+                          .some((only) => only.file === file.file) && (
+                          <span className="node-muted">
+                            {" "}outside indexed nodes (comment, import,
+                            or top-level lines)
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 <NodeList
                   nodes={changedMembers}
-                  empty="Nothing changed inside."
+                  empty={memberSummary.changedFiles.length
+                    ? "No indexed node overlaps the changed lines."
+                    : "Nothing changed inside."}
                   onSelectNode={props.onSelectNode}
                 />
               </>
