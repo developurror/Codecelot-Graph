@@ -141,11 +141,9 @@ npm run package
 code --install-extension packages/graph/codecelot-graph-0.1.0.vsix
 ```
 
-Then open a JS/TS project in VS Code and run **Codecelot Graph: Open Graph**
-from the command sample. The bundled fixture works well:
-open `fixtures/sample-app`, open the graph, probe `exportSample`, and
-start live mode (default command runs the fixture demo through
-`codecelotGraph.liveCommand` if you set it to `node scripts/demo.ts`).
+Then open any JS/TS project in VS Code and run **Codecelot Graph: Open Graph**
+from the command palette, or click the ocelot icon in the activity bar.
+No example app ships with the extension; it works on your own project.
 
 Limits in this version: JS/TS indexing is heuristic with honest
 resolved/guessed/unresolved labels; probe runs in a sandbox where

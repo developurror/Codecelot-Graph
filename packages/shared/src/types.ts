@@ -28,7 +28,7 @@ export interface SourceRange {
 export interface BlockInput {
   name: string;
   typeText: string; // as written in the signature, "unknown" when absent
-  // Editable JSON mock for structured types (DbPost, Colour[], ...),
+  // Editable JSON mock for structured types (DbPost, Item[], ...),
   // resolved from interface/type declarations in the workspace.
   mockTemplate?: string;
   // Where the type resolved from, or that it could not be found.

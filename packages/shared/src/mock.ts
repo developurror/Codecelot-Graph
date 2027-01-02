@@ -1,6 +1,6 @@
 // Structured probe mocks: resolve named types (interface / type alias)
 // from workspace sources and build an editable JSON template with
-// guessed values, so probing toPostCard(post: DbPost) shows the shape
+// guessed values, so probing toItemCard(post: DbPost) shows the shape
 // of a post instead of a bare text field labelled "DbPost".
 
 import type { SourceFile } from "./indexer.js";

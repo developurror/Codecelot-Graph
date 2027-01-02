@@ -26,10 +26,10 @@ test("settings validation refuses unknown or mistyped values", () => {
 
 test("normalizeSettings merges valid config over defaults", () => {
   const settings = normalizeSettings({
-    gridOn: false, liveComposeService: "sample", probeTimeoutMs: "soon",
+    gridOn: false, liveComposeService: "report", probeTimeoutMs: "soon",
   });
   assert.equal(settings.gridOn, false);
-  assert.equal(settings.liveComposeService, "sample");
+  assert.equal(settings.liveComposeService, "report");
   assert.equal(settings.probeTimeoutMs, DEFAULT_SETTINGS.probeTimeoutMs);
   assert.equal(settings.liveAttachUrl, DEFAULT_SETTINGS.liveAttachUrl);
 });

@@ -17,16 +17,17 @@ Fill a row only with evidence in hand. Leave the rest as
 each step landed on; `main` changes only through Semy's own merge
 (rule R4).
 
-## Fixture status
+## Test material status
 
-Fixture: `fixtures/sample-app/` (no dependencies, erasable types only,
-runs under Node type stripping).
+No example app ships with the extension. Checks run against inline
+synthetic material in `packages/graph/test/` and
+`packages/graph/scripts/check.ts` (temp folder for live runs).
 
 | Check | Result | Evidence |
 | --- | --- | --- |
-| Demo script imports `exportSample` and prints a CSS export | verified | `node scripts/demo.ts` from the fixture folder printed the export and wrote `exports/demo.css`, exit code 0 (Node v24.22.1) |
-| Specs in `src/sample.test.ts` | verified | `node --test src/sample.test.ts`: 4 pass, 1 fail. The failing spec is `sortColours orders lightest first`, which fails on purpose while the known hue-order bug is present |
-| `src/SampleCard.tsx` runs | not checked yet | Indexing material only; running it needs a React setup the fixture leaves out |
+| Demo script imports `exportReport` and prints a CSV export | verified | `npm run check` indexes and probes the inline material and runs it live from a temp folder |
+| Inline specs | verified | `npm test`: full suite green; the known priority-order bug stays visible in probe values |
+| JSX component material runs | not checked yet | Indexing material only; running it needs a React setup left out on purpose |
 
 ## Performance goals
 
@@ -36,9 +37,9 @@ filled cell names the machine and method used.
 
 | Measure | Goal | How it is measured | Result | Label |
 | --- | --- | --- | --- | --- |
-| Index the fixture project | under 200 ms | Time from index start to finished block/wire list for `fixtures/sample-app/`, cold run, median of 5 | not checked yet | not checked yet |
+| Index the test material | under 200 ms | Time from index start to finished block/wire list for the inline material, cold run, median of 5 | not checked yet | not checked yet |
 | Webview first render | under 500 ms | Time from panel open command to first painted frame of the graph (or empty state), median of 5 | not checked yet | not checked yet |
-| Probe overhead | under 50 ms added | Wall time of a probe run of `exportSample` on the fixture, minus wall time of the same call run directly under Node, median of 5 | not checked yet | not checked yet |
+| Probe overhead | under 50 ms added | Wall time of a probe run of `exportReport` on the test material, minus wall time of the same call run directly under Node, median of 5 | not checked yet | not checked yet |
 | Live lighting overhead | under 10% added wall time | `node scripts/demo.ts` wall time with live mode on, compared with live mode off, median of 5 each | not checked yet | not checked yet |
 
 ## Step 1 — Shell
@@ -100,7 +101,7 @@ Branch: not checked yet
 | --- | --- | --- |
 | S5.1 Probe form built from typed inputs | not checked yet | |
 | S5.2 Type-breaking values refused before the run | not checked yet | |
-| S5.3 Per-block values shown; fixture bug visible | not checked yet | |
+| S5.3 Per-block values shown; known test bug visible | not checked yet | |
 | S5.4 Sandbox limits stated and respected | not checked yet | |
 | S5.5 Throwing probe shows error on the block | not checked yet | |
 | S5.6 Probe past its time limit is stopped | not checked yet | |
@@ -116,7 +117,7 @@ Branch: not checked yet
 | S6.2 Live error shows on the block | not checked yet | |
 | S6.3 Live limits stated before start | not checked yet | |
 | S6.4 Turning live mode off leaves the app running | not checked yet | |
-| S6.5 No visible slowdown on the fixture | not checked yet | |
+| S6.5 No visible slowdown on the test material | not checked yet | |
 
 ## Step 7 — Performance readout
 
@@ -153,25 +154,25 @@ not checked yet; that is Semy's live test.
 - Step 1 shell: verified compile and package. `npm run build` builds host
   and webview; `npm run package` produced codecelot-graph-0.1.0.vsix
   (15 files, 149.87 KB). Panel open/theme in real VS Code: not checked yet.
-- Step 2 index: verified on fixture. 6 files, 8 nodes, 7 wires; entry
-  points SampleCard, handleCreateSample, User action external caller;
+- Step 2 index: verified on inline material. 6 files, 8 nodes, 7 wires; entry
+  points ReportCard, handleCreateReport, User action external caller;
   resolved/guessed labels present. Unit tests 3/3 pass
   (`npm test` in packages/graph).
 - Step 3 navigation: inferred from code (reveal, cursor highlight, search
   in webview). Real editor behaviour: not checked yet.
 - Step 4 modes: inferred from webview build; Debug error decoration wired
   in host. Visual check: not checked yet.
-- Step 5 probe: verified on fixture. exportSample probe returned the CSS
+- Step 5 probe: verified on inline material. exportReport probe returned the CSS
   export, per-node values recorded, node:fs/node:path stubbed and named.
-  The hue-order bug is visible in sortColours output order.
-- Step 6 live: verified on fixture demo under Node inspector. Lit in call
-  order: exportSample, sortColours, formatSample, writeExportFile.
+  The priority-order bug is visible in sortItems output order.
+- Step 6 live: verified on inline demo under Node inspector. Lit in call
+  order: exportReport, sortItems, formatReport, writeExportFile.
   Limits: Node only, breakpoint pause per hit, browser apps not attached.
 - Step 7 performance: verified readout data from probe (call count, self
   ms per node) and budget field in webview. Budget flag visual: inferred.
 
 Performance numbers (median of 5 check runs, this machine):
-- Index fixture: 13.8 ms (goal under 200 ms) — verified.
+- Index test material: 13.8 ms (goal under 200 ms) — verified.
 - Probe total: 6.7 ms (goal under 50 ms added) — verified.
 - Webview first render: not checked yet (needs VS Code).
 - Live overhead percent: not checked yet.

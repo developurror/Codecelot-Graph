@@ -123,7 +123,7 @@ export function scriptSourceOf(file: SourceFile): string {
   return lines.join("\n");
 }
 
-// Component name from a .vue filename: PostCard.vue -> PostCard.
+// Component name from a .vue filename: ItemCard.vue -> ItemCard.
 function componentNameOf(path: string): string {
   const base = path.split("/").pop() ?? path;
   return base.replace(/\.vue$/, "");
@@ -1345,7 +1345,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
     };
 
     // Variables bound to a Pinia store or a class instance, so
-    // auth.logout() and repo.get() resolve to real nodes.
+    // session.logout() and repo.get() resolve to real nodes.
     const storeVars = new Map<string, string>(); // var -> store file
     for (const assignment of masked.matchAll(
       /(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*(use[A-Z][\w$]*Store)\s*\(/gu)) {
@@ -1534,7 +1534,7 @@ export function indexFiles(allFiles: SourceFile[]): GraphIndex {
         }
       }
 
-      // JSX component usage: <PostCard post={post} />
+      // JSX component usage: <ItemCard post={post} />
       const jsxPattern = /<([A-Z][A-Za-z0-9_$]*)(?:\.([A-Z][A-Za-z0-9_$]*))?[\s/>]/g;
       let jsxMatch: RegExpExecArray | null;
       while ((jsxMatch = jsxPattern.exec(body)) !== null) {

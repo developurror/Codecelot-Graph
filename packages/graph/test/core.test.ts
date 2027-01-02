@@ -9,25 +9,25 @@ import { checkMockJson, mockEditorKey } from "../../shared/src/mockJson.ts";
 
 const files = [
   {
-    path: "src/colours.ts",
-    text: `export interface Colour { name: string; hue: number }
-export function sortColours(colours: Colour[]) {
-  return [...colours].sort((a, b) => a.hue - b.hue);
+    path: "src/items.ts",
+    text: `export interface Item { name: string; rank: number }
+export function sortItems(items: Item[]) {
+  return [...items].sort((a, b) => a.rank - b.rank);
 }`,
   },
   {
     path: "src/export.ts",
-    text: `import { sortColours } from "./colours.ts";
-export async function exportSample(sampleId: string, colours: Colour[], format: 'json' | 'css', includeNames: boolean) {
-  const sorted = sortColours(colours);
-  return sorted.map((colour) => colour.name).join(",");
+    text: `import { sortItems } from "./items.ts";
+export async function exportReport(reportId: string, items: Item[], format: 'json' | 'css', includeNames: boolean) {
+  const sorted = sortItems(items);
+  return sorted.map((item) => item.name).join(",");
 }`,
   },
   {
-    path: "src/SampleCard.tsx",
-    text: `import { exportSample } from "./export.ts";
-export function SampleCard() {
-  return <button onClick={() => exportSample("pal_1", [], "json", true)}>Export</button>;
+    path: "src/ReportCard.tsx",
+    text: `import { exportReport } from "./export.ts";
+export function ReportCard() {
+  return <button onClick={() => exportReport("rep_1", [], "json", true)}>Export</button>;
 }`,
   },
 ];
@@ -35,41 +35,41 @@ export function SampleCard() {
 test("index finds blocks, wires, entry points, external callers", () => {
   const index = indexFiles(files);
   const names = index.nodes.map((node) => node.name);
-  assert.ok(names.includes("exportSample"));
-  assert.ok(names.includes("sortColours"));
+  assert.ok(names.includes("exportReport"));
+  assert.ok(names.includes("sortItems"));
   assert.ok(names.includes("User action"));
-  const entry = index.nodes.find((node) => node.name === "exportSample");
+  const entry = index.nodes.find((node) => node.name === "exportReport");
   assert.equal(entry?.entryPoint, true);
   assert.deepEqual(entry?.inputs.map((input) => input.name),
-    ["sampleId", "colours", "format", "includeNames"]);
+    ["reportId", "items", "format", "includeNames"]);
   assert.equal(entry?.inputs[0].typeText, "string");
   const wire = index.wires.find((candidate) =>
-    candidate.fromId.endsWith("#exportSample") &&
-    candidate.toId.endsWith("#sortColours"));
+    candidate.fromId.endsWith("#exportReport") &&
+    candidate.toId.endsWith("#sortItems"));
   assert.equal(wire?.confidence, "resolved");
 });
 
 test("mock values parse by type", () => {
   assert.equal(parseMockValue("true", "boolean"), true);
   assert.equal(parseMockValue("42", "number"), 42);
-  assert.deepEqual(parseMockValue("[red, teal]", "Colour[]"), ["red", "teal"]);
+  assert.deepEqual(parseMockValue("[red, teal]", "Item[]"), ["red", "teal"]);
   assert.equal(parseMockValue("json", "'json' | 'css'"), "json");
 });
 
 test("probe runs the chain and records values per node", async () => {
   const index = indexFiles(files);
-  const entry = index.nodes.find((node) => node.name === "exportSample");
+  const entry = index.nodes.find((node) => node.name === "exportReport");
   assert.ok(entry);
   const result = await runProbe(files, index, entry.id, {
-    sampleId: "pal_42",
-    colours: '[{"name":"red","hue":0},{"name":"teal","hue":180}]',
+    reportId: "rep_42",
+    items: '[{"name":"red","rank":0},{"name":"teal","rank":180}]',
     format: "json",
     includeNames: "true",
   });
   assert.equal(result.errorText, undefined);
   assert.equal(result.returnText, "red,teal");
   const sort = result.results.find((entryResult) =>
-    entryResult.nodeId.endsWith("#sortColours"));
+    entryResult.nodeId.endsWith("#sortItems"));
   assert.equal(sort?.status, "ok");
   assert.equal(sort?.callCount, 1);
 });
@@ -98,9 +98,9 @@ import "dotenv/config";
 const sqlite = new Database("app.db");
 sqlite.pragma("journal_mode = WAL");
 export const db = drizzle(sqlite, { schema });
-async function setTagsForPost(postId: number, tagNames: string[]) {
+async function setTagsForPost(itemId: number, tagNames: string[]) {
   const rows = await db.insert(schema.tags).values(
-    tagNames.map((name) => ({ postId, name }))).returning();
+    tagNames.map((name) => ({ itemId, name }))).returning();
   return yell(tagNames.join(",")) + ":" + schema.tagName() + ":" + helper("ok");
 }
 export { setTagsForPost };`,
@@ -112,7 +112,7 @@ test("probe loads ESM db module, stubs bare imports by name", async () => {
   const entry = index.nodes.find((node) => node.name === "setTagsForPost");
   assert.ok(entry);
   const result = await runProbe(dbFiles, index, entry.id, {
-    postId: "0",
+    itemId: "0",
     tagNames: "cat!",
   });
   assert.equal(result.errorText, undefined);
@@ -152,12 +152,12 @@ export interface DbPost {
     path: "server/src/db.ts",
     text: `import { db, notifications, users } from "./schema.ts";
 import type { DbPost } from "./schema.ts";
-export function toPostCard(post: DbPost) {
+export function toItemCard(post: DbPost) {
   return { id: post.id, title: post.title, author: post.author.username,
     tags: post.tags.join(","), created: post.createdAt };
 }
-export function toPostCards(postRows: DbPost[]) {
-  return postRows.map((post) => toPostCard(post));
+export function toItemCards(postRows: DbPost[]) {
+  return postRows.map((post) => toItemCard(post));
 }
 export function mystery(thing: NotDeclared) { return thing; }`,
   },
@@ -165,7 +165,7 @@ export function mystery(thing: NotDeclared) { return thing; }`,
 
 test("index resolves DbPost into a structured mock template", () => {
   const index = indexFiles(postFiles);
-  const node = index.nodes.find((candidate) => candidate.name === "toPostCard");
+  const node = index.nodes.find((candidate) => candidate.name === "toItemCard");
   const input = node?.inputs[0];
   assert.equal(input?.typeText, "DbPost");
   assert.ok(input?.mockTemplate);
@@ -182,7 +182,7 @@ test("index resolves DbPost into a structured mock template", () => {
   });
   assert.ok(input?.mockNote?.includes("server/src/schema.ts"));
   // Array of a named type templates one element.
-  const rows = index.nodes.find((candidate) => candidate.name === "toPostCards");
+  const rows = index.nodes.find((candidate) => candidate.name === "toItemCards");
   const rowsTemplate = JSON.parse(rows?.inputs[0].mockTemplate ?? "null");
   assert.equal(Array.isArray(rowsTemplate), true);
   assert.equal(rowsTemplate[0].author.username, "");
@@ -194,20 +194,20 @@ test("index resolves DbPost into a structured mock template", () => {
 
 test("probe runs with an edited object mock", async () => {
   const index = indexFiles(postFiles);
-  const node = index.nodes.find((candidate) => candidate.name === "toPostCard");
+  const node = index.nodes.find((candidate) => candidate.name === "toItemCard");
   assert.ok(node);
   const mock = JSON.parse(node.inputs[0].mockTemplate ?? "{}");
   mock.id = 7;
   mock.title = "Cat post";
   mock.author.username = "semy";
-  mock.tags = ["cat", "sample"];
+  mock.tags = ["cat", "report"];
   const result = await runProbe(postFiles, index, node.id, {
     post: JSON.stringify(mock),
   });
   assert.equal(result.errorText, undefined);
   assert.ok(result.returnText?.includes('"id":7'));
   assert.ok(result.returnText?.includes('"author":"semy"'));
-  assert.ok(result.returnText?.includes('"tags":"cat,sample"'));
+  assert.ok(result.returnText?.includes('"tags":"cat,report"'));
 });
 
 // --- stripTypes: the forms behind "Missing initializer" ---
@@ -292,7 +292,7 @@ index 1111111..2222222 100644
 +const b = 3;
 +const c = 4;
  const d = 5;
-@@ -151,2 +152,2 @@ export function toPostCard
+@@ -151,2 +152,2 @@ export function toItemCard
 -  return old;
 +  return fresh;
 diff --git a/README.md b/README.md
@@ -325,7 +325,7 @@ test("diff maps onto nodes with clipped ranges and counts", () => {
 --- a/server/src/db.ts
 +++ b/server/src/db.ts
 @@ -2,3 +2,4 @@
- export function toPostCard(post: DbPost) {
+ export function toItemCard(post: DbPost) {
 -  return { id: post.id };
 +  return { id: post.id, title: post.title };
 +  // extra
@@ -379,11 +379,11 @@ export const db = {
     text: `import { eq, sql } from "drizzle-orm";
 import { db, notifications, users } from "./schema.ts";
 import type { DbPost } from "./schema.ts";
-export function toPostCard(post: DbPost) {
+export function toItemCard(post: DbPost) {
   return { id: post.id, title: post.title, created: post.createdAt };
 }
-export function toPostCards(postRows: DbPost[]) {
-  return postRows.map((post) => toPostCard(post));
+export function toItemCards(postRows: DbPost[]) {
+  return postRows.map((post) => toItemCard(post));
 }
 export function addNotification(userId: number, type: string, message: string) {
   return db.insert(notifications).values({ userId, type, message }).run();
@@ -406,7 +406,7 @@ export function summarize({ id, title }: DbPost) {
 
 test("drizzle $inferSelect expands table columns into the mock", () => {
   const index = indexFiles(drizzleFiles);
-  const node = index.nodes.find((candidate) => candidate.name === "toPostCard");
+  const node = index.nodes.find((candidate) => candidate.name === "toItemCard");
   const input = node?.inputs[0];
   assert.ok(input?.mockTemplate);
   assert.deepEqual(JSON.parse(input.mockTemplate), {
@@ -420,7 +420,7 @@ test("drizzle $inferSelect expands table columns into the mock", () => {
     cover: "",
   });
   assert.equal(input?.mockNote, "DbPost from posts table in server/src/schema.ts");
-  const rows = index.nodes.find((candidate) => candidate.name === "toPostCards");
+  const rows = index.nodes.find((candidate) => candidate.name === "toItemCards");
   const rowsTemplate = JSON.parse(rows?.inputs[0].mockTemplate ?? "null");
   assert.equal(rowsTemplate[0].title, "");
 });
@@ -469,45 +469,110 @@ test("mockEditorKey separates node and input names", () => {
 
 // --- Vue client: SFC components, template wiring, stores, fetch routes ---
 
-import { readFileSync } from "node:fs";
-
-function fixtureFile(path: string) {
-  const url = new URL(`../../../fixtures/sample-app/${path}`, import.meta.url);
-  return { path, text: readFileSync(url, "utf8") };
-}
-
+// Inline Vue material: no shipped example app, tests carry their own.
 const vueFiles = [
-  fixtureFile("client/src/components/PostCard.vue"),
-  fixtureFile("client/src/views/FeedView.vue"),
-  fixtureFile("client/src/stores/auth.ts"),
-  fixtureFile("client/src/api.ts"),
-  fixtureFile("server/src/routes/posts.ts"),
+  { path: "client/src/components/ItemCard.vue", text: `<script setup lang="ts">
+import { useSessionStore } from "../stores/session";
+import { deleteItem } from "../api";
+const props = defineProps<{ itemId: number; title: string; ownerName: string }>();
+const emit = defineEmits<{
+  (event: "deleted", itemId: number): void;
+  (event: "opened", itemId: number): void;
+}>();
+const session = useSessionStore();
+//
+//
+//
+async function removeItem() {
+  await deleteItem(props.itemId);
+  emit("deleted", props.itemId);
+}
+function openItem() { emit("opened", props.itemId); }
+</script>
+<template>
+  <article>
+    <h3>{{ title }}</h3>
+    <p>by {{ ownerName }}</p>
+    <button type="button" @click="openItem">Open</button>
+    <button type="button" @click="removeItem">Delete</button>
+    <button type="button" @click="session.logout">Sign out</button>
+  </article>
+</template>` },
+  { path: "client/src/views/ListView.vue", text: `<script setup lang="ts">
+import { onMounted, ref } from "vue";
+import ItemCard from "../components/ItemCard.vue";
+import { fetchItems } from "../api";
+const items = ref<Array<{ id: number; title: string }>>([]);
+async function loadList() { items.value = await fetchItems(); }
+onMounted(loadList);
+</script>
+<template>
+  <main>
+    <button type="button" @click="loadList">Refresh</button>
+    <ItemCard v-for="item in items" :key="item.id" :item-id="item.id"
+      :title="item.title" owner-name="owner" />
+  </main>
+</template>` },
+  { path: "client/src/stores/session.ts", text: `
+import { defineStore } from "pinia";
+import { ref } from "vue";
+export const useSessionStore = defineStore("session", () => {
+  const username = ref("");
+  async function login(name: string) {
+    const response = await fetch("/api/login", {
+      method: "POST", body: JSON.stringify({ name }) });
+    username.value = name;
+    return response.ok;
+  }
+  function logout() { username.value = ""; }
+  return { username, login, logout };
+});` },
+  { path: "client/src/api.ts", text: `
+export async function fetchItems() {
+  const response = await fetch("/api/items");
+  return response.json();
+}
+export async function deleteItem(itemId: number) {
+  return fetch(\`/api/items/\${itemId}\`, { method: "DELETE" });
+}` },
+  { path: "server/src/routes/items.ts", text: `
+declare const router: {
+  get: (path: string, handler: unknown) => void;
+  post: (path: string, handler: unknown) => void;
+  delete: (path: string, handler: unknown) => void;
+};
+export function listItems() { return []; }
+export function removeItemById(itemId: number) { return { deleted: itemId }; }
+export function loginUser(name: string) { return { name }; }
+router.get("/api/items", listItems);
+router.delete("/api/items/:id", removeItemById);
+router.post("/api/login", loginUser);` },
 ];
 
 test("vue component indexed with props, emits, handlers, child usage", () => {
   const index = indexFiles(vueFiles);
-  const card = index.nodes.find((node) => node.name === "PostCard");
+  const card = index.nodes.find((node) => node.name === "ItemCard");
   assert.equal(card?.kind, "component");
   assert.deepEqual(card?.inputs.map((input) => input.name),
-    ["postId", "title", "authorName"]);
+    ["itemId", "title", "ownerName"]);
   assert.equal(card?.inputs[0].typeText, "number");
   assert.deepEqual(card?.emits, ["deleted", "opened"]);
   // Script functions inside the SFC are nodes with true line numbers.
-  const remove = index.nodes.find((node) => node.name === "removePost");
+  const remove = index.nodes.find((node) => node.name === "removeItem");
   assert.ok(remove);
-  assert.equal(remove.range.file, "client/src/components/PostCard.vue");
+  assert.equal(remove.range.file, "client/src/components/ItemCard.vue");
   assert.ok(remove.range.startLine > 10, `line ${remove.range.startLine}`);
   // Template @click handlers are external callers; handler is entry.
   const userWire = index.wires.find((wire) =>
     wire.fromId.includes("#external:") && wire.toId === remove.id);
-  assert.ok(userWire, "User action -> removePost wire");
+  assert.ok(userWire, "User action -> removeItem wire");
   assert.equal(remove.entryPoint, true);
-  // Dotted store handler @click="auth.logout" reaches the store action.
+  // Dotted store handler @click="session.logout" reaches the store action.
   const logout = index.nodes.find((node) => node.name === "logout");
   assert.ok(index.wires.some((wire) =>
     wire.fromId.includes("#external:") && wire.toId === logout?.id));
-  // FeedView uses <PostCard> and is an entry point view.
-  const feed = index.nodes.find((node) => node.name === "FeedView");
+  // ListView uses <ItemCard> and is an entry point view.
+  const feed = index.nodes.find((node) => node.name === "ListView");
   assert.equal(feed?.kind, "component");
   assert.equal(feed?.entryPoint, true);
   const usage = index.wires.find((wire) =>
@@ -517,12 +582,12 @@ test("vue component indexed with props, emits, handlers, child usage", () => {
 
 test("pinia store node wired from component and actions indexed", () => {
   const index = indexFiles(vueFiles);
-  const store = index.nodes.find((node) => node.name === "useAuthStore");
+  const store = index.nodes.find((node) => node.name === "useSessionStore");
   assert.equal(store?.kind, "store");
-  const card = index.nodes.find((node) => node.name === "PostCard");
+  const card = index.nodes.find((node) => node.name === "ItemCard");
   assert.ok(index.wires.some((wire) =>
     wire.fromId === card?.id && wire.toId === store?.id),
-    "PostCard -> useAuthStore");
+    "ItemCard -> useSessionStore");
   assert.ok(index.nodes.some((node) => node.name === "login"));
 });
 
@@ -534,13 +599,13 @@ test("client fetch calls wire to matching route nodes and handlers", () => {
     return index.wires.find((wire) =>
       wire.fromId === from?.id && wire.toId === route?.id);
   };
-  assert.equal(wireTo("fetchPosts", "GET /api/posts")?.confidence, "resolved");
-  // Template literal ${postId} normalizes to :id.
-  assert.equal(wireTo("deletePost", "DELETE /api/posts/:id")?.confidence, "resolved");
+  assert.equal(wireTo("fetchItems", "GET /api/items")?.confidence, "resolved");
+  // Template literal ${itemId} normalizes to :id.
+  assert.equal(wireTo("deleteItem", "DELETE /api/items/:id")?.confidence, "resolved");
   assert.equal(wireTo("login", "POST /api/login")?.confidence, "resolved");
   // Route registration wires to its handler function.
-  const route = index.nodes.find((node) => node.name === "GET /api/posts");
-  const handler = index.nodes.find((node) => node.name === "listPosts");
+  const route = index.nodes.find((node) => node.name === "GET /api/items");
+  const handler = index.nodes.find((node) => node.name === "listItems");
   assert.ok(index.wires.some((wire) =>
     wire.fromId === route?.id && wire.toId === handler?.id));
 });
@@ -548,12 +613,12 @@ test("client fetch calls wire to matching route nodes and handlers", () => {
 test("fetch with /api prefix split only guesses the route", () => {
   const index = indexFiles([
     { path: "client/src/api.ts", text:
-      "export async function load() { return fetch('/api/posts'); }" },
+      "export async function load() { return fetch('/api/items'); }" },
     { path: "server/src/routes.ts", text:
-      "declare const router: any;\nrouter.get('/posts', () => []);" },
+      "declare const router: any;\nrouter.get('/items', () => []);" },
   ]);
   const load = index.nodes.find((node) => node.name === "load");
-  const route = index.nodes.find((node) => node.name === "GET /posts");
+  const route = index.nodes.find((node) => node.name === "GET /items");
   const wire = index.wires.find((candidate) =>
     candidate.fromId === load?.id && candidate.toId === route?.id);
   assert.equal(wire?.confidence, "guessed");
@@ -720,16 +785,16 @@ const scopeIndex: GraphIndex = {
   nodes: [
     { id: "app", name: "App", kind: "component", entryPoint: true, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "client/src/App.vue", startLine: 1, endLine: 40 } },
     { id: "feed", name: "Feed", kind: "component", entryPoint: true, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "client/src/views/Feed.vue", startLine: 1, endLine: 90 } },
-    { id: "loadFeed", name: "loadFeed", kind: "function", entryPoint: false, inputs: [], sideEffects: ["network"], confidence: "resolved", range: { file: "client/src/views/Feed.vue", startLine: 30, endLine: 45 } },
-    { id: "card", name: "PostCard", kind: "component", entryPoint: false, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "client/src/components/PostCard.vue", startLine: 1, endLine: 60 } },
+    { id: "loadList", name: "loadList", kind: "function", entryPoint: false, inputs: [], sideEffects: ["network"], confidence: "resolved", range: { file: "client/src/views/Feed.vue", startLine: 30, endLine: 45 } },
+    { id: "card", name: "ItemCard", kind: "component", entryPoint: false, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "client/src/components/ItemCard.vue", startLine: 1, endLine: 60 } },
     { id: "route", name: "GET /feed", kind: "route", entryPoint: true, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "server/src/routes/feed.ts", startLine: 17, endLine: 30 } },
-    { id: "toCards", name: "toPostCards", kind: "function", entryPoint: false, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "server/src/db.ts", startLine: 102, endLine: 151 } },
+    { id: "toCards", name: "toItemCards", kind: "function", entryPoint: false, inputs: [], sideEffects: [], confidence: "resolved", range: { file: "server/src/db.ts", startLine: 102, endLine: 151 } },
   ],
   wires: [
     { fromId: "app", toId: "feed", confidence: "resolved" },
     { fromId: "feed", toId: "card", confidence: "resolved" },
-    { fromId: "feed", toId: "loadFeed", confidence: "resolved" },
-    { fromId: "loadFeed", toId: "route", confidence: "guessed" },
+    { fromId: "feed", toId: "loadList", confidence: "resolved" },
+    { fromId: "loadList", toId: "route", confidence: "guessed" },
     { fromId: "route", toId: "toCards", confidence: "resolved" },
   ],
 };
@@ -761,16 +826,16 @@ test("file scope shows blocks plus dashed outside neighbours", () => {
     { level: "file", path: "client/src/views/Feed.vue" });
   const byName = new Map(view.nodes.map((node) => [node.name, node]));
   assert.equal(byName.get("Feed")?.edge, undefined);
-  assert.equal(byName.get("loadFeed")?.realNodeId, "loadFeed");
+  assert.equal(byName.get("loadList")?.realNodeId, "loadList");
   assert.equal(byName.get("App")?.edge, true);
   assert.equal(byName.get("GET /feed")?.edge, true);
-  assert.deepEqual(byName.get("PostCard")?.drill,
+  assert.deepEqual(byName.get("ItemCard")?.drill,
     { level: "component", nodeId: "card" });
 });
 
 test("component scope and breadcrumbs", () => {
   const view = buildScopeView(scopeIndex, { level: "component", nodeId: "feed" });
-  assert.ok(view.nodes.some((node) => node.name === "loadFeed" && !node.edge));
+  assert.ok(view.nodes.some((node) => node.name === "loadList" && !node.edge));
   const trail = breadcrumbs(scopeIndex, { level: "component", nodeId: "feed" });
   assert.deepEqual(trail.map((crumb) => crumb.label),
     ["App", "client", "src", "views", "Feed.vue", "Feed"]);
@@ -782,7 +847,7 @@ test("hierarchy depth: parents above children, entries at top", () => {
   assert.equal(depth.get("app"), 0);
   assert.equal(depth.get("feed"), 1);
   assert.equal(depth.get("card"), 2);
-  assert.equal(depth.get("loadFeed"), 2);
+  assert.equal(depth.get("loadList"), 2);
   assert.equal(depth.get("route"), 3);
   assert.equal(depth.get("toCards"), 4);
 });

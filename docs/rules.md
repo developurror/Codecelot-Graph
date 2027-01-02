@@ -83,7 +83,7 @@ cannot see does not count as a limit we kept.
   a file write outside the allowed area is blocked or redirected as
   stated, and the test asserts that outcome.
 - **Check (manual):** read the limits text in the panel for the
-  fixture probe of `exportSample` (which reaches the `writeExportFile`
+  inline probe of `exportReport` (which reaches the `writeExportFile`
   side effect) and confirm the text names what happens to that write
   before the run starts.
 

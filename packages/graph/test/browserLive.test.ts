@@ -32,11 +32,11 @@ const FILES = [
     path: "client/src/views/Feed.vue",
     text: [
       "<template>",
-      '  <button @click="loadFeed">Reload</button>',
+      '  <button @click="loadList">Reload</button>',
       "</template>",
       "<script setup lang=\"ts\">",
       "import { feed } from '../api';",
-      "async function loadFeed() {",
+      "async function loadList() {",
       "  return feed(1);",
       "}",
       "</script>",
@@ -105,7 +105,7 @@ test("vite served scripts match client files, bundles do not", () => {
     "http://localhost:5173/src/api.ts",
     "client/src/api.ts"), true);
   assert.equal(viteScriptMatchesFile(
-    "http://localhost:5173/@fs/home/user/sample/client/src/api.ts",
+    "http://localhost:5173/@fs/home/user/report/client/src/api.ts",
     "client/src/api.ts"), true);
   assert.equal(viteScriptMatchesFile(
     "http://localhost:3000/assets/index-a1b2c3.js",
@@ -125,15 +125,15 @@ test("client armable nodes scope to web root functions", () => {
   const index = indexFiles(FILES);
   const armable = clientArmableNodes(index, "client");
   const names = armable.map((node) => node.name).sort();
-  assert.deepEqual(names, ["feed", "loadFeed"]);
+  assert.deepEqual(names, ["feed", "loadList"]);
   assert.equal(clientArmableNodes(index, "").length, 3);
 });
 
 test("user action circles resolve through handler wires", () => {
   const index = indexFiles(FILES);
-  const loadFeed = index.nodes.find((node) => node.name === "loadFeed");
-  assert.ok(loadFeed);
-  const actions = userActionNodesFor(index, loadFeed.id);
+  const loadList = index.nodes.find((node) => node.name === "loadList");
+  assert.ok(loadList);
+  const actions = userActionNodesFor(index, loadList.id);
   assert.equal(actions.length, 1);
   assert.equal(actions[0].name, "User action");
   assert.equal(actions[0].range.file, "client/src/views/Feed.vue");
@@ -183,15 +183,15 @@ test("browser CDP target picks matching page, skips workers", () => {
 
 test("DAP frames with vite .vue URLs map to client nodes", () => {
   const index = indexFiles(FILES);
-  const loadFeed = index.nodes.find((node) => node.name === "loadFeed");
-  assert.ok(loadFeed);
+  const loadList = index.nodes.find((node) => node.name === "loadList");
+  assert.ok(loadList);
   const mapped = stackFrameNodes(index, [
     {
-      id: 1, name: "loadFeed",
+      id: 1, name: "loadList",
       source: {
         path: "http://localhost:3000/src/views/Feed.vue?vue&type=script",
       },
-      line: loadFeed.range.bodyStartLine ?? loadFeed.range.startLine,
+      line: loadList.range.bodyStartLine ?? loadList.range.startLine,
     },
     {
       id: 2, name: "feed",
@@ -201,7 +201,7 @@ test("DAP frames with vite .vue URLs map to client nodes", () => {
   ], (absolute) => absolute.startsWith("/ws/")
     ? absolute.slice(4) : undefined);
   assert.deepEqual(mapped.map((entry) => entry.node.name),
-    ["loadFeed", "feed"]);
+    ["loadList", "feed"]);
 });
 
 test("browser settings validate and default", () => {

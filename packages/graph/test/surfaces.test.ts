@@ -10,7 +10,7 @@ test("diagnostics group by containing node, info/hint skipped", () => {
   const index = indexFiles([{
     path: "a.ts",
     text: [
-      "export function loadFeed(page: number) {",
+      "export function loadList(page: number) {",
       "  return page + 1;",
       "}",
     ].join("\n"),
@@ -21,7 +21,7 @@ test("diagnostics group by containing node, info/hint skipped", () => {
     { file: "a.ts", line: 2, severity: 2 },
     { file: "missing.ts", line: 1, severity: 0 },
   ]);
-  const node = index.nodes.find((entry) => entry.name === "loadFeed");
+  const node = index.nodes.find((entry) => entry.name === "loadList");
   assert.deepEqual(counts[node?.id ?? ""], { errors: 1, warnings: 1 });
 });
 

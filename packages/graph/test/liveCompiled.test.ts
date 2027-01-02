@@ -16,7 +16,7 @@ import {
 import { findCompiledDefinition } from "../../shared/src/liveAttach.ts";
 
 const SOURCE = [
-  "export function loadFeed(page: number): string {",
+  "export function loadList(page: number): string {",
   "  const label = `feed-${page}`;",
   "  return label.toUpperCase();",
   "}",
@@ -24,7 +24,7 @@ const SOURCE = [
   "  get(path: string, handler: () => string) { return handler; },",
   "};",
   "routes.get('/feed', () => {",
-  "  return loadFeed(1);",
+  "  return loadList(1);",
   "});",
   "",
 ].join("\n");
@@ -34,16 +34,16 @@ const COMPILED = [
   '"use strict";',
   "// compiled banner",
   "Object.defineProperty(exports, '__esModule', { value: true });",
-  "function loadFeed(page) {",
+  "function loadList(page) {",
   "  const label = `feed-${page}`;",
   "  return label.toUpperCase();",
   "}",
-  "exports.loadFeed = loadFeed;",
+  "exports.loadList = loadList;",
   "const routes = {",
   "  get(path, handler) { return handler; },",
   "};",
   "const handler = routes.get('/feed', () => {",
-  "  return loadFeed(1);",
+  "  return loadList(1);",
   "});",
   "setInterval(() => { handler(); }, 50);",
   "",
@@ -84,8 +84,8 @@ test("source map VLQ decodes generated positions", () => {
 });
 
 test("name fallback finds function and route handler in compiled JS", () => {
-  const fn = findCompiledDefinition(COMPILED, "loadFeed");
-  assert.equal(fn?.line, 3); // 0-based, function loadFeed line
+  const fn = findCompiledDefinition(COMPILED, "loadList");
+  assert.equal(fn?.line, 3); // 0-based, function loadList line
   const route = findCompiledDefinition(COMPILED, "GET /feed");
   assert.ok(route);
   assert.ok(route.line >= 11 && route.line <= 12, `route line ${route.line}`);
@@ -102,8 +102,8 @@ test("attach lights compiled dist nodes by name, banner counts armed", async () 
   const { child, url } = await spawnInspector(scriptPath);
   try {
     const index = indexFiles([{ path: "server/src/feed.ts", text: SOURCE }]);
-    const loadFeed = index.nodes.find((node) => node.name === "loadFeed");
-    assert.ok(loadFeed, JSON.stringify(index.nodes.map((n) => n.name)));
+    const loadList = index.nodes.find((node) => node.name === "loadList");
+    assert.ok(loadList, JSON.stringify(index.nodes.map((n) => n.name)));
     const lit: string[] = [];
     const captured: Array<Record<string, string> | undefined> = [];
     const states: string[] = [];
@@ -112,13 +112,13 @@ test("attach lights compiled dist nodes by name, banner counts armed", async () 
       (nodeId, values) => { lit.push(nodeId); captured.push(values); },
       (_running, note) => states.push(note));
     const deadline = Date.now() + 6000;
-    while ((!lit.includes(loadFeed.id)
+    while ((!lit.includes(loadList.id)
       || !captured.some((values) => values?.page === "1"))
       && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    assert.ok(lit.includes(loadFeed.id),
-      `expected loadFeed lit, got ${JSON.stringify(lit)} ` +
+    assert.ok(lit.includes(loadList.id),
+      `expected loadList lit, got ${JSON.stringify(lit)} ` +
       `states ${states.join(" | ")}`);
     assert.ok(states.some((note) => /armed/.test(note)),
       `expected armed count banner, got ${states.join(" | ")}`);
@@ -136,7 +136,7 @@ test("attach lights renamed compiled nodes through workspace .map", async () => 
   mkdirSync(join(dir, "server", "dist"), { recursive: true });
   mkdirSync(join(dir, "server", "src"), { recursive: true });
   const scriptPath = join(dir, "server", "dist", "feed.js");
-  // Renamed by the bundler: name fallback cannot find loadFeed.
+  // Renamed by the bundler: name fallback cannot find loadList.
   writeFileSync(scriptPath, [
     '"use strict";',
     "// bundle banner",
@@ -148,7 +148,7 @@ test("attach lights renamed compiled nodes through workspace .map", async () => 
     "",
   ].join("\n"));
   // Generated line 3 (0-based, the return) maps to source line 1
-  // (0-based, loadFeed body first statement).
+  // (0-based, loadList body first statement).
   writeFileSync(`${scriptPath}.map`, JSON.stringify({
     version: 3,
     file: "feed.js",
@@ -160,8 +160,8 @@ test("attach lights renamed compiled nodes through workspace .map", async () => 
   const { child, url } = await spawnInspector(scriptPath);
   try {
     const index = indexFiles([{ path: "server/src/feed.ts", text: SOURCE }]);
-    const loadFeed = index.nodes.find((node) => node.name === "loadFeed");
-    assert.ok(loadFeed);
+    const loadList = index.nodes.find((node) => node.name === "loadList");
+    assert.ok(loadList);
     const lit: string[] = [];
     const states: string[] = [];
     const session = startLiveAttach(
@@ -169,13 +169,13 @@ test("attach lights renamed compiled nodes through workspace .map", async () => 
       (nodeId) => lit.push(nodeId),
       (_running, note) => states.push(note));
     const deadline = Date.now() + 6000;
-    while ((!lit.includes(loadFeed.id)
+    while ((!lit.includes(loadList.id)
       || !states.some((note) => /nodes armed/.test(note)))
       && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    assert.ok(lit.includes(loadFeed.id),
-      `expected loadFeed lit via map, got ${JSON.stringify(lit)} ` +
+    assert.ok(lit.includes(loadList.id),
+      `expected loadList lit via map, got ${JSON.stringify(lit)} ` +
       `states ${states.join(" | ")}`);
     assert.ok(states.some((note) => /[1-9]\d* source map/.test(note)),
       `expected source map count in banner, got ${states.join(" | ")}`);

@@ -1,6 +1,6 @@
 // One node on the canvas. Card content changes with the current mode.
 // External nodes render as a dashed circle; scope groups and files as
-// container cards; outside-scope stubs dashed. Coloured header strip
+// container cards; outside-scope stubs dashed. Itemed header strip
 // per kind, like the standalone Codecelot graph.
 import type {
   GraphMode, GraphNode, NodeDiff, NodeRunResult,

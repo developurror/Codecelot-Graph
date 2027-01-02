@@ -61,14 +61,14 @@ test("compose services parse with image, command, NODE_OPTIONS", () => {
 });
 
 test("build service is judged by its Dockerfile, not compose image/command", () => {
-  const [sample] = parseComposeServices(`
+  const [report] = parseComposeServices(`
 services:
-  sample:
+  report:
     build: .
     ports:
       - "3000:3000"
 `);
-  assert.deepEqual(sample.build, { context: "." });
+  assert.deepEqual(report.build, { context: "." });
   const dockerfile = `
 FROM node:22-bookworm-slim AS build
 WORKDIR /app
@@ -78,8 +78,8 @@ WORKDIR /app
 COPY --from=build /app/server/dist ./server/dist
 CMD ["node", "server/dist/index.js"]
 `;
-  assert.equal(classifyComposeService(sample, dockerfile).status, "node");
-  assert.equal(isNodeService(sample, dockerfile), true);
+  assert.equal(classifyComposeService(report, dockerfile).status, "node");
+  assert.equal(isNodeService(report, dockerfile), true);
 });
 
 test("compose build context, dockerfile, and target parse", () => {
@@ -108,7 +108,7 @@ CMD node dist/index.js
 });
 
 test("Dockerfile CMD can confirm Node on a custom final stage", () => {
-  const service = { name: "sample", build: { context: "." } };
+  const service = { name: "report", build: { context: "." } };
   const dockerfile = `
 FROM custom/runtime:latest
 COPY . .
@@ -118,7 +118,7 @@ ENTRYPOINT ["/usr/local/bin/node", "server/dist/index.js"]
 });
 
 test("missing or inconclusive Dockerfile allows build service with warning", () => {
-  const service = { name: "sample", build: { context: "." } };
+  const service = { name: "report", build: { context: "." } };
   const missing = classifyComposeService(service);
   assert.equal(missing.status, "unknown");
   assert.match(missing.warning ?? "", /Trying anyway/);
