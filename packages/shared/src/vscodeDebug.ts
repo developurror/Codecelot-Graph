@@ -5,6 +5,7 @@
 import type { GraphIndex, GraphNode } from "./types.js";
 import { sanitizeTrackedValues } from "./timeline.ts";
 import { nodeAtLocation } from "./surfaces.ts";
+import { viteScriptMatchesFile } from "./browserLive.ts";
 
 export { nodeAtLocation } from "./surfaces.ts";
 
@@ -44,8 +45,17 @@ export function stackFrameNodes(
   for (const frame of frames) {
     const path = frame.source?.path;
     if (!path || frame.line === undefined) continue;
-    const relative = toWorkspacePath(path);
-    if (!relative) continue;
+    let relative = toWorkspacePath(path);
+    if (!relative) {
+      // Browser frames js-debug could not source-map back to disk
+      // arrive as served URLs (Vite module paths, .vue script
+      // blocks). Segment-suffix matching finds the workspace file;
+      // the line then only maps when it lands inside a node, so a
+      // compiled line outside every node stays honestly unmapped.
+      const files = [...new Set(index.nodes.map((n) => n.range.file))];
+      relative = files.find((file) => viteScriptMatchesFile(path, file));
+      if (!relative) continue;
+    }
     const node = nodeAtLocation(index, relative, frame.line);
     if (!node || seen.has(node.id)) continue;
     seen.add(node.id);

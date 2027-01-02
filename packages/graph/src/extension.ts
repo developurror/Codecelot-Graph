@@ -21,7 +21,15 @@ import type {
 import {
   normalizeSettings, validateSetting,
 } from "../../shared/src/settings.ts";
-import { startLive, startLiveAttach, type LiveSession } from "./live.js";
+import {
+  startLive, startLiveAttach, startLiveBrowserAttach,
+  type LiveSession,
+} from "./live.js";
+import {
+  BROWSER_SESSION_NAME, buildBrowserDebugConfig, clientArmableNodes,
+  detectWebRoot, shouldAutoContinue, userActionNodesFor,
+  type WebRootCandidate,
+} from "../../shared/src/browserLive.ts";
 import {
   inspectorListHasTarget, parseAttachUrl,
 } from "../../shared/src/liveAttach.ts";
@@ -67,6 +75,13 @@ let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 let errorDecoration: vscode.TextEditorDecorationType | undefined;
 let currentDiffFiles: FileDiff[] = [];
 let probeClient: ProbeClient | undefined;
+// Browser live session we started through the VS Code debugger:
+// the debug session, the editor breakpoints we added for client
+// nodes (removed on stop; the user's own are never touched), and
+// the armed node ids whose hits auto-continue after lighting.
+let browserDebugSession: vscode.DebugSession | undefined;
+let browserArmedBreakpoints: vscode.SourceBreakpoint[] = [];
+let browserArmedNodeIds = new Set<string>();
 let probeSequence = 0;
 
 // Open mock JSON editors, one per structured input. The document
@@ -135,7 +150,9 @@ function readSettings(context: vscode.ExtensionContext): GraphSettings {
   for (const key of [
     "gridOn", "hideFilteredDefault", "liveRunSource", "liveComposeFile",
     "liveComposeService", "livePackageScript", "liveCommand",
-    "liveAttachUrl", "probeTimeoutMs", "mockDefaultView",
+    "liveAttachUrl", "liveBrowserUrl", "liveBrowserDebugType",
+    "liveBrowserWebRoot", "liveBrowserCdpUrl",
+    "probeTimeoutMs", "mockDefaultView",
   ]) {
     const inspected = config.inspect(key);
     const value = inspected?.workspaceValue ?? inspected?.globalValue;
@@ -506,7 +523,9 @@ type LiveRunChoice =
   | { kind: "attach" }
   | { kind: "command" }
   | { kind: "package"; script: string }
-  | { kind: "compose"; service: string };
+  | { kind: "compose"; service: string }
+  | { kind: "browser" }
+  | { kind: "browserCdp" };
 
 // Start live from the starting point the user actually wants:
 // a compose service run with a temporary inspector override, a
@@ -526,8 +545,14 @@ async function startLiveChosen(
   const config = vscode.workspace.getConfiguration("codecelotGraph");
   const isCancelled = () => generation !== liveGeneration;
   const onNode = (nodeId: string, values?: Record<string, string>) => {
-    if (!isCancelled()) {
-      post({ type: "liveEvent", nodeId, atMillis: Date.now(), values });
+    if (isCancelled()) return;
+    post({ type: "liveEvent", nodeId, atMillis: Date.now(), values });
+    // The click that caused the handler lights with it.
+    for (const action of userActionNodesFor(index, nodeId)) {
+      post({
+        type: "liveEvent", nodeId: action.id,
+        atMillis: Date.now(), label: "user action",
+      });
     }
   };
   const onState = (running: boolean, note: string) => {
@@ -766,12 +791,141 @@ async function startLiveChosen(
       },
     };
   };
+
+  // Frontend live, preferred path: VS Code's own debugger
+  // (js-debug chrome launch) owns source maps, stepping, and
+  // variables; we arm editor breakpoints at client node bodies,
+  // the tracker lights hits and auto-continues, and Stop removes
+  // exactly the breakpoints we added. Complement, not duplicate.
+  const browserUrl = stringSetting(
+    config, "liveBrowserUrl", "http://localhost:3000");
+  const detectBrowserWebRoot = (): string | undefined => {
+    const configured = stringSetting(config, "liveBrowserWebRoot", "");
+    if (configured) return configured.replace(/^\/+|\/+$/g, "");
+    const candidates: WebRootCandidate[] = [];
+    const listing = (dir: string): string[] => {
+      try {
+        return readdirSync(path.join(root, dir));
+      } catch {
+        return [];
+      }
+    };
+    candidates.push({ dir: "", files: listing("") });
+    for (const name of listing("")) {
+      if (["node_modules", ".git", "dist", "build"].includes(name)) {
+        continue;
+      }
+      const files = listing(name);
+      if (files.length) candidates.push({ dir: name, files });
+    }
+    return detectWebRoot(candidates);
+  };
+  const browserWebRoot = detectBrowserWebRoot();
+  const runBrowser = async (): Promise<void> => {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (!folder) {
+      onState(false, "Live browser: no workspace folder is open.");
+      return;
+    }
+    const webRoot = browserWebRoot ?? "";
+    const armable = clientArmableNodes(index, webRoot);
+    if (!armable.length) {
+      onState(false,
+        "Live browser: no client functions found" +
+        (webRoot ? ` under ${webRoot}/` : "") +
+        ". Set codecelotGraph.liveBrowserWebRoot to the folder " +
+        "your dev server serves from (the one holding index.html).");
+      return;
+    }
+    // Arm editor breakpoints at node bodies, skipping locations
+    // the user already has a breakpoint on (theirs stays theirs).
+    const existing = new Set(vscode.debug.breakpoints
+      .filter((bp): bp is vscode.SourceBreakpoint =>
+        bp instanceof vscode.SourceBreakpoint)
+      .map((bp) => `${bp.location.uri.toString()}:` +
+        `${bp.location.range.start.line}`));
+    const added: vscode.SourceBreakpoint[] = [];
+    const armedIds = new Set<string>();
+    for (const node of armable) {
+      const uri = vscode.Uri.joinPath(folder.uri, node.range.file);
+      const line = (node.range.bodyStartLine
+        ?? node.range.startLine) - 1;
+      armedIds.add(node.id);
+      if (existing.has(`${uri.toString()}:${line}`)) continue;
+      added.push(new vscode.SourceBreakpoint(
+        new vscode.Location(uri, new vscode.Position(line, 0))));
+    }
+    browserArmedBreakpoints = added;
+    browserArmedNodeIds = armedIds;
+    vscode.debug.addBreakpoints(added);
+    const debugType = stringSetting(
+      config, "liveBrowserDebugType", "chrome");
+    const debugConfig = buildBrowserDebugConfig({
+      url: browserUrl,
+      webRoot: webRoot ? path.join(root, webRoot) : root,
+      debugType,
+    });
+    onState(true,
+      `Live browser: launching ${browserUrl} through the VS Code ` +
+      `debugger (${debugType}), ${armedIds.size} client node(s) ` +
+      "armed" + (webRoot ? ` under ${webRoot}/` : "") +
+      ". Click around the app; hit nodes light and the page " +
+      "keeps running. Stop live ends the session and removes " +
+      "the breakpoints we added.");
+    const started = await vscode.debug.startDebugging(
+      folder, debugConfig as unknown as vscode.DebugConfiguration);
+    if (isCancelled()) {
+      vscode.debug.removeBreakpoints(added);
+      browserArmedBreakpoints = [];
+      browserArmedNodeIds = new Set();
+      return;
+    }
+    if (!started) {
+      vscode.debug.removeBreakpoints(added);
+      browserArmedBreakpoints = [];
+      browserArmedNodeIds = new Set();
+      onState(false,
+        `Live browser: VS Code could not start a "${debugType}" ` +
+        "debug session. This editor may not provide that debug " +
+        "type (forks sometimes use pwa-chrome: set " +
+        "codecelotGraph.liveBrowserDebugType), or Chrome is not " +
+        "installed. The Browser CDP attach option works without " +
+        "the debugger: start Chrome with " +
+        "--remote-debugging-port=9222 and pick it instead.");
+      return;
+    }
+    liveSession = {
+      stop: () => {
+        vscode.debug.removeBreakpoints(browserArmedBreakpoints);
+        browserArmedBreakpoints = [];
+        browserArmedNodeIds = new Set();
+        const session = browserDebugSession;
+        browserDebugSession = undefined;
+        if (session) void vscode.debug.stopDebugging(session);
+        onState(false,
+          "Live browser stopped. Session ended and the " +
+          "breakpoints we added were removed; your own " +
+          "breakpoints are untouched.");
+      },
+    };
+  };
+  const runBrowserCdp = (): void => {
+    liveSession = startLiveBrowserAttach({
+      cdpUrl: stringSetting(
+        config, "liveBrowserCdpUrl", "http://127.0.0.1:9222"),
+      appUrl: browserUrl,
+      webRoot: browserWebRoot ?? "",
+      workspaceRoot: root,
+    }, index, onNode, onState);
+  };
   const runChoice = async (choice: LiveRunChoice): Promise<void> => {
     switch (choice.kind) {
       case "attach": runAttach(); break;
       case "command": runCommand(); break;
       case "package": await runPackage(choice.script); break;
       case "compose": await runCompose(choice.service); break;
+      case "browser": await runBrowser(); break;
+      case "browserCdp": runBrowserCdp(); break;
     }
   };
 
@@ -805,6 +959,9 @@ async function startLiveChosen(
     preferredWhy = "configured liveRunSource";
   } else if (runSource === "command") {
     preferred = { kind: "command" };
+    preferredWhy = "configured liveRunSource";
+  } else if (runSource === "browser") {
+    preferred = { kind: "browser" };
     preferredWhy = "configured liveRunSource";
   }
   if (!preferred) {
@@ -890,6 +1047,28 @@ async function startLiveChosen(
       });
     }
   }
+  const clientCount = clientArmableNodes(
+    index, browserWebRoot ?? "").length;
+  items.push({
+    label: "Browser (frontend): VS Code debugger",
+    description: `${browserUrl}` +
+      (browserWebRoot ? ` · web root ${browserWebRoot}/` : "") +
+      ` · ${clientCount} client node(s)`,
+    detail: "Launches Chrome through js-debug with breakpoints " +
+      "armed at client node bodies (Vue handlers, store actions, " +
+      "api helpers). Hits light nodes and the page keeps " +
+      "running; Stop removes the breakpoints we added. Make " +
+      "sure the app itself is running first (compose/package).",
+    choice: { kind: "browser" },
+  });
+  items.push({
+    label: "Browser CDP attach (9222)",
+    description: "Chrome already running with --remote-debugging-port",
+    detail: "Fallback when the editor has no chrome debug type: " +
+      "direct CDP to the page target, Vite source maps arm " +
+      "client nodes, Stop detaches and the page keeps running.",
+    choice: { kind: "browserCdp" },
+  });
   if (!listening) items.push(attachItem);
 
   const sameChoice = (a: LiveRunChoice, b: LiveRunChoice) =>
@@ -1025,6 +1204,7 @@ async function handleDebugStopped(
   session: vscode.DebugSession, threadId: number, reason: string,
 ): Promise<void> {
   if (!currentIndex || !graphOpen()) return;
+  const index = currentIndex;
   let frames: DapStackFrame[] = [];
   try {
     const response = await session.customRequest("stackTrace", {
@@ -1034,7 +1214,7 @@ async function handleDebugStopped(
   } catch {
     return; // Adapter cannot report a stack; VS Code UI still can.
   }
-  const mapped = stackFrameNodes(currentIndex, frames, (absolute) => {
+  const mapped = stackFrameNodes(index, frames, (absolute) => {
     const relative = vscode.workspace.asRelativePath(absolute);
     return relative === absolute ? undefined : relative;
   });
@@ -1076,7 +1256,35 @@ async function handleDebugStopped(
         ? `stopped (${reason})`
         : `stack frame ${depth}`,
     });
+    if (depth === 0) {
+      for (const action of userActionNodesFor(index, node.id)) {
+        post({
+          type: "liveEvent", nodeId: action.id,
+          atMillis: Date.now(), source: "debugger",
+          label: "user action",
+        });
+      }
+    }
   });
+  // Our browser session pauses only to light and capture: hits
+  // on breakpoints we armed continue immediately, like the CDP
+  // resume. The user's own breakpoints and steps stay paused.
+  const sessionIsOurs = session === browserDebugSession
+    || session.name === BROWSER_SESSION_NAME;
+  if (shouldAutoContinue({
+    sessionIsOurs,
+    reason,
+    topNodeId: mapped[0]?.node.id,
+    armedNodeIds: browserArmedNodeIds,
+  })) {
+    try {
+      await session.customRequest("continue", { threadId });
+    } catch {
+      // Adapter already continued or session ended; VS Code UI
+      // still shows the real state.
+    }
+    return;
+  }
   post({
     type: "liveState",
     running: false,
@@ -1438,12 +1646,36 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.debug.onDidChangeBreakpoints(() => postBreakpoints()),
     vscode.languages.onDidChangeDiagnostics(() => postDiagnostics()),
     vscode.debug.onDidStartDebugSession((session) => {
+      if (session.name === BROWSER_SESSION_NAME) {
+        browserDebugSession = session;
+      }
       if (graphOpen()) {
         post({
           type: "liveState", running: false,
           note: `VS Code debug session "${session.name}" started; ` +
             "stopped frames will light on the graph.",
         });
+      }
+    }),
+    vscode.debug.onDidTerminateDebugSession((session) => {
+      if (session === browserDebugSession
+        || session.name === BROWSER_SESSION_NAME) {
+        // Browser window closed or session ended from the Run
+        // and Debug view: clean up exactly what we added.
+        browserDebugSession = undefined;
+        if (browserArmedBreakpoints.length) {
+          vscode.debug.removeBreakpoints(browserArmedBreakpoints);
+          browserArmedBreakpoints = [];
+        }
+        browserArmedNodeIds = new Set();
+        if (liveSession) {
+          liveSession = undefined;
+          lastLiveState = {
+            running: false,
+            note: "Live browser session ended; armed breakpoints removed.",
+          };
+          post({ type: "liveState", ...lastLiveState });
+        }
       }
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {

@@ -44,7 +44,9 @@ function Toggle({ on, label, onChange }: {
 export function SettingsPanel({ settings, onUpdate }: Props) {
   const text = (
     key: "liveComposeFile" | "liveComposeService" | "livePackageScript"
-      | "liveCommand" | "liveAttachUrl",
+      | "liveCommand" | "liveAttachUrl" | "liveBrowserUrl"
+      | "liveBrowserDebugType" | "liveBrowserWebRoot"
+      | "liveBrowserCdpUrl",
     placeholder: string,
   ) => (
     <input
@@ -103,6 +105,7 @@ export function SettingsPanel({ settings, onUpdate }: Props) {
           <option value="compose">Docker compose service</option>
           <option value="package">Package.json script</option>
           <option value="command">Plain command</option>
+          <option value="browser">Browser (frontend)</option>
         </select>
       </Row>
       <Row label="Compose file" description="Empty auto-detects docker-compose.yml and friends">
@@ -119,6 +122,18 @@ export function SettingsPanel({ settings, onUpdate }: Props) {
       </Row>
       <Row label="Attach URL" description="Inspector address for attach mode">
         {text("liveAttachUrl", "http://127.0.0.1:9229")}
+      </Row>
+      <Row label="Browser URL" description="Frontend app Browser live mode opens; the app must already be running">
+        {text("liveBrowserUrl", "http://localhost:3000")}
+      </Row>
+      <Row label="Browser debug type" description="chrome, pwa-chrome on older builds/forks, msedge for Edge">
+        {text("liveBrowserDebugType", "chrome")}
+      </Row>
+      <Row label="Browser web root" description="Folder served by the dev server, empty auto-detects">
+        {text("liveBrowserWebRoot", "client")}
+      </Row>
+      <Row label="Browser CDP URL" description="Chrome remote debugging address for the CDP fallback">
+        {text("liveBrowserCdpUrl", "http://127.0.0.1:9222")}
       </Row>
 
       <h2 className="settings-heading settings-heading-probe">
