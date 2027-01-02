@@ -27,7 +27,7 @@ interface Props {
   // A member lit up while this card stands for many nodes.
   liveBadge: boolean;
   dimmed: boolean;
-  onSelect: (display: DisplayNode) => void;
+  onSelect: (display: DisplayNode, shiftKey?: boolean) => void;
   onFocus: (display: DisplayNode) => void;
   onBudget: (nodeId: string, budgetMillis: number) => void;
   onDragStart: (display: DisplayNode, event: React.PointerEvent) => void;
@@ -82,7 +82,7 @@ export function NodeCard(props: Props) {
       onMouseLeave={() => props.onHover(null)}
       onClick={(event) => {
         event.stopPropagation();
-        props.onSelect(display);
+        props.onSelect(display, event.shiftKey);
       }}
       onDoubleClick={(event) => {
         event.stopPropagation();

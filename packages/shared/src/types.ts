@@ -130,7 +130,15 @@ export type HostMessage =
   | { type: "settingsChanged"; settings: GraphSettings }
   | { type: "highlightNode"; nodeId: string | null }
   | { type: "probeResult"; result: ProbeResult }
-  | { type: "liveEvent"; nodeId: string; atMillis: number }
+  | {
+      type: "liveEvent"; nodeId: string; atMillis: number;
+      // Tracked values at the hit, capped and redacted.
+      values?: Record<string, string>;
+      // "debugger" when the hit came from the user's own VS Code
+      // debug session rather than our CDP live mode.
+      source?: "live" | "debugger";
+      label?: string;
+    }
   | {
       type: "liveState";
       running: boolean;

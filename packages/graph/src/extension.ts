@@ -515,9 +515,9 @@ async function startLiveChosen(
   const index = currentIndex;
   const config = vscode.workspace.getConfiguration("codecelotGraph");
   const isCancelled = () => generation !== liveGeneration;
-  const onNode = (nodeId: string) => {
+  const onNode = (nodeId: string, values?: Record<string, string>) => {
     if (!isCancelled()) {
-      post({ type: "liveEvent", nodeId, atMillis: Date.now() });
+      post({ type: "liveEvent", nodeId, atMillis: Date.now(), values });
     }
   };
   const onState = (running: boolean, note: string) => {
