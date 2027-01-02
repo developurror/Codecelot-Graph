@@ -66,16 +66,26 @@ complement, not duplicate.
   it, backend unaffected.
   js-debug owns source-map resolution for Vite-served modules
   and `.vue` script blocks, stepping, and variables. We arm
-  editor breakpoints at client node bodies (Vue handlers, store
+  temporary logpoints at client node bodies (Vue handlers, store
   actions, api helpers) through `addBreakpoints`, skipping
-  locations the user already has; the existing tracker lights
-  stopped frames, records timeline events with locals, lights
-  the user-action circle wired to the handler, and
-  auto-continues (`customRequest("continue")`) only when the
-  top frame is one of our armed nodes in our session. The
+  locations the user already has. A logpoint never pauses, so
+  VS Code never reveals the file or swaps to the Run and Debug
+  view on a hit; the adapter sends the log message as a DAP
+  output event carrying the node id, and the tracker lights
+  the node plus the user-action circle wired to the handler
+  and records the timeline, throttled per node by a short
+  cooldown. The session config also sets
+  `suppressDebugView` and `internalConsoleOptions: neverOpen`.
+  Adapters without logpoint support fall back to a pause: the
+  tracker then auto-continues (`customRequest("continue")`)
+  only when the top frame is one of our armed nodes in our
+  session, immediately for hot nodes inside the cooldown and
+  after a deadline-capped locals capture otherwise. The
   user's own breakpoints, steps, and exceptions stay paused.
-  Stop (or closing the browser) removes exactly the breakpoints
-  we added. `webRoot` must be the folder the dev server serves
+  No stable API hides breakpoints from the Breakpoints list,
+  so the armed logpoints are visible while live; the start
+  toast says how many and that Stop (or closing the browser)
+  removes exactly the ones we added. `webRoot` must be the folder the dev server serves
   from (your frontend folder, e.g. `frontend/`); auto-detected from
   `vite.config.*`/`index.html` or set explicitly, because a
   wrong webRoot maps frames outside the workspace and nothing

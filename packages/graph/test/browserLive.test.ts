@@ -19,6 +19,7 @@ import {
   firefoxPathDiagnostic, resolveHomeDir, resolveRealHomeDir,
   firefoxTmpDir, pickFirefoxExecutable,
   detectWebRoot, firefoxPathMappings, frontendScriptUrls,
+  armedLogMessage, isWithinHitCooldown, parseArmedLogOutput,
   pickBrowserTarget, pickMainBundle, shouldAutoContinue,
   userActionNodesFor, viteScriptMatchesFile,
 } from "../../shared/src/browserLive.ts";
@@ -713,4 +714,49 @@ test("home anchoring: passwd wins over rewritten HOME", () => {
     kind: "firefox", port: 6000, url: "http://localhost:3000",
     diagnostic,
   }), /Paths used -- profiles\.ini:/);
+});
+
+test("armed logpoints carry node id through DAP output", () => {
+  const message = {
+    type: "event", event: "output",
+    body: { category: "stdout",
+      output: armedLogMessage("client/src/api.ts:feed") + "\n" },
+  };
+  assert.equal(parseArmedLogOutput(message),
+    "client/src/api.ts:feed");
+  assert.equal(parseArmedLogOutput({
+    type: "event", event: "output",
+    body: { output: "ordinary console log\n" },
+  }), undefined);
+  assert.equal(parseArmedLogOutput({
+    type: "event", event: "stopped", body: {},
+  }), undefined);
+  assert.equal(parseArmedLogOutput(undefined), undefined);
+});
+
+test("browser configs suppress debug view and console", () => {
+  for (const config of [
+    buildBrowserDebugConfig({
+      url: "http://localhost:3000", webRoot: "/app/client",
+      kind: "firefox",
+    }),
+    buildBrowserAttachConfig({
+      url: "http://localhost:3000", webRoot: "/app/client",
+      kind: "firefox",
+    }),
+    buildBrowserDebugConfig({
+      url: "http://localhost:3000", webRoot: "/app/client",
+      kind: "brave",
+    }),
+  ]) {
+    assert.equal(config.suppressDebugView, true);
+    assert.equal(config.internalConsoleOptions, "neverOpen");
+  }
+});
+
+test("hit cooldown throttles hot nodes only", () => {
+  assert.equal(isWithinHitCooldown(undefined, 1000), false);
+  assert.equal(isWithinHitCooldown(1000, 1100), true);
+  assert.equal(isWithinHitCooldown(1000, 1250), false);
+  assert.equal(isWithinHitCooldown(1000, 2000), false);
 });

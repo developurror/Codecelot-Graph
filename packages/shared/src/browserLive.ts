@@ -42,6 +42,11 @@ export interface BrowserDebugConfig {
   pathMappings?: { url: string; path: string }[];
   // js-debug (Chromium family) equivalent: URL path -> local path.
   pathMapping?: Record<string, string>;
+  // VS Code core launch options: our session exists to light
+  // the graph, so it must never yank the user into the Run
+  // and Debug view or pop the debug console open on a hit.
+  suppressDebugView?: boolean;
+  internalConsoleOptions?: "neverOpen";
 }
 
 // Launch configuration per browser kind. Chromium family rides
@@ -66,6 +71,8 @@ export function buildBrowserDebugConfig(options: {
     request: "launch" as const,
     url: options.url.trim() || "http://localhost:3000",
     webRoot: options.webRoot,
+    suppressDebugView: true,
+    internalConsoleOptions: "neverOpen" as const,
   };
   if (kind === "firefox") {
     // reAttach + pathMappings are what the adapter needs when the
@@ -134,6 +141,8 @@ export function buildBrowserAttachConfig(options: {
     url: options.url.trim() || "http://localhost:3000",
     webRoot: options.webRoot,
     port: resolveBrowserAttachPort(kind, options.attachPort),
+    suppressDebugView: true,
+    internalConsoleOptions: "neverOpen" as const,
   };
   if (kind === "firefox") {
     return {
@@ -493,6 +502,60 @@ export function shouldAutoContinue(options: {
     && options.reason === "breakpoint"
     && options.topNodeId !== undefined
     && options.armedNodeIds.has(options.topNodeId);
+}
+
+// Armed client nodes are logpoints, not pausing breakpoints:
+// a logpoint never stops the page, so VS Code never reveals
+// the file or swaps to the Run and Debug view on a hit (the
+// flashing-files complaint). The adapter evaluates the log
+// message and sends it as a DAP output event; the marker
+// carries the node id back to the tracker, which lights the
+// graph and records the timeline. Adapters without logpoint
+// support fall back to a pause, and shouldAutoContinue above
+// resumes those immediately. The user's own breakpoints at
+// the same locations are never armed over, so they still
+// pause normally.
+export const ARMED_LOG_PREFIX = "codecelot-graph-hit:";
+
+export function armedLogMessage(nodeId: string): string {
+  return `${ARMED_LOG_PREFIX}${nodeId}`;
+}
+
+// Node id from a DAP output event carrying our logpoint
+// marker, or undefined for every other message. Adapters may
+// append a newline or wrap the text; the marker is searched,
+// not anchored, and the id runs to the first whitespace.
+export function parseArmedLogOutput(
+  message: unknown,
+): string | undefined {
+  if (!message || typeof message !== "object") return undefined;
+  const record = message as Record<string, unknown>;
+  if (record.type !== "event" || record.event !== "output") {
+    return undefined;
+  }
+  const body = record.body as Record<string, unknown> | undefined;
+  const output = body?.output;
+  if (typeof output !== "string") return undefined;
+  const at = output.indexOf(ARMED_LOG_PREFIX);
+  if (at < 0) return undefined;
+  const rest = output.slice(at + ARMED_LOG_PREFIX.length);
+  const nodeId = rest.split(/\s/, 1)[0]?.trim();
+  return nodeId || undefined;
+}
+
+// Per-node hit cooldown: a hot node (render loop, api helper
+// on every keystroke) lights at most once per window, so the
+// timeline and webview are not flooded. Same spirit as the
+// CDP live mode's 4 hits/s/node cap.
+export const ARMED_HIT_COOLDOWN_MILLIS = 250;
+
+export function isWithinHitCooldown(
+  lastHitMillis: number | undefined,
+  nowMillis: number,
+  cooldownMillis: number = ARMED_HIT_COOLDOWN_MILLIS,
+): boolean {
+  return lastHitMillis !== undefined
+    && nowMillis - lastHitMillis < cooldownMillis;
 }
 
 // Pick the page target from a Chrome /json/list answer: a page
