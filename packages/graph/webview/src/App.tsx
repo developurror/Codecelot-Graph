@@ -119,7 +119,8 @@ export default function App() {
     isDemo ? demoDiff : undefined);
   const [liveRunning, setLiveRunning] = useState(false);
   const [liveSessions, setLiveSessions] = useState<
-    Record<"backend" | "frontend", { running: boolean; note: string }>
+    Record<"backend" | "frontend",
+    { running: boolean; failed?: boolean; note: string }>
   >({
     backend: { running: false, note: "" },
     frontend: { running: false, note: "" },
@@ -296,10 +297,11 @@ export default function App() {
           if (message.sessions) setLiveSessions(message.sessions);
           // Failures read as errors and stay; progress notes are
           // info and expire. Armed-count updates land here too.
-          showToast(message.running
-            || !/fail|error|cancelled|cannot|already in use|not available|no services|no compose|no scripts/i
-              .test(message.note)
-            ? "info" : "error", message.note);
+          showToast(message.failed
+            || (!message.running
+              && /fail|error|cancelled|cannot|already in use|not available|no services|no compose|no scripts/i
+                .test(message.note))
+            ? "error" : "info", message.note);
           break;
         case "error":
           showToast("error", message.message);

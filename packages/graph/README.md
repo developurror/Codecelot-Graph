@@ -113,8 +113,9 @@ points:
   on 9229, this is suggested first. **Stop live** detaches; the
   process keeps running.
 - **Browser (frontend): VS Code debugger** — lights the client
-  side. Launches Chrome through VS Code's own debugger (js-debug,
-  `chrome` launch type) at `codecelotGraph.liveBrowserUrl` with
+  side. Launches your configured browser (Settings → Live run →
+  Frontend browser) through VS Code's own debugger at
+  `codecelotGraph.liveBrowserUrl` with
   editor breakpoints armed at client node bodies: Vue component
   handlers, Pinia store actions, `api.ts` helpers. Hits light
   nodes (and the user-action circle that caused them), record
@@ -127,20 +128,35 @@ points:
   `index.html`, e.g. `client/`) is auto-detected from
   `vite.config.*`/`index.html`, or set
   `codecelotGraph.liveBrowserWebRoot`. Forks whose debugger is
-  still `pwa-chrome` set `codecelotGraph.liveBrowserDebugType`.
-- **Browser CDP attach (9222)** — fallback when the editor has
-  no chrome debug type: direct Chrome DevTools Protocol to a
-  Chrome started with `--remote-debugging-port=9222`. Vite-served
-  modules arm through their inline source maps, then by
-  definition name. **Stop** detaches; the page keeps running.
+  still `pwa-chrome`/`pwa-msedge` set the advanced
+  `codecelotGraph.liveBrowserDebugType` override.
+- **Browser CDP attach (9222, Chromium only)** — fallback when
+  the editor has no working browser debug type: direct Chrome
+  DevTools Protocol to a Chromium-family browser started with
+  `--remote-debugging-port=9222`. Firefox cannot use CDP.
+  Vite-served modules arm through their inline source maps, then
+  by definition name. **Stop** detaches; the page keeps running.
+
+  | Browser | Frontend source | Requirement |
+  | --- | --- | --- |
+  | Chrome | Browser debugger | Built into VS Code (js-debug) |
+  | Edge | Browser debugger | Built into VS Code (`msedge`) |
+  | Opera / Brave / Chromium | Browser debugger | Browser installed; set Frontend browser executable if it is not on PATH |
+  | Firefox | Browser debugger | Debugger for Firefox extension (`firefox-devtools.vscode-firefox-debug`) |
+  | Any Chromium family | Browser CDP attach | Browser started yourself with `--remote-debugging-port=9222` |
+  | Firefox | Browser CDP attach | Not possible: Firefox does not speak CDP |
+
+  A configured side that fails to start (for example CDP attach
+  with nothing on 9222) shows an error toast naming the fix,
+  while the other side keeps running.
 
 ### Frontend walkthrough (sample-app shape)
 
 1. Start the app as usual (compose service, or `npm run dev` in
    `client/` plus the server) and open it once to confirm it
    answers at `http://localhost:3000`.
-2. In the graph, **Start live → Browser (frontend): VS Code
-   debugger**. Chrome opens on the app; the toast reports how
+2. In the graph, **Start live → Browser (frontend)**. Your
+   configured browser opens on the app; the toast reports how
    many client nodes are armed and under which web root.
 3. Click around: reload the feed, search, open a post. In
    **File** scope on `Feed.vue`, `loadFeed` lights with its
@@ -165,7 +181,8 @@ Settings, when you want a preferred starting point preselected:
   "codecelotGraph.liveMode": "attach",
   "codecelotGraph.liveAttachUrl": "http://127.0.0.1:9229",
   "codecelotGraph.liveBrowserUrl": "http://localhost:3000",
-  "codecelotGraph.liveBrowserDebugType": "chrome",
+  "codecelotGraph.liveBrowserKind": "firefox",
+  "codecelotGraph.liveBrowserExecutable": "",
   "codecelotGraph.liveBrowserWebRoot": "",
   "codecelotGraph.liveBrowserCdpUrl": "http://127.0.0.1:9222"
 }

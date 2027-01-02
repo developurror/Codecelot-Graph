@@ -104,3 +104,20 @@ test("settings migrate liveRunSource to configured sides", () => {
   const invalid = normalizeSettings({ liveBackendSource: "docker" });
   assert.equal(invalid.liveBackendSource, "auto");
 });
+
+test("failed side surfaces even while the other side runs", () => {
+  const manager = new LiveSessionManager<ReturnType<typeof fake>>();
+  manager.setSession("backend", fake(), "attach");
+  manager.setNote("backend", true, "Live: 42/89 nodes armed");
+  manager.setNote("frontend", false,
+    "Live browser CDP could not reach a Chromium browser at " +
+    "http://127.0.0.1:9222 (fetch failed). Start a Chromium " +
+    "browser with --remote-debugging-port=9222.");
+  assert.equal(manager.anyRunning(), true);
+  assert.equal(manager.anyFailed(), true);
+  assert.equal(manager.summary().frontend.failed, true);
+  assert.equal(manager.summary().backend.failed, false);
+  // Restarting the failed side clears the failure.
+  manager.setSession("frontend", fake(), "browser");
+  assert.equal(manager.anyFailed(), false);
+});

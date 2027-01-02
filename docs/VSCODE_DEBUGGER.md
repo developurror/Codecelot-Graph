@@ -52,10 +52,18 @@ No proposed APIs are used; everything above is stable
 Choice: VS Code debugger first, direct CDP as fallback —
 complement, not duplicate.
 
-- **Preferred: js-debug chrome launch.** `debug.startDebugging`
-  with `{ type: "chrome", request: "launch", url, webRoot,
-  sourceMaps: true }` (`pwa-chrome` on older builds/forks via
-  `codecelotGraph.liveBrowserDebugType`, `msedge` for Edge).
+- **Preferred: VS Code debugger launch of the configured
+  browser** (`codecelotGraph.liveBrowserKind`). Chromium family
+  rides js-debug: Chrome `{ type: "chrome" }`, Edge
+  `{ type: "msedge" }`, Opera/Brave/Chromium type chrome plus
+  `runtimeExecutable` (override path in
+  `codecelotGraph.liveBrowserExecutable`); `pwa-chrome`/
+  `pwa-msedge` on older builds/forks via the advanced
+  `codecelotGraph.liveBrowserDebugType`. Firefox rides the
+  Debugger for Firefox extension (`{ type: "firefox", request:
+  "launch", url, webRoot, firefoxExecutable? }`); when that
+  extension is absent the start fails with an error toast naming
+  it, backend unaffected.
   js-debug owns source-map resolution for Vite-served modules
   and `.vue` script blocks, stepping, and variables. We arm
   editor breakpoints at client node bodies (Vue handlers, store
@@ -73,7 +81,8 @@ complement, not duplicate.
   wrong webRoot maps frames outside the workspace and nothing
   lights. Frames js-debug cannot map back arrive as served URLs
   and fall back to Vite segment-suffix file matching.
-- **Fallback: direct CDP attach** to Chrome started with
+- **Fallback: direct CDP attach (Chromium only; Firefox does
+  not speak CDP)** to a Chromium browser started with
   `--remote-debugging-port=9222`, reusing the Node live CDP
   session against the page target. Vite modules
   (`/src/views/Feed.vue?vue&type=script…`, `/src/api.ts`,

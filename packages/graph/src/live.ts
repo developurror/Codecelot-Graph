@@ -973,12 +973,15 @@ export function startLiveBrowserAttach(
     return { stop: () => {} };
   }
   const instructions =
-    "Start Chrome/Chromium with --remote-debugging-port=9222 " +
+    "Start a Chromium-family browser (Chrome/Edge/Opera/Brave/" +
+    "Chromium; Firefox cannot use CDP) with " +
+    "--remote-debugging-port=9222 " +
     "(a separate profile avoids clashing with your main browser: " +
     "--user-data-dir=/tmp/codecelot-chrome), open " +
     `${options.appUrl} there, then Start live and choose ` +
-    "Browser CDP attach again. Or use Browser (frontend), which " +
-    "launches through the VS Code debugger and needs no flags.";
+    "Browser CDP attach again. Or use Browser (frontend) with " +
+    "your configured browser, which launches through the VS " +
+    "Code debugger and needs no flags.";
   void (async () => {
     let targets: unknown;
     try {
@@ -990,7 +993,7 @@ export function startLiveBrowserAttach(
     } catch (error) {
       if (!stopped) {
         onState(false,
-          `Live browser CDP could not reach Chrome at ${target.httpBase} ` +
+          `Live browser CDP could not reach a Chromium browser at ${target.httpBase} ` +
           `(${error instanceof Error ? error.message : String(error)}). ` +
           instructions);
       }
@@ -1000,7 +1003,7 @@ export function startLiveBrowserAttach(
     if (!page) {
       if (!stopped) {
         onState(false,
-          `Live browser CDP: Chrome answered at ${target.httpBase} but ` +
+          `Live browser CDP: the browser answered at ${target.httpBase} but ` +
           "listed no page target. " + instructions);
       }
       return;

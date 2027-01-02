@@ -106,12 +106,30 @@
         "codecelotGraph.liveBrowserUrl": {
           "type": "string",
           "default": "http://localhost:3000",
-          "description": "Frontend app URL for Browser live mode, launched through the VS Code debugger (js-debug chrome). The app itself must already be running (compose, package script, or your own dev server)."
+          "description": "Frontend app URL for Browser live mode, launched in the configured browser through the VS Code debugger. The app itself must already be running (compose, package script, or your own dev server)."
+        },
+        "codecelotGraph.liveBrowserKind": {
+          "type": "string",
+          "enum": [
+            "chrome",
+            "edge",
+            "opera",
+            "brave",
+            "chromium",
+            "firefox"
+          ],
+          "default": "chrome",
+          "description": "Browser for Browser (frontend) live mode. Chromium family launches through js-debug; Firefox needs the Debugger for Firefox extension. Browser CDP attach is Chromium only."
+        },
+        "codecelotGraph.liveBrowserExecutable": {
+          "type": "string",
+          "default": "",
+          "description": "Browser executable path override for Browser live mode. Empty uses the usual install/PATH name."
         },
         "codecelotGraph.liveBrowserDebugType": {
           "type": "string",
           "default": "chrome",
-          "description": "Debug type for Browser live mode. chrome in current VS Code, pwa-chrome in older builds and some forks, msedge for Edge."
+          "description": "Advanced debug type override for Chromium-family Browser live mode (pwa-chrome/pwa-msedge in older builds and some forks). Firefox ignores it."
         },
         "codecelotGraph.liveBrowserWebRoot": {
           "type": "string",
@@ -121,7 +139,7 @@
         "codecelotGraph.liveBrowserCdpUrl": {
           "type": "string",
           "default": "http://127.0.0.1:9222",
-          "description": "Chrome remote debugging address for the Browser CDP attach fallback (Chrome started with --remote-debugging-port=9222)."
+          "description": "Chromium-only remote debugging address for the Browser CDP attach fallback (browser started with --remote-debugging-port=9222). Firefox cannot use CDP."
         },
         "codecelotGraph.gridOn": {
           "type": "boolean",

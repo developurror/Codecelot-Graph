@@ -156,7 +156,10 @@ export type HostMessage =
       reset?: boolean;
       // Per-side state when both sessions may run at once.
       sessions?: Record<"backend" | "frontend",
-        { running: boolean; note: string }>;
+        { running: boolean; failed?: boolean; note: string }>;
+      // Any configured side failed: toast reads as error and
+      // stays, even while the other side keeps running.
+      failed?: boolean;
     }
   | { type: "error"; message: string }
   | { type: "diff"; diff: DiffState }
