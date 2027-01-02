@@ -2,6 +2,8 @@
 // mapping between container and workspace, script-to-node matching.
 // Kept separate from the CDP session so tests can cover them directly.
 
+import { redactSecrets } from "./redact.ts";
+
 export interface AttachTarget {
   httpBase: string; // e.g. http://127.0.0.1:9229
   host: string;
@@ -28,6 +30,8 @@ export function parseAttachUrl(raw: string): AttachTarget | undefined {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
   const host = url.hostname;
   if (url.protocol === "ws:" || url.protocol === "wss:") {
+    url.username = "";
+    url.password = "";
     return {
       httpBase: `http://${host}:${port}`,
       host,
@@ -141,7 +145,8 @@ export function scriptMatchesFile(
 
 // Plain instructions shown when the inspector cannot be reached.
 export function attachErrorNote(httpBase: string, reason: string): string {
-  return `Live attach could not reach the Node inspector at ${httpBase} (${reason}). ` +
+  return `Live attach could not reach the Node inspector at ` +
+    `${redactSecrets(httpBase)} (${redactSecrets(reason)}). ` +
     "If the app runs in Docker: publish the port with " +
     "-p 127.0.0.1:9229:9229 (or ports: [\"127.0.0.1:9229:9229\"] in compose), " +
     "start Node with --inspect=0.0.0.0:9229 inside the container, " +
@@ -197,7 +202,7 @@ export function spawnExitMessage(options: {
   inspectorAttached: boolean;
 }): string {
   const lines = options.stderrLines
-    .map((line) => line.trim())
+    .map((line) => redactSecrets(line.trim()))
     .filter((line) => line
       && !line.startsWith("Debugger listening")
       && !line.startsWith("For help, see:")
@@ -210,7 +215,7 @@ export function spawnExitMessage(options: {
     && (options.waitingForDebugger || options.code === 0)) {
     // Attached and ran, then ended: a one-shot script finishing
     // is normal, not a Docker mode mismatch.
-    return `Live app ran "${options.command}" and ended. ` +
+    return `Live app ran "${redactSecrets(options.command)}" and ended. ` +
       "Start live again to relight nodes.";
   }
   const attached = options.inspectorAttached
@@ -219,7 +224,8 @@ export function spawnExitMessage(options: {
   const output = lines.length
     ? ` First output: ${lines.join(" | ")}`
     : " It printed nothing on stderr.";
-  return `Live spawn ran "${options.command}" and the process ${ended}.` +
+  return `Live spawn ran "${redactSecrets(options.command)}" ` +
+    `and the process ${ended}.` +
     `${attached}${output} If your app runs in Docker, spawn cannot ` +
     "reach it: choose Attach when starting live, publish " +
     "127.0.0.1:9229:9229, and run Node with " +

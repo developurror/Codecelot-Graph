@@ -5,6 +5,7 @@
 // of VS Code debugger first, direct CDP as fallback.
 
 import type { GraphIndex, GraphNode } from "./types.js";
+import { redactSecrets } from "./redact.ts";
 
 export const BROWSER_SESSION_NAME = "Codecelot Graph: Browser (frontend)";
 
@@ -49,6 +50,46 @@ export interface BrowserDebugConfig {
   internalConsoleOptions?: "neverOpen";
 }
 
+// Validate the configured app URL before it reaches a browser
+// command line or debug config: a value like
+// "--remote-debugging-port=0" or "-P other-profile" would be
+// parsed as a browser flag (flag injection through settings).
+// Only plain http/https URLs without credentials pass; the
+// caller reports the error instead of launching anything.
+export function validateBrowserUrl(
+  raw: string,
+): { url: string } | { error: string } {
+  const text = raw.trim();
+  if (!text) return { url: "http://localhost:3000" };
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return { error: `"${redactSecrets(text)}" is not a valid URL` };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      error: `"${redactSecrets(text)}" is not an http/https URL`,
+    };
+  }
+  if (!parsed.hostname) {
+    return { error: `"${redactSecrets(text)}" has no host` };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      error: "the app URL must not carry credentials " +
+        "(user:password@host); remove them from " +
+        "codecelotGraph.liveBrowserUrl",
+    };
+  }
+  return { url: text };
+}
+
+function safeBrowserUrl(raw: string): string {
+  const validated = validateBrowserUrl(raw);
+  return "url" in validated ? validated.url : "http://localhost:3000";
+}
+
 // Launch configuration per browser kind. Chromium family rides
 // js-debug ("chrome", "msedge" for Edge, runtimeExecutable for
 // Opera/Brave/Chromium). Firefox rides the Debugger for Firefox
@@ -69,7 +110,7 @@ export function buildBrowserDebugConfig(options: {
   const base = {
     name: BROWSER_SESSION_NAME,
     request: "launch" as const,
-    url: options.url.trim() || "http://localhost:3000",
+    url: safeBrowserUrl(options.url),
     webRoot: options.webRoot,
     suppressDebugView: true,
     internalConsoleOptions: "neverOpen" as const,
@@ -138,7 +179,7 @@ export function buildBrowserAttachConfig(options: {
   const base = {
     name: BROWSER_SESSION_NAME,
     request: "attach" as const,
-    url: options.url.trim() || "http://localhost:3000",
+    url: safeBrowserUrl(options.url),
     webRoot: options.webRoot,
     port: resolveBrowserAttachPort(kind, options.attachPort),
     suppressDebugView: true,
@@ -216,7 +257,7 @@ export function buildBrowserAutoLaunchCommand(options: {
 }): BrowserAutoLaunchCommand {
   const command = options.executable?.trim()
     || AUTO_LAUNCH_EXECUTABLES[options.kind];
-  const url = options.url.trim() || "http://localhost:3000";
+  const url = safeBrowserUrl(options.url);
   if (options.kind === "firefox") {
     return {
       command,
@@ -285,13 +326,14 @@ export function browserAutoLaunchFailureGuidance(options: {
   if (options.spawnError) {
     return `Live browser attach: could not start ${label}` +
       (options.executable ? ` (${options.executable})` : "") +
-      `: ${options.spawnError}. Set Frontend browser ` +
+      `: ${redactSecrets(options.spawnError)}. Set Frontend browser ` +
       "executable in Settings to the browser's real path, " +
       "then Start live again. The backend side is unaffected.";
   }
   if (options.kind === "firefox") {
     const stderr = options.stderrTail?.trim()
-      ? ` Firefox said: ${options.stderrTail.trim().slice(-300)}`
+      ? ` Firefox said: ${redactSecrets(
+        options.stderrTail.trim().slice(-300))}`
       : "";
     return "Live browser attach: started Firefox (separate " +
       "dev profile, --new-instance) with " +
@@ -307,7 +349,8 @@ export function browserAutoLaunchFailureGuidance(options: {
       "and Frontend browser executable points at a real " +
       "Firefox. Nothing was armed; the backend side is " +
       `unaffected.${stderr}` +
-      (options.diagnostic ? ` ${options.diagnostic}` : "");
+      (options.diagnostic
+        ? ` ${redactSecrets(options.diagnostic)}` : "");
   }
   return `Live browser attach: started ${label} with ` +
     `--remote-debugging-port=${options.port}, but nothing ` +
@@ -336,7 +379,7 @@ export function browserAttachFailureGuidance(options: {
       "devtools.chrome.enabled = true, quit Firefox completely, " +
       "relaunch it with `firefox -start-debugger-server` " +
       "(the snap build takes the same command), open " +
-      `${options.url}, then Start live again. (Or turn on ` +
+      `${redactSecrets(options.url)}, then Start live again. (Or turn on ` +
       "Browser attach auto-launch in Settings and the " +
       "extension starts Firefox itself; the flags above are " +
       "still one-time.) Stop live later detaches only; " +
@@ -348,7 +391,7 @@ export function browserAttachFailureGuidance(options: {
     `refused), so nothing was armed. Start ${label} with ` +
     `\`--remote-debugging-port=${options.port}\` (a separate ` +
     "--user-data-dir profile avoids clashing with your main " +
-    `browser), open ${options.url}, then Start live again. ` +
+    `browser), open ${redactSecrets(options.url)}, then Start live again. ` +
     "(Or turn on Browser attach auto-launch in Settings and " +
     "the extension starts it itself.) Stop live later " +
     "detaches only; the browser keeps running. The backend " +
@@ -517,14 +560,53 @@ export function shouldAutoContinue(options: {
 // pause normally.
 export const ARMED_LOG_PREFIX = "codecelot-graph-hit:";
 
+// The node id travels inside a logpoint message, which adapters
+// treat as a template: {expr} inside it would be evaluated in
+// the page, and spaces would truncate the id on the way back.
+// Base64url keeps the payload inert ([A-Za-z0-9_-] only).
+const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" +
+  "abcdefghijklmnopqrstuvwxyz0123456789-_";
+
 export function armedLogMessage(nodeId: string): string {
-  return `${ARMED_LOG_PREFIX}${nodeId}`;
+  const bytes = new TextEncoder().encode(nodeId);
+  let encoded = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const chunk = bytes.subarray(i, i + 3);
+    const value = (chunk[0] << 16)
+      | ((chunk[1] ?? 0) << 8) | (chunk[2] ?? 0);
+    encoded += BASE64URL[(value >> 18) & 63]
+      + BASE64URL[(value >> 12) & 63]
+      + (chunk.length > 1 ? BASE64URL[(value >> 6) & 63] : "")
+      + (chunk.length > 2 ? BASE64URL[value & 63] : "");
+  }
+  return `${ARMED_LOG_PREFIX}${encoded}`;
+}
+
+function decodeArmedNodeId(payload: string): string | undefined {
+  if (!/^[A-Za-z0-9_-]+$/.test(payload)) return undefined;
+  const bytes: number[] = [];
+  let buffer = 0;
+  let bits = 0;
+  for (const char of payload) {
+    buffer = (buffer << 6) | BASE64URL.indexOf(char);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >> bits) & 0xff);
+    }
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true })
+      .decode(new Uint8Array(bytes)) || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // Node id from a DAP output event carrying our logpoint
 // marker, or undefined for every other message. Adapters may
 // append a newline or wrap the text; the marker is searched,
-// not anchored, and the id runs to the first whitespace.
+// not anchored, and the payload runs to the first whitespace.
 export function parseArmedLogOutput(
   message: unknown,
 ): string | undefined {
@@ -539,8 +621,8 @@ export function parseArmedLogOutput(
   const at = output.indexOf(ARMED_LOG_PREFIX);
   if (at < 0) return undefined;
   const rest = output.slice(at + ARMED_LOG_PREFIX.length);
-  const nodeId = rest.split(/\s/, 1)[0]?.trim();
-  return nodeId || undefined;
+  const payload = rest.split(/\s/, 1)[0]?.trim();
+  return payload ? decodeArmedNodeId(payload) : undefined;
 }
 
 // Per-node hit cooldown: a hot node (render loop, api helper
@@ -579,8 +661,16 @@ export function pickBrowserTarget(
       .webSocketDebuggerUrl === "string"
     && ((target as { type?: unknown }).type === "page"
       || (target as { type?: unknown }).type === undefined));
-  const match = pages.find((page) =>
-    origin && page.url?.startsWith(origin)) ?? pages[0];
+  // Exact origin by URL parsing: a startsWith check would let
+  // http://localhost:3000.evil.example claim the app origin.
+  const match = pages.find((page) => {
+    if (!origin || !page.url) return false;
+    try {
+      return new URL(page.url).origin === origin;
+    } catch {
+      return false;
+    }
+  }) ?? pages[0];
   return match?.webSocketDebuggerUrl
     ? { webSocketDebuggerUrl: match.webSocketDebuggerUrl, url: match.url ?? "" }
     : undefined;
@@ -946,28 +1036,32 @@ export function firefoxProfilesIniPath(options: {
   return `${home}/.mozilla/firefox/profiles.ini`;
 }
 
-// Find a named profile in profiles.ini text. Path is relative
-// to the profiles.ini folder when IsRelative=1 (the usual
-// case for -CreateProfile), absolute otherwise.
-export function parseFirefoxProfilePath(
+// Find a named profile in profiles.ini text. Only [ProfileN]
+// sections count: a [General] or [Install...] section carrying
+// Name=/Path= lines must not pose as a profile. IsRelative=1
+// means Path is relative to the profiles.ini folder; 0 means
+// Path is absolute as written.
+export function parseFirefoxProfileEntry(
   profilesIni: string,
   profileName: string,
-): string | undefined {
+): { path: string; isRelative: boolean } | undefined {
+  let inProfile = false;
   let name: string | undefined;
   let profilePath: string | undefined;
   let isRelative = true;
-  const flush = (): string | undefined =>
-    name === profileName && profilePath
-      ? (isRelative ? profilePath : profilePath)
-      : undefined;
+  const flush = () =>
+    inProfile && name === profileName && profilePath
+      ? { path: profilePath, isRelative } : undefined;
   for (const rawLine of profilesIni.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (line.startsWith("[")) {
       const found = flush();
-      if (found !== undefined) return found;
+      if (found) return found;
+      inProfile = /^\[Profile\d+\]$/.test(line);
       name = undefined; profilePath = undefined; isRelative = true;
       continue;
     }
+    if (!inProfile) continue;
     const eq = line.indexOf("=");
     if (eq < 0) continue;
     const key = line.slice(0, eq).trim();
@@ -976,19 +1070,78 @@ export function parseFirefoxProfilePath(
     else if (key === "Path") profilePath = value;
     else if (key === "IsRelative") isRelative = value !== "0";
   }
-  const found = flush();
-  if (found === undefined) return undefined;
-  return found;
+  return flush();
 }
 
-// Resolve a profiles.ini Path entry to a host directory.
+export function parseFirefoxProfilePath(
+  profilesIni: string,
+  profileName: string,
+): string | undefined {
+  return parseFirefoxProfileEntry(profilesIni, profileName)?.path;
+}
+
+// Resolve a profiles.ini Path entry to a host directory,
+// respecting IsRelative: absolute entries stay as written,
+// relative entries join the profiles.ini folder.
 export function resolveFirefoxProfileDir(
   profilesIniPath: string,
   profilePath: string,
+  isRelative = true,
 ): string {
-  if (profilePath.startsWith("/")) return profilePath;
+  if (!isRelative || profilePath.startsWith("/")) return profilePath;
   const dir = profilesIniPath.replace(/\/[^/]*$/, "");
   return `${dir}/${profilePath}`;
+}
+
+// Normalize a POSIX path's . and .. segments without touching
+// the filesystem (the profile folder may not exist yet, and a
+// symlink check needs the lexical answer first).
+function normalizePosixPath(path: string): string {
+  const absolute = path.startsWith("/");
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") parts.pop();
+    else parts.push(part);
+  }
+  return `${absolute ? "/" : ""}${parts.join("/")}`;
+}
+
+// The dev profile folder we may create, seed, and recursively
+// delete: inside the profiles.ini folder, with the expected
+// dev-profile folder name. A profiles.ini Path pointing
+// elsewhere (../../.., /home/user, another profile) is
+// refused, so a tampered or hand-edited ini can never turn
+// stale-lock repair into a recursive delete of arbitrary
+// folders. Returns the confined directory or undefined.
+export function confinedFirefoxProfileDir(
+  profilesIniPath: string,
+  profilePath: string,
+  isRelative = true,
+): string | undefined {
+  if (!profilePath || profilePath.includes("\0")) return undefined;
+  const iniDir = normalizePosixPath(
+    profilesIniPath.replace(/\\/g, "/").replace(/\/[^/]*$/, ""));
+  const entry = profilePath.replace(/\\/g, "/");
+  const candidate = normalizePosixPath(
+    !isRelative || entry.startsWith("/") || /^[A-Za-z]:\//.test(entry)
+      ? entry : `${iniDir}/${entry}`);
+  if (!candidate.startsWith(`${iniDir}/`)) return undefined;
+  const base = candidate.slice(candidate.lastIndexOf("/") + 1);
+  if (!/^codecelot-graph-dev(?:-\d+)?\.default$/.test(base)) {
+    return undefined;
+  }
+  return candidate;
+}
+
+// Folder names repair/seed may touch: the registered dev
+// profile, the legacy snap/flatpak dev folder, and the native
+// global-storage dev folder. Anything else is hands off.
+export function isFirefoxDevProfileDirName(dir: string): boolean {
+  const base = dir.replace(/\/+$/, "").split("/").pop() ?? "";
+  return /^codecelot-graph-dev(?:-\d+)?\.default$/.test(base)
+    || base === "codecelot-graph-dev-profile"
+    || base === "firefox-dev-profile";
 }
 
 // .parentlock on Linux is a symlink like "127.0.1.1:+12345";

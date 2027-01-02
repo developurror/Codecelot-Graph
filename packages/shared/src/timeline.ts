@@ -2,6 +2,8 @@
 // scrub back through, standalone Codecelot style. Plain data only,
 // capped, values sanitized before they are stored or shown.
 
+import { isSecretName, redactSecrets } from "./redact.ts";
+
 export interface TimelineEvent {
   id: number;
   nodeId: string;
@@ -19,12 +21,12 @@ export interface TimelineEvent {
 
 export const TIMELINE_CAP = 500;
 
-const SECRET_NAME =
-  /pass(word)?|secret|token|api[-_]?key|auth|cookie|session|credential|private/i;
-
 // Cap and redact a raw value record: at most 12 entries, secret
-// looking names dropped, strings truncated. Values arrive as text
-// from CDP/probe; anything else is stringified defensively.
+// looking names dropped (password/pwd/jwt/accessKey/dsn/header
+// and friends), secret-shaped values redacted in place (Bearer
+// tokens, URL credentials, connection strings, password=...),
+// strings truncated. Values arrive as text from CDP/probe;
+// anything else is stringified defensively.
 export function sanitizeTrackedValues(
   raw: Record<string, unknown> | undefined,
 ): Record<string, string> | undefined {
@@ -32,9 +34,10 @@ export function sanitizeTrackedValues(
   const out: Record<string, string> = {};
   for (const [name, value] of Object.entries(raw)) {
     if (Object.keys(out).length >= 12) break;
-    if (SECRET_NAME.test(name)) continue;
+    if (isSecretName(name)) continue;
     if (value === undefined) continue;
-    const text = typeof value === "string" ? value : String(value);
+    const text = redactSecrets(
+      typeof value === "string" ? value : String(value));
     out[name] = text.length > 120 ? `${text.slice(0, 117)}...` : text;
   }
   return Object.keys(out).length ? out : undefined;

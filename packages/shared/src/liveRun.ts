@@ -506,3 +506,30 @@ export function liveRunSourceOrder(options: {
   }
   return available;
 }
+
+// A script/service name that a CLI would read as a flag.
+// Package script names reach npm as one argv entry and compose
+// service names reach docker compose as a positional argument;
+// a leading dash turns either into flag injection from a
+// workspace file, so those names are refused plainly.
+export function isFlagLikeLiveName(name: string): boolean {
+  return name.startsWith("-");
+}
+
+// Exact configured-name lookup: a configured package script or
+// compose service that does not exist is an error naming it
+// and listing what does exist, never a silent substitute.
+export function findConfiguredLiveEntry<T extends { name: string }>(
+  entries: T[],
+  configuredName: string,
+): { entry: T } | { error: string } {
+  const entry = entries.find((candidate) =>
+    candidate.name === configuredName);
+  if (entry) return { entry };
+  return {
+    error: entries.length
+      ? `"${configuredName}" was not found (available: ` +
+        `${entries.map((candidate) => candidate.name).join(", ")})`
+      : `"${configuredName}" was not found (none available)`,
+  };
+}

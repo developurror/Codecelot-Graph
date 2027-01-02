@@ -26,7 +26,13 @@ export interface DecodedSourceMap {
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const BASE64_VALUES = new Map([...BASE64].map((ch, i) => [ch, i]));
 
-// Decode one VLQ value starting at offset; returns value + next offset.
+// Decode one VLQ value starting at offset; returns value + next
+// offset. Arithmetic (not bitwise) accumulation with an explicit
+// ceiling: bitwise shifts wrap past 32 bits, so a hostile mapping
+// could overflow into a small or negative position that still
+// looked plausible. Values past the ceiling are rejected, and
+// the caller rejects any accumulated position that goes negative.
+const MAX_VLQ_VALUE = 2 ** 31 - 1;
 function decodeVlq(text: string, offset: number): [number, number] {
   let result = 0;
   let shift = 0;
@@ -36,13 +42,17 @@ function decodeVlq(text: string, offset: number): [number, number] {
     if (digit === undefined) throw new Error("invalid source map VLQ");
     index++;
     const continuation = digit & 32;
-    result |= (digit & 31) << shift;
+    result += (digit & 31) * 2 ** shift;
+    if (result > MAX_VLQ_VALUE * 2 + 1) {
+      throw new Error("source map VLQ too large");
+    }
     if (!continuation) break;
     shift += 5;
-    if (shift > 30) throw new Error("source map VLQ too large");
+    if (shift > 35) throw new Error("source map VLQ too large");
   }
-  const negative = result & 1;
-  result >>= 1;
+  const negative = result % 2 === 1;
+  result = Math.floor(result / 2);
+  if (result > MAX_VLQ_VALUE) throw new Error("source map VLQ too large");
   return [negative ? -result : result, index];
 }
 
@@ -51,7 +61,8 @@ function decodeVlq(text: string, offset: number): [number, number] {
 export function decodeSourceMap(raw: unknown): DecodedSourceMap | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const data = raw as SourceMapData;
-  if (typeof data.mappings !== "string" || !Array.isArray(data.sources)) {
+  if (typeof data.mappings !== "string" || !Array.isArray(data.sources)
+    || !data.sources.every((source) => typeof source === "string")) {
     return undefined;
   }
   const lines: DecodedSourceMap["lines"] = [];
@@ -69,6 +80,11 @@ export function decodeSourceMap(raw: unknown): DecodedSourceMap | undefined {
           let value: number;
           [value, offset] = decodeVlq(segmentText, offset);
           column += value;
+          // Positions are absolute after delta accumulation; a
+          // negative column/line/index is a corrupt map, and
+          // arming a breakpoint from it would guess. Reject the
+          // whole map instead.
+          if (column < 0) throw new Error("negative source map column");
           if (offset >= segmentText.length) continue; // unmapped segment
           [value, offset] = decodeVlq(segmentText, offset);
           sourceIndex += value;
@@ -76,6 +92,10 @@ export function decodeSourceMap(raw: unknown): DecodedSourceMap | undefined {
           originalLine += value;
           [value, offset] = decodeVlq(segmentText, offset);
           originalColumn += value;
+          if (sourceIndex < 0 || sourceIndex >= data.sources.length
+            || originalLine < 0 || originalColumn < 0) {
+            throw new Error("negative source map position");
+          }
           segments.push({
             column, sourceIndex, originalLine, originalColumn,
           });

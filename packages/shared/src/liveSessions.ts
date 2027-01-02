@@ -3,6 +3,8 @@
 // touches the other. Plain state only; the host owns the actual
 // session objects and their cleanup.
 
+import { redactSecrets } from "./redact.ts";
+
 export type LiveSide = "backend" | "frontend";
 
 export const LIVE_SIDES: LiveSide[] = ["backend", "frontend"];
@@ -28,7 +30,7 @@ export interface LiveSideState<S> {
 // fail independently: backend running must never mask a failed
 // frontend note as expiring info (Semy's silent CDP failure).
 export function liveNoteIsError(note: string): boolean {
-  return /fail|error|could not|cannot|already in use|not available|no services|no compose|no scripts|no client|no workspace|not found|closed|unreachable|refused/i
+  return /fail|error|could not|cannot|can't|already in use|not available|unavailable|no services|no compose|no scripts|no client|no workspace|not found|closed|unreachable|refused|is empty|not an? (?:inspector|debugging|node|valid)|not installed|does not look|no inspector answered|no debuggable|no page target|listed no|never attached|exited \(code|ended before|timed out|timeout|crashed|not node-based|needs the|was not accepted|invalid|nothing was armed|no logpoints were armed|stopping reported/i
     .test(note);
 }
 
@@ -80,7 +82,7 @@ export class LiveSessionManager<S extends { stop: () => void }> {
   setNote(side: LiveSide, running: boolean, note: string): void {
     const entry = this.state(side);
     entry.running = running;
-    entry.note = note;
+    entry.note = redactSecrets(note);
     entry.failed = !running && liveNoteIsError(note);
     if (!running) {
       entry.session = undefined;

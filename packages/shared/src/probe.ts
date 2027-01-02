@@ -4,6 +4,7 @@
 // and reported, so side effects are visible and contained.
 
 import vm from "node:vm";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { GraphIndex, NodeRunResult, ProbeResult } from "./types.js";
 import { scriptSourceOf, type SourceFile } from "./indexer.ts";
 import { transformJsx } from "./jsx.ts";
@@ -12,6 +13,8 @@ import {
   matchingOpenBracket, nonCodeSpans, skipQuotedAt, skipSpace, spanAt,
   splitTopLevel,
 } from "./lex.ts";
+import { PROBE_BOOTSTRAP_SOURCE } from "./probeSandbox.ts";
+import { isSecretName, redactSecrets } from "./redact.ts";
 
 export { consumeType };
 
@@ -152,7 +155,8 @@ export function valueText(value: unknown): string {
   } catch {
     text = "[unreadable value]";
   }
-  return text.length > 120 ? `${text.slice(0, 117)}...` : text;
+  const clean = redactSecrets(text);
+  return clean.length > 120 ? `${clean.slice(0, 117)}...` : clean;
 }
 
 const VALUE_TEXT = { maxDepth: 4, maxItems: 20, maxString: 200 };
@@ -183,9 +187,12 @@ function boundedText(value: unknown, depth: number, seen: Set<unknown>): string 
   if (depth >= VALUE_TEXT.maxDepth) return Array.isArray(value) ? "[...]" : "{...}";
   seen.add(value);
   try {
-    if (value instanceof Date) {
-      try { return JSON.stringify(value.toISOString()); }
-      catch { return '"[invalid date]"'; }
+    const tag = Object.prototype.toString.call(value);
+    if (tag === "[object Date]") {
+      try {
+        return JSON.stringify(
+          (value as Date).toISOString());
+      } catch { return '"[invalid date]"'; }
     }
     if (Array.isArray(value)) {
       let length = 0;
@@ -199,15 +206,15 @@ function boundedText(value: unknown, depth: number, seen: Set<unknown>): string 
       if (length > shown) parts.push(`... ${length - shown} more`);
       return `[${parts.join(",")}]`;
     }
-    if (value instanceof Map || value instanceof Set) {
-      const label = value instanceof Map ? "Map" : "Set";
+    if (tag === "[object Map]" || tag === "[object Set]") {
+      const label = tag === "[object Map]" ? "Map" : "Set";
       const parts: string[] = [];
       try {
         for (const entry of value as Iterable<unknown>) {
           if (parts.length >= VALUE_TEXT.maxItems) { parts.push("..."); break; }
           parts.push(boundedText(entry, depth + 1, seen));
         }
-        return `${label}(${value.size})[${parts.join(",")}]`;
+        return `${label}(${(value as Map<unknown, unknown>).size})[${parts.join(",")}]`;
       } catch {
         return `${label}[unreadable]`;
       }
@@ -223,8 +230,10 @@ function boundedText(value: unknown, depth: number, seen: Set<unknown>): string 
         sampled++;
         let rendered: string;
         try {
-          rendered = boundedText(
-            (value as Record<string, unknown>)[key], depth + 1, seen);
+          rendered = isSecretName(key)
+            ? '"[redacted]"'
+            : boundedText(
+              (value as Record<string, unknown>)[key], depth + 1, seen);
         } catch {
           rendered = '"[throws]"';
         }
@@ -242,6 +251,10 @@ function boundedText(value: unknown, depth: number, seen: Set<unknown>): string 
 // Error text that cannot throw: a thrown object with a hostile
 // toString/message getter still reports something honest.
 export function errorText(error: unknown): string {
+  return redactSecrets(errorTextRaw(error));
+}
+
+function errorTextRaw(error: unknown): string {
   try {
     if (error instanceof Error
       || (error !== null && typeof error === "object"
@@ -1403,133 +1416,268 @@ async function runProbeInner(
   const stubbedImports: string[] = [];
 
   // Timers the probed code starts; cleared when the probe ends so
-  // an interval in user code cannot keep the host alive.
-  const liveTimers = new Set<ReturnType<typeof setTimeout>>();
+  // an interval in user code cannot keep the host alive. The vm
+  // side only ever sees a primitive timer id.
+  const liveTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  let nextTimerId = 1;
   // Once the probe ends (including by timeout), timers the chain
   // tries to schedule afterwards are inert, so an async loop that
   // lost the timeout race cannot keep rescheduling itself.
   let probeDone = false;
-  const sandboxSetTimeout = (
-    callback: (...args: unknown[]) => void, millis?: number, ...args: unknown[]
-  ) => {
-    if (probeDone) return setTimeout(() => {}, 0);
-    const timer = setTimeout((...rest: unknown[]) => {
-      liveTimers.delete(timer);
-      callback(...rest);
-    }, millis, ...args);
-    liveTimers.add(timer);
-    return timer;
-  };
-  const sandboxSetInterval = (
-    callback: (...args: unknown[]) => void, millis?: number, ...args: unknown[]
-  ) => {
-    if (probeDone) return setTimeout(() => {}, 0);
-    const timer = setInterval(callback, millis, ...args);
-    liveTimers.add(timer);
-    return timer;
-  };
-  const sandboxClearTimer = (timer: ReturnType<typeof setTimeout>) => {
-    liveTimers.delete(timer);
-    clearTimeout(timer);
-    clearInterval(timer);
-  };
 
-  // One shared sandbox context for every module, so globals set by
-  // one module are visible to the others, as in a real program.
-  // Per-module bindings (exports, require) travel as wrapper
-  // parameters instead of context globals.
-  const sandbox: Record<string, unknown> = {
-    console: { log: () => {}, warn: () => {}, error: () => {} },
-    setTimeout: sandboxSetTimeout,
-    clearTimeout: sandboxClearTimer,
-    setInterval: sandboxSetInterval,
-    clearInterval: sandboxClearTimer,
-    queueMicrotask: (callback: () => void) => {
-      if (!probeDone) queueMicrotask(callback);
-    },
-    Promise, JSON, Math, Date,
-    Buffer, URL, URLSearchParams, TextEncoder, TextDecoder,
-    AbortController, AbortSignal, EventTarget, Event,
-    structuredClone, atob, btoa, crypto,
-    // Network stays stubbed and named, never real.
-    fetch: async () => {
-      if (!stubbedImports.includes("fetch")) stubbedImports.push("fetch");
-      return {
-        ok: true, status: 200, statusText: "OK",
-        headers: new Map(),
-        json: async () => ({}),
-        text: async () => "",
-        arrayBuffer: async () => new ArrayBuffer(0),
-      };
-    },
-    // Vue <script setup> compiler macros have no runtime import;
-    // give them inert shapes so component scripts load in probe.
-    defineProps: () => ({}),
-    defineEmits: () => () => {},
-    defineExpose: () => {},
-    defineOptions: () => {},
-    defineModel: () => ({ value: undefined }),
-    withDefaults: (_props: unknown, defaults: unknown) => defaults ?? {},
-    process: { cwd: () => "/probe-sandbox", env: {} },
-    // JSX element factory: components return plain element objects.
-    __jsx: (type: unknown, props: Record<string, unknown> | null,
-      ...children: unknown[]) => ({
-      type: typeof type === "function"
-        ? ((type as { name?: string }).name || "Component") : type,
-      props: {
-        ...(props ?? {}),
-        ...(children.length
-          ? { children: children.length === 1 ? children[0] : children }
-          : {}),
-      },
-    }),
-    __lazyBinding: lazyBinding,
-    __lazyDefault: lazyDefault,
-    __defineExport: defineExport,
-  };
-  const context = vm.createContext(sandbox);
+  // Route registrations captured while modules load, so a route
+  // node can be probed with a mock req/res. Express-shaped apps
+  // and routers record here; other frameworks keep the inert stub
+  // and the route probe says so plainly.
+  interface RegisteredRoute {
+    method: string;
+    path: string;
+    handlers: Array<(...args: unknown[]) => unknown>;
+    file: string;
+  }
+  const registeredRoutes: RegisteredRoute[] = [];
 
-  // Wrap a function so calls record count, time, value, and errors.
-  function instrument(nodeId: string, fn: (...args: unknown[]) => unknown) {
-    if ((fn as { __codecelotWrapped?: boolean }).__codecelotWrapped) return fn;
-    const wrapped = function (this: unknown, ...args: unknown[]) {
-      const started = performance.now();
-      const existing = results.get(nodeId) ?? {
-        nodeId, status: "ok" as const, callCount: 0, selfMillis: 0,
-      };
-      existing.callCount++;
-      results.set(nodeId, existing);
-      const recordDuration = () => {
-        const millis = performance.now() - started;
-        existing.selfMillis += millis;
-        const samples = durationSamples.get(nodeId) ?? [];
-        if (samples.length < 200) samples.push(millis);
-        durationSamples.set(nodeId, samples);
-      };
-      const recordOk = (value: unknown) => {
-        recordDuration();
-        existing.status = "ok";
-        existing.valueText = valueText(value);
-        return value;
-      };
-      const recordError = (error: unknown) => {
-        recordDuration();
-        existing.status = "error";
-        existing.errorText = errorText(error);
-        throw error;
-      };
-      try {
-        const value = fn.apply(this, args);
-        if (value && typeof (value as Promise<unknown>).then === "function") {
-          return (value as Promise<unknown>).then(recordOk, recordError);
-        }
-        return recordOk(value);
-      } catch (error) {
-        return recordError(error);
-      }
+  // Instrumentation bookkeeping. The wrapper itself is a vm
+  // function (created by the bootstrap); it reports start/ok/
+  // error through the bridge with a primitive token.
+  const instrumentStarts = new Map<
+    number, { nodeId: string; started: number }>();
+  let nextInstrumentToken = 1;
+  function recordInstrument(
+    nodeId: string, token: number,
+    outcome: { value: unknown } | { error: unknown },
+  ): void {
+    const start = instrumentStarts.get(token);
+    instrumentStarts.delete(token);
+    const existing = results.get(nodeId) ?? {
+      nodeId, status: "ok" as const, callCount: 0, selfMillis: 0,
     };
-    (wrapped as { __codecelotWrapped?: boolean }).__codecelotWrapped = true;
-    return wrapped;
+    existing.callCount++;
+    results.set(nodeId, existing);
+    const millis = start ? performance.now() - start.started : 0;
+    existing.selfMillis += millis;
+    const samples = durationSamples.get(nodeId) ?? [];
+    if (samples.length < 200) samples.push(millis);
+    durationSamples.set(nodeId, samples);
+    if ("error" in outcome) {
+      existing.status = "error";
+      existing.errorText = errorText(outcome.error);
+    } else {
+      existing.status = "ok";
+      existing.valueText = valueText(outcome.value);
+    }
+  }
+
+  // The host bridge: captured by bootstrap closures inside the
+  // vm realm, never installed as a reachable global. Every
+  // method returns primitives or vm-realm objects only; the
+  // bootstrap converts any host error to a vm Error.
+  const bridge = {
+    platform: process.platform,
+    now: (): number => performance.now(),
+    noteStubbed: (name: string): void => {
+      if (!stubbedImports.includes(name)) stubbedImports.push(name);
+    },
+    setTimer: (
+      callback: (...args: unknown[]) => void,
+      millis: number,
+      args: unknown[],
+      repeat: boolean,
+    ): number => {
+      const id = nextTimerId++;
+      const fire = () => {
+        if (!repeat) liveTimers.delete(id);
+        if (probeDone) return;
+        try {
+          callback(...args);
+        } catch {
+          // A throwing timer callback has no caller to report
+          // to; the probe result/timeout stays honest.
+        }
+      };
+      const timer = repeat
+        ? setInterval(fire, millis)
+        : setTimeout(fire, millis);
+      liveTimers.set(id, timer);
+      return id;
+    },
+    clearTimer: (id: number): void => {
+      const timer = liveTimers.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        clearInterval(timer);
+        liveTimers.delete(id);
+      }
+    },
+    instrumentStart: (nodeId: string): number => {
+      const token = nextInstrumentToken++;
+      instrumentStarts.set(token, { nodeId, started: performance.now() });
+      return token;
+    },
+    instrumentOk: (nodeId: string, token: number, value: unknown): void => {
+      recordInstrument(nodeId, token, { value });
+    },
+    instrumentError: (
+      nodeId: string, token: number, error: unknown,
+    ): void => {
+      recordInstrument(nodeId, token, { error });
+    },
+    requireFrom: (source: string, fromPath: string): unknown =>
+      requireFrom(source, fromPath),
+    dynamicImport: async (
+      source: string, fromPath: string,
+    ): Promise<unknown> => {
+      if (typeof source === "string" && source.startsWith(".")) {
+        const target = resolveRelative(source, fromPath);
+        if (target) {
+          return (await loadModule(
+            target, new Set([fromPath]))).exports;
+        }
+      }
+      stubbedImports.push(String(source));
+      return sandboxApi.makeStub();
+    },
+    register: (path: string, name: string, value: unknown): void => {
+      registerBinding(path, name, value);
+    },
+    recordRoute: (
+      file: string, method: string, path: string,
+      handlers: Array<(...args: unknown[]) => unknown>,
+    ): void => {
+      registeredRoutes.push({ method, path, handlers, file });
+    },
+    parseUrl: (url: string, base: string): string | null => {
+      try {
+        const parsed = base ? new URL(url, base) : new URL(url);
+        return JSON.stringify({
+          href: parsed.href, protocol: parsed.protocol,
+          username: parsed.username, password: parsed.password,
+          host: parsed.host, hostname: parsed.hostname,
+          port: parsed.port, pathname: parsed.pathname,
+          search: parsed.search, hash: parsed.hash,
+          origin: parsed.origin,
+        });
+      } catch {
+        return null;
+      }
+    },
+    randomUUID: (): string => randomUUID(),
+    randomHex: (count: number): string =>
+      randomBytes(Math.max(0, Math.min(65536, count))).toString("hex"),
+    digestHex: async (
+      algorithm: string, hex: string,
+    ): Promise<string> => {
+      const name = algorithm.replace(/-/g, "").toLowerCase();
+      return createHash(name)
+        .update(Buffer.from(hex, "hex")).digest("hex");
+    },
+  };
+
+  // One shared sandbox context for every module, so globals set
+  // by one module are visible to the others, as in a real
+  // program. The sandbox object has a null prototype: with a
+  // host object prototype, globalThis.constructor would be the
+  // host Object and its Function would reach host process.
+  // The bridge rides in as a temporary global, the bootstrap
+  // captures it in closures and installs vm-realm globals, and
+  // the temporary is deleted before any probed code runs.
+  interface SandboxApi {
+    makeObject: () => Record<string, unknown>;
+    makeArray: (items: unknown[]) => unknown[];
+    cloneValue: (value: unknown) => unknown;
+    wrapInstrument: (
+      nodeId: string, fn: (...args: unknown[]) => unknown,
+    ) => (...args: unknown[]) => unknown;
+    makeStub: () => unknown;
+    makeReact: () => Record<string, unknown>;
+    makeExpress: (file: string) => Record<string, unknown>;
+    makeGetter: (
+      holder: unknown, name: string,
+    ) => (...args: unknown[]) => unknown;
+    makeConstant: (
+      value: unknown,
+    ) => (...args: unknown[]) => unknown;
+    makeRouteContext: (
+      method: string, path: string,
+      params: unknown, query: unknown, body: unknown,
+      headers: unknown,
+    ) => {
+      req: Record<string, unknown>;
+      res: Record<string, unknown>;
+      captured: {
+        status: number; body: unknown; ended: boolean;
+        headers: Record<string, unknown>;
+      };
+    };
+    runRouteChain: (
+      handlers: unknown, req: unknown, res: unknown,
+      captured: unknown,
+    ) => Promise<void>;
+    setPending: (
+      fn: (...args: unknown[]) => unknown,
+      thisArg: unknown, args: unknown,
+    ) => void;
+    observePromise: (
+      value: unknown,
+      onOk: (value: unknown) => void,
+      onError: (error: unknown) => void,
+    ) => void;
+    markDone: () => void;
+    makeModuleArgs: (
+      exportsObject: Record<string, unknown>,
+      moduleObject: Record<string, unknown>,
+      fromPath: string,
+    ) => unknown[];
+  }
+  const sandbox: Record<string, unknown> = Object.create(null);
+  sandbox.__bridge = bridge;
+  const context = vm.createContext(sandbox);
+  const sandboxApi = new vm.Script(
+    `${PROBE_BOOTSTRAP_SOURCE}(__bridge)`,
+    { filename: "probe-sandbox-bootstrap.js" },
+  ).runInContext(context) as SandboxApi;
+  delete sandbox.__bridge;
+  // Realm prototypes, for member lookup that must stop before
+  // the vm realm's Object/Function.prototype (host prototypes
+  // never appear in the chain anymore).
+  const vmObjectPrototype = Object.getPrototypeOf(sandboxApi.makeObject());
+  const vmFunctionPrototype = Object.getPrototypeOf(sandboxApi.makeStub);
+
+  // Wrap a function so calls record count, time, value, and
+  // errors. The wrapper is a vm function; see the bootstrap.
+  function instrument(
+    nodeId: string, fn: (...args: unknown[]) => unknown,
+  ): (...args: unknown[]) => unknown {
+    return sandboxApi.wrapInstrument(nodeId, fn);
+  }
+
+  // Await a vm promise/thenable without host resolving
+  // functions reaching probed code (a patched Promise.prototype
+  // .then or custom thenable could otherwise capture them and
+  // walk .constructor to the host Function).
+  function awaitVm<T>(value: unknown, what: string): Promise<T> {
+    const hostPromise = new Promise<T>((resolve, reject) => {
+      sandboxApi.observePromise(
+        value,
+        (resolved) => resolve(resolved as T),
+        (error) => reject(error));
+    });
+    return withTimeout(hostPromise, what);
+  }
+
+  // Invoke a vm function through a vm script so a synchronous
+  // infinite loop hits the vm timeout. The function, this, and
+  // args travel through the bootstrap's pending slot, never
+  // through a reachable global.
+  function invokeVm(
+    fn: (...args: unknown[]) => unknown,
+    thisArg: unknown,
+    args: unknown,
+    filename: string,
+  ): unknown {
+    sandboxApi.setPending(fn, thisArg, args);
+    return new vm.Script("__codecelotInvoke()", { filename })
+      .runInContext(context, { timeout: timeoutMs });
   }
 
   // Resolve a relative import to an indexed file path, if one exists.
@@ -1557,121 +1705,90 @@ async function runProbeInner(
         .some((suffix) => candidate === suffix || candidate.endsWith(`/${suffix}`)));
   }
 
-  // Route registrations captured while modules load, so a route
-  // node can be probed with a mock req/res. Express-shaped apps
-  // and routers record here; other frameworks keep the inert stub
-  // and the route probe says so plainly.
-  interface RegisteredRoute {
-    method: string;
-    path: string;
-    handlers: Array<(...args: unknown[]) => unknown>;
-    file: string;
-  }
-  const registeredRoutes: RegisteredRoute[] = [];
-  const makeRouterRecorder = (file: string) => {
-    const router: Record<string, unknown> = {};
-    for (const method of ["get", "post", "put", "patch", "delete", "all"]) {
-      router[method] = (path: unknown, ...handlers: unknown[]) => {
-        if (typeof path === "string") {
-          registeredRoutes.push({
-            method: method.toUpperCase(), path,
-            handlers: handlers.flat(Infinity).filter(
-              (handler): handler is RegisteredRoute["handlers"][number] =>
-                typeof handler === "function"),
-            file,
-          });
-        }
-        return router;
-      };
-    }
-    router.route = (path: unknown) => {
-      const chained: Record<string, unknown> = {};
-      for (const method of ["get", "post", "put", "patch", "delete", "all"]) {
-        chained[method] = (...handlers: unknown[]) => {
-          (router[method] as (...args: unknown[]) => unknown)(
-            path, ...handlers);
-          return chained;
-        };
-      }
-      return chained;
-    };
-    router.use = () => router;
-    return router;
-  };
-  const makeExpressStub = (file: string) => {
-    const app = makeRouterRecorder(file) as Record<string, unknown> & {
-      (...args: unknown[]): unknown;
-    };
-    const express = Object.assign(
-      () => app,
-      app,
-      {
-        Router: () => makeRouterRecorder(file),
-        json: () => (_req: unknown, _res: unknown, next: () => void) => next(),
-        urlencoded: () =>
-          (_req: unknown, _res: unknown, next: () => void) => next(),
-        static: () => (_req: unknown, _res: unknown, next: () => void) => next(),
-        default: undefined as unknown,
-      },
-    );
-    express.default = express;
-    return express as unknown as Record<string, unknown>;
-  };
-
-  // Resolve an import: relative files load, everything else is a stub.
-  function requireFrom(source: string, fromPath: string): Record<string, unknown> {
+  // Resolve an import: relative files load, everything else is
+  // a vm-realm stub created by the bootstrap.
+  function requireFrom(
+    source: string, fromPath: string,
+  ): Record<string, unknown> {
     if (source.startsWith("@/")) {
       const target = resolveAlias(source);
       if (target) {
-        if (!moduleCache.has(target)) void loadModule(target, new Set([fromPath]));
-        return moduleCache.get(target)?.exports ?? {};
+        if (!moduleCache.has(target)) {
+          void loadModule(target, new Set([fromPath]));
+        }
+        return moduleCache.get(target)?.exports
+          ?? sandboxApi.makeObject();
       }
     }
     if (source.startsWith(".")) {
       const target = resolveRelative(source, fromPath);
       if (target) {
-        if (!moduleCache.has(target)) void loadModule(target, new Set([fromPath]));
-        return moduleCache.get(target)?.exports ?? {};
+        if (!moduleCache.has(target)) {
+          void loadModule(target, new Set([fromPath]));
+        }
+        return moduleCache.get(target)?.exports
+          ?? sandboxApi.makeObject();
       }
     }
-    if (source === "express") return makeExpressStub(fromPath);
+    if (source === "express") return sandboxApi.makeExpress(fromPath);
     stubbedImports.push(source);
     if (source === "react" || source === "react/jsx-runtime"
       || source === "react-dom" || source === "react-dom/client") {
-      const createElement = (type: unknown, props: unknown,
-        ...children: unknown[]) =>
-        (sandbox.__jsx as (...args: unknown[]) => unknown)(
-          type, props, ...children);
-      const react = {
-        createElement, jsx: createElement, jsxs: createElement,
-        Fragment: "__fragment",
-        useState: (init: unknown) => [
-          typeof init === "function" ? (init as () => unknown)() : init,
-          () => {},
-        ],
-        useMemo: (fn: () => unknown) => fn(),
-        useCallback: (fn: unknown) => fn,
-        useRef: (value: unknown) => ({ current: value }),
-        useEffect: () => {}, useLayoutEffect: () => {},
-        useContext: () => ({}),
-        useReducer: (_reducer: unknown, init: unknown) => [init, () => {}],
-        useId: () => "probe-id",
-        useTransition: () => [false, (fn: () => void) => fn()],
-        useDeferredValue: (value: unknown) => value,
-        useSyncExternalStore: (_subscribe: unknown, get: () => unknown) => get(),
-        memo: (fn: unknown) => fn,
-        forwardRef: (fn: unknown) => fn,
-        createContext: (value: unknown) => ({
-          Provider: "__provider", Consumer: "__consumer",
-          _currentValue: value,
-        }),
-        Children: { map: (children: unknown, fn: (child: unknown) => unknown) =>
-          Array.isArray(children) ? children.map(fn) : fn(children) },
-        createRoot: () => ({ render: () => {}, unmount: () => {} }),
-      };
-      return { ...react, default: react } as Record<string, unknown>;
+      return sandboxApi.makeReact();
     }
-    return makeStub() as Record<string, unknown>;
+    return sandboxApi.makeStub() as Record<string, unknown>;
+  }
+
+  // Register one top-level binding from a loaded module: wrap
+  // functions/classes for instrumentation and publish wrappers
+  // for exported names. Runs host-side through the bridge; the
+  // values are vm functions and the wrappers are vm functions.
+  function registerBinding(
+    path: string, name: string, value: unknown,
+  ): void {
+    const record = moduleCache.get(path);
+    if (!record || typeof value !== "function") return;
+    const isClass = /^class[\s{]/.test(
+      Function.prototype.toString.call(value));
+    if (isClass) {
+      // Wrap prototype/static methods so this.method() calls
+      // inside the class record too, preserving `this`.
+      const cls = value as unknown as Record<string, unknown> & {
+        prototype: Record<string, unknown>;
+      };
+      for (const node of index.nodes) {
+        if (node.kind !== "method" || node.ownerName !== name
+          || node.range.file !== path || node.name === "constructor") {
+          continue;
+        }
+        for (const holder of [cls.prototype, cls]) {
+          const descriptor = Object.getOwnPropertyDescriptor(
+            holder, node.name);
+          if (descriptor && typeof descriptor.value === "function"
+            && descriptor.writable && descriptor.configurable) {
+            holder[node.name] = instrument(
+              node.id, descriptor.value as (...a: unknown[]) => unknown);
+          }
+        }
+      }
+      if (name in record.exports) record.exports[name] = value;
+      else if (entryNode.ownerName === name
+        && path === entryNode.range.file) {
+        record.exports[name] = value;
+      }
+      return;
+    }
+    const node = nodeByFileAndName.get(`${path}\u0000${name}`);
+    const wrapped = node
+      ? instrument(node.id, value as (...args: unknown[]) => unknown)
+      : value;
+    // Publish the wrapper so importers and the entry call go
+    // through instrumentation. Only for exported names: a
+    // private helper must not become a fake export.
+    if (name in record.exports) record.exports[name] = wrapped;
+    else if (node && node.id === entryNodeId) {
+      record.exports[name] = wrapped;
+    }
   }
 
   // Race a promise against the probe timeout. Synchronous loops
@@ -1698,7 +1815,7 @@ async function runProbeInner(
   function loadModule(path: string, stack: Set<string>): Promise<ModuleRecord> {
     const inFlight = loading.get(path);
     if (inFlight) return inFlight;
-    const record: ModuleRecord = { exports: {} };
+    const record: ModuleRecord = { exports: sandboxApi.makeObject() };
     moduleCache.set(path, record);
     const promise = (async (): Promise<ModuleRecord> => {
       const file = fileByPath.get(path);
@@ -1725,74 +1842,25 @@ async function runProbeInner(
         .map((match) => match[1] ?? match[2] ?? match[3] ?? match[4]);
       const registerLines = [...new Set(names)].map((name) =>
         `try { __register(${JSON.stringify(name)}, ${name}); } catch {}`).join("\n");
-      const moduleObject: { exports: Record<string, unknown> } =
-        { exports: record.exports };
-      const register = (name: string, value: unknown) => {
-        if (typeof value !== "function") return;
-        const isClass = /^class[\s{]/.test(
-          Function.prototype.toString.call(value));
-        if (isClass) {
-          // Wrap prototype/static methods so this.method() calls
-          // inside the class record too, preserving `this`.
-          const cls = value as unknown as Record<string, unknown> & {
-            prototype: Record<string, unknown>;
-          };
-          for (const node of index.nodes) {
-            if (node.kind !== "method" || node.ownerName !== name
-              || node.range.file !== path || node.name === "constructor") {
-              continue;
-            }
-            for (const holder of [cls.prototype, cls]) {
-              const descriptor = Object.getOwnPropertyDescriptor(
-                holder, node.name);
-              if (descriptor && typeof descriptor.value === "function"
-                && descriptor.writable && descriptor.configurable) {
-                holder[node.name] = instrument(
-                  node.id, descriptor.value as (...a: unknown[]) => unknown);
-              }
-            }
-          }
-          if (name in record.exports) record.exports[name] = value;
-          else if (entryNode.ownerName === name && path === entryNode.range.file) {
-            record.exports[name] = value;
-          }
-          return;
-        }
-        const node = nodeByFileAndName.get(`${path}\u0000${name}`);
-        const wrapped = node
-          ? instrument(node.id, value as (...args: unknown[]) => unknown)
-          : value;
-        // Publish the wrapper so importers and the entry call go
-        // through instrumentation. Only for exported names: a
-        // private helper must not become a fake export.
-        if (name in record.exports) record.exports[name] = wrapped;
-        else if (node && node.id === entryNodeId) {
-          record.exports[name] = wrapped;
-        }
-      };
-      sandbox.__moduleArgs = [
-        record.exports, record.exports, moduleObject,
-        (source: string, fromPath: string) => requireFrom(source, fromPath),
-        (source: string) => requireFrom(source, path),
-        async (source: string) => {
-          if (typeof source === "string" && source.startsWith(".")) {
-            const target = resolveRelative(source, path);
-            if (target) return (await loadModule(target, nextStack)).exports;
-          }
-          stubbedImports.push(String(source));
-          return makeStub();
-        },
-        register,
-      ];
-      const script = new vm.Script(
+      const moduleObject = sandboxApi.makeObject();
+      moduleObject.exports = record.exports;
+      const moduleArgs = sandboxApi.makeModuleArgs(
+        record.exports, moduleObject, path);
+      // The wrapper is defined in the vm realm; its parameters
+      // are vm objects/functions only (exports, module, require
+      // and register wrappers, lazy-binding helpers, __jsx).
+      const wrapper = new vm.Script(
         `(async (__exports, exports, module, __require, require, ` +
-        `__dynamicImport, __register) => {\n${code}\n` +
-        `${exportLines.join("\n")}\n${registerLines}\n})(...__moduleArgs)`,
-        { filename: path });
+        `__dynamicImport, __register, __lazyBinding, __lazyDefault, ` +
+        `__defineExport, __jsx) => {\n${code}\n` +
+        `${exportLines.join("\n")}\n${registerLines}\n})`,
+        { filename: path },
+      ).runInContext(context) as (
+        ...args: unknown[]) => unknown;
       try {
-        await withTimeout(
-          script.runInContext(context, { timeout: timeoutMs }) as Promise<void>,
-          `loading ${path}`);
+        const pending = invokeVm(
+          wrapper, undefined, moduleArgs, path);
+        await awaitVm<void>(pending, `loading ${path}`);
       } catch (error) {
         // vm errors come from another realm; match on the message.
         if (/Script execution timed out/.test(String(error))) {
@@ -1865,71 +1933,30 @@ async function runProbeInner(
           mockParams[segment.slice(1)] = "1";
         }
       }
-      const req: Record<string, unknown> = {
-        method, path: routePath, url: routePath, originalUrl: routePath,
-        params: mockParams, query: mockQuery, body: mockBody,
-        headers: mockHeaders, cookies: {}, session: {},
-        get: (name: string) => mockHeaders[name.toLowerCase()],
-        header: (name: string) => mockHeaders[name.toLowerCase()],
-      };
-      const captured: {
-        status: number; body: unknown; ended: boolean;
-        headers: Record<string, unknown>;
-      } = { status: 200, body: undefined, ended: false, headers: {} };
-      const res: Record<string, unknown> = {};
-      const chainable = (fn: (...args: unknown[]) => void) =>
-        (...args: unknown[]) => { fn(...args); return res; };
-      res.status = chainable((code: unknown) => {
-        captured.status = typeof code === "number" ? code : 200;
-      });
-      res.json = chainable((body: unknown) => {
-        captured.body = body; captured.ended = true;
-      });
-      res.send = chainable((body: unknown) => {
-        captured.body = body; captured.ended = true;
-      });
-      res.end = chainable((body?: unknown) => {
-        if (body !== undefined) captured.body = body;
-        captured.ended = true;
-      });
-      res.redirect = chainable((...args: unknown[]) => {
-        captured.status = typeof args[0] === "number" ? args[0] : 302;
-        captured.body = { redirect: args[args.length - 1] };
-        captured.ended = true;
-      });
-      res.set = chainable((name: unknown, value: unknown) => {
-        captured.headers[String(name)] = value;
-      });
-      res.setHeader = res.set;
-      res.cookie = chainable(() => {});
-      res.clearCookie = chainable(() => {});
-      // Run middleware then handler; next() advances, next(err)
-      // and throws stop the chain like Express error handling
-      // would surface them.
+      // Mock req/res are vm objects; mock data is cloned into
+      // the realm so handlers never see host objects.
+      const { req, res, captured } = sandboxApi.makeRouteContext(
+        method, routePath,
+        sandboxApi.cloneValue(mockParams),
+        sandboxApi.cloneValue(mockQuery),
+        sandboxApi.cloneValue(mockBody),
+        sandboxApi.cloneValue(mockHeaders));
+      // Run middleware then handler inside the realm; next()
+      // advances, next(err) and throws stop the chain like
+      // Express error handling would surface them.
       const started = performance.now();
       let chainError: unknown;
-      const runChain = async (): Promise<void> => {
-        for (const handler of registered.handlers) {
-          if (captured.ended) break;
-          let nextCalled = false;
-          let nextError: unknown;
-          const next = (error?: unknown) => {
-            nextCalled = true;
-            if (error) nextError = error;
-          };
-          await handler(req, res, next);
-          if (nextError) throw nextError;
-          if (!nextCalled && !captured.ended) break;
-        }
-      };
-      sandbox.__routeCall = { run: runChain };
       try {
-        const routeScript = new vm.Script("__routeCall.run()",
-          { filename: entry.range.file });
-        const pending = routeScript.runInContext(
-          context, { timeout: timeoutMs }) as Promise<void>;
-        await withTimeout(Promise.resolve(pending),
-          `running ${entry.name}`);
+        const pending = invokeVm(
+          sandboxApi.runRouteChain as (
+            ...args: unknown[]) => unknown,
+          undefined,
+          sandboxApi.makeArray([
+            sandboxApi.makeArray(registered.handlers),
+            req, res, captured,
+          ]),
+          entry.range.file);
+        await awaitVm<void>(pending, `running ${entry.name}`);
       } catch (error) {
         chainError = error;
       }
@@ -1973,7 +2000,9 @@ async function runProbeInner(
       let current: unknown = holder;
       while (current !== null && current !== undefined
         && current !== Object.prototype
-        && current !== Function.prototype) {
+        && current !== Function.prototype
+        && current !== vmObjectPrototype
+        && current !== vmFunctionPrototype) {
         const descriptor = Object.getOwnPropertyDescriptor(current, name);
         if (descriptor) {
           return descriptor.get
@@ -2017,7 +2046,7 @@ async function runProbeInner(
           entryThis = cls;
         } else if (staticMember?.getter) {
           entryFn = instrument(entry.id,
-            () => (cls as unknown as Record<string, unknown>)[entry.name]);
+            sandboxApi.makeGetter(cls, entry.name));
           entryThis = cls;
         } else {
           // Instance method (or the constructor node itself):
@@ -2044,7 +2073,8 @@ async function runProbeInner(
           });
           let instance: Record<string, unknown>;
           try {
-            instance = new cls(...ctorArgs);
+            instance = new cls(
+              ...(sandboxApi.cloneValue(ctorArgs) as unknown[]));
           } catch (error) {
             return { entryNodeId, results: resultsList(),
               errorText: `Could not construct ${entry.ownerName} with ` +
@@ -2058,7 +2088,8 @@ async function runProbeInner(
               `constructor arguments (${mockedNames.join(", ")}).`
             : ` Instance of ${entry.ownerName} created for the probe.`;
           if (entry.name === "constructor") {
-            entryFn = instrument(entry.id, () => instance);
+            entryFn = instrument(entry.id,
+              sandboxApi.makeConstant(instance));
             entryThis = instance;
           } else {
             const member = lookupMember(instance, entry.name);
@@ -2067,7 +2098,8 @@ async function runProbeInner(
                 entry.id, member.value as (...a: unknown[]) => unknown);
               entryThis = instance;
             } else if (member?.getter) {
-              entryFn = instrument(entry.id, () => instance[entry.name]);
+              entryFn = instrument(entry.id,
+                sandboxApi.makeGetter(instance, entry.name));
               entryThis = instance;
             }
           }
@@ -2085,8 +2117,8 @@ async function runProbeInner(
             break;
           }
           if (member?.getter) {
-            const holder = value as Record<string, unknown>;
-            entryFn = instrument(entry.id, () => holder[entry.name]);
+            entryFn = instrument(entry.id,
+              sandboxApi.makeGetter(value, entry.name));
             entryThis = value;
             break;
           }
@@ -2115,13 +2147,12 @@ async function runProbeInner(
     // Invoke inside a vm script so a synchronous infinite loop —
     // including one inside an async function before its first
     // await — hits the vm timeout instead of hanging the host.
-    sandbox.__entryCall = { fn: entryFn, thisArg: entryThis, args };
-    const entryScript = new vm.Script(
-      "__entryCall.fn.apply(__entryCall.thisArg, __entryCall.args)",
-      { filename: entry.range.file });
+    // Mock arguments are cloned into the vm realm first.
     let returned: unknown;
     try {
-      returned = entryScript.runInContext(context, { timeout: timeoutMs });
+      returned = invokeVm(
+        entryFn, entryThis, sandboxApi.cloneValue(args),
+        entry.range.file);
     } catch (error) {
       if (/Script execution timed out/.test(String(error))) {
         const existing = results.get(entry.id);
@@ -2135,8 +2166,8 @@ async function runProbeInner(
       }
       throw error;
     }
-    returned = await withTimeout(
-      Promise.resolve(returned), `running ${entry.name}`);
+    returned = await awaitVm<unknown>(
+      returned, `running ${entry.name}`);
     const note = entryNote + (stubbedImports.length
       ? ` Stubbed imports: ${[...new Set(stubbedImports)].join(", ")}.`
       : "");
@@ -2156,7 +2187,8 @@ async function runProbeInner(
     };
   } finally {
     probeDone = true;
-    for (const timer of liveTimers) {
+    sandboxApi.markDone();
+    for (const timer of liveTimers.values()) {
       clearTimeout(timer);
       clearInterval(timer);
     }

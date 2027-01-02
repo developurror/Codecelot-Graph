@@ -5,6 +5,7 @@
 
 import * as vscode from "vscode";
 import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   appendFileSync, copyFileSync, existsSync, mkdirSync,
   readFileSync, readdirSync, readlinkSync, realpathSync,
@@ -43,11 +44,12 @@ import {
   FIREFOX_PROFILE_LOCK_FILES, registerFirefoxProfileInIni,
   firefoxDevProfileDir, firefoxProfilesIniPath,
   classifyFirefoxLock, firefoxTmpDir,
-  parseFirefoxProfilePath, parseParentLockPid,
-  pickFirefoxExecutable, resolveFirefoxProfileDir,
+  parseParentLockPid, pickFirefoxExecutable,
   firefoxPathDiagnostic, resolveHomeDir,
   armedLogMessage, isWithinHitCooldown, parseArmedLogOutput,
-  shouldAutoContinue, userActionNodesFor,
+  shouldAutoContinue, userActionNodesFor, validateBrowserUrl,
+  confinedFirefoxProfileDir, isFirefoxDevProfileDirName,
+  parseFirefoxProfileEntry,
   type FirefoxInstallKind,
   type FrontendPreflight, type WebRootCandidate,
 } from "../../shared/src/browserLive.ts";
@@ -66,10 +68,12 @@ import {
 } from "../../shared/src/liveSessions.ts";
 import {
   classifyComposeService, composeOverrideYaml, detectPackageScripts,
-  findComposeFile, liveRunSourceOrder, parseComposeServices,
+  findComposeFile, findConfiguredLiveEntry,
+  isFlagLikeLiveName, liveRunSourceOrder, parseComposeServices,
   type ComposeService, type NodeServiceClassification,
   type PackageScript,
 } from "../../shared/src/liveRun.ts";
+import { redactSecrets } from "../../shared/src/redact.ts";
 
 const CONFIG = {
   maxFiles: 400,
@@ -140,6 +144,9 @@ function detectFirefox(configured?: string) {
 // Seed debugger prefs into a dev profile without clobbering
 // changes made inside it: append only the missing lines.
 function seedFirefoxDevPrefs(profileDir: string): string | undefined {
+  if (!isFirefoxDevProfileDirName(profileDir)) {
+    return `refusing to seed prefs in unexpected folder ${profileDir}`;
+  }
   try {
     mkdirSync(profileDir, { recursive: true });
     const prefsPath = path.join(profileDir, "prefs.js");
@@ -188,8 +195,25 @@ function registerFirefoxDevProfile(
     }
     const registration = registerFirefoxProfileInIni(
       readFileSync(iniPath, "utf8"));
-    const profileDir = resolveFirefoxProfileDir(
-      iniPath, registration.profilePath);
+    // Confine before creating/seeding/deleting anything: a
+    // profiles.ini Path outside the ini folder, or with an
+    // unexpected folder name, is refused outright. The ini is
+    // user-editable text; repair recursively deletes this
+    // folder, so it must provably be our dev profile.
+    const existingEntry = parseFirefoxProfileEntry(
+      readFileSync(iniPath, "utf8"), FIREFOX_DEV_PROFILE_NAME);
+    const profileDir = confinedFirefoxProfileDir(
+      iniPath, registration.profilePath,
+      existingEntry?.isRelative ?? true);
+    if (!profileDir) {
+      return {
+        error: `dev profile Path=${registration.profilePath} in ` +
+          `${iniPath} does not resolve to the expected ` +
+          "codecelot-graph-dev*.default folder inside the " +
+          "profiles.ini folder; refusing to use it. Fix or " +
+          "remove that profile entry, then Start live again",
+      };
+    }
     mkdirSync(profileDir, { recursive: true });
     if (registration.changed) {
       const backupPath = `${iniPath}.codecelot-graph.bak`;
@@ -200,9 +224,12 @@ function registerFirefoxDevProfile(
       writeFileSync(tmpPath, registration.text);
       renameSync(tmpPath, iniPath);
     }
-    const verified = parseFirefoxProfilePath(
+    const verifiedEntry = parseFirefoxProfileEntry(
       readFileSync(iniPath, "utf8"), FIREFOX_DEV_PROFILE_NAME);
-    if (verified !== registration.profilePath) {
+    const verified = verifiedEntry?.path;
+    if (verified !== registration.profilePath
+      || !confinedFirefoxProfileDir(
+        iniPath, verified ?? "", verifiedEntry?.isRelative ?? true)) {
       return {
         error: `dev profile registration did not stick in ` +
           `${iniPath} (expected Path=` +
@@ -277,6 +304,9 @@ function anyFirefoxProcessRunning(): Promise<boolean> {
 async function repairFirefoxDevProfile(
   profileDir: string,
 ): Promise<void> {
+  // Recursive delete only ever targets a folder whose name is
+  // provably our dev profile; anything else is hands off.
+  if (!isFirefoxDevProfileDirName(profileDir)) return;
   const state = firefoxLockState(profileDir);
   if (state !== "stale") return;
   if (!await anyFirefoxProcessRunning()) {
@@ -309,7 +339,7 @@ function postLiveState(noteOverride?: string, reset = false): void {
   post({
     type: "liveState",
     running: liveSessions.anyRunning(),
-    note: noteOverride ?? liveSessions.combinedNote(),
+    note: redactSecrets(noteOverride ?? liveSessions.combinedNote()),
     failed: liveSessions.anyFailed() || undefined,
     reset: reset || undefined,
     sessions: liveSessions.summary(),
@@ -553,13 +583,20 @@ async function refreshDiff(): Promise<void> {
   } else if (headDiff.ok) {
     diffs = parseUnifiedDiff(headDiff.stdout);
   } else {
-    // No commits yet: staged plus unstaged is the whole story.
-    const unstaged = await runGit(root, GIT_DIFF_ARGS);
-    const staged = await runGit(root, [...GIT_DIFF_ARGS, "--cached"]);
-    diffs = mergeFileDiffs([
-      ...parseUnifiedDiff(unstaged.stdout),
-      ...parseUnifiedDiff(staged.stdout),
-    ]);
+    // No commits yet: diff against the empty tree in one pass.
+    // Staged plus unstaged merged would double-count lines
+    // that were staged and then edited again.
+    const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const againstEmpty = await runGit(
+      root, [...GIT_DIFF_ARGS, emptyTree]);
+    if (againstEmpty.ok
+      || againstEmpty.errorCode
+        === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      diffs = parseUnifiedDiff(againstEmpty.stdout);
+    } else {
+      const staged = await runGit(root, [...GIT_DIFF_ARGS, "--cached"]);
+      diffs = parseUnifiedDiff(staged.stdout);
+    }
   }
   diffs = diffs.flatMap((diff) => {
     const file = toWorkspacePath(diff.file);
@@ -732,7 +769,7 @@ function panelHtml(webview: vscode.Webview, extensionUri: vscode.Uri): string {
   const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(assetsDir, styleName));
   const codiconUri = webview.asWebviewUri(
     vscode.Uri.joinPath(extensionUri, "dist", "codicon.css"));
-  const nonce = Math.random().toString(36).slice(2);
+  const nonce = randomBytes(16).toString("base64");
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
@@ -950,13 +987,26 @@ async function startLiveChosen(
       startLive(command, root, index, cb.onNode, cb.onState), "command");
   };
   const runPackage = async (scriptName: string, cb: SideCallbacks): Promise<void> => {
-    const script = packageScripts.find((s) => s.name === scriptName)
-      ?? packageScripts[0];
-    if (!script) {
+    // Exact match only: a configured script that does not exist
+    // is an error naming it, never a silent substitute script.
+    const foundScript = findConfiguredLiveEntry(
+      packageScripts, scriptName);
+    if ("error" in foundScript) {
+      cb.onState(false, packageScripts.length
+        ? `Live package mode: script ${foundScript.error} ` +
+          "in package.json. Fix codecelotGraph.livePackageScript, " +
+          "then Start live again."
+        : "Live package mode: no scripts found in package.json. " +
+          "Add a dev/start script, or set codecelotGraph.liveRunSource " +
+          "to command or compose.");
+      return;
+    }
+    const script = foundScript.entry;
+    if (isFlagLikeLiveName(script.name)) {
       cb.onState(false,
-        "Live package mode: no scripts found in package.json. " +
-        "Add a dev/start script, or set codecelotGraph.liveRunSource " +
-        "to command or compose.");
+        `Live package mode: script name "${script.name}" starts ` +
+        "with -, which npm would read as a flag; rename the " +
+        "script in package.json, then Start live again.");
       return;
     }
     if (await portInUse(9229)) {
@@ -969,9 +1019,17 @@ async function startLiveChosen(
     if (cb.isCancelled()) return;
     // Script runs exactly as written (watch included); the
     // inspector rides in through NODE_OPTIONS.
+    // argv spawn, no shell: the script name is one argument
+    // even when it contains shell syntax.
     cb.register(startLive(
       `npm run ${script.name}`, root, index, cb.onNode, cb.onState,
-      { nodeOptionsInspect: true }), "package");
+      {
+        nodeOptionsInspect: true,
+        argv: [
+          process.platform === "win32" ? "npm.cmd" : "npm",
+          "run", script.name,
+        ],
+      }), "package");
   };
   const runCompose = async (serviceName: string, cb: SideCallbacks): Promise<void> => {
     if (!composeFile) {
@@ -982,13 +1040,24 @@ async function startLiveChosen(
         "lives elsewhere.");
       return;
     }
-    const service = composeServices.find((s) => s.name === serviceName)
-      ?? composeServices.find((s) => s.classification.status === "node")
-      ?? composeServices.find((s) => s.classification.status === "unknown")
-      ?? composeServices[0];
-    if (!service) {
+    // Exact match only: a configured service that does not
+    // exist is an error naming it, never a substitute service.
+    const foundService = findConfiguredLiveEntry(
+      composeServices, serviceName);
+    if ("error" in foundService) {
+      cb.onState(false, composeServices.length
+        ? `Live Docker mode: service ${foundService.error} ` +
+          `in ${composeFile}. Fix ` +
+          "codecelotGraph.liveComposeService, then Start live again."
+        : `Live Docker mode: no services found in ${composeFile}.`);
+      return;
+    }
+    const service = foundService.entry;
+    if (isFlagLikeLiveName(service.name)) {
       cb.onState(false,
-        `Live Docker mode: no services found in ${composeFile}.`);
+        `Live Docker mode: service name "${service.name}" starts ` +
+        "with -, which docker compose would read as a flag; " +
+        "rename the service in the compose file, then Start live again.");
       return;
     }
     if (service.classification.status === "non-node") {
@@ -1044,7 +1113,7 @@ async function startLiveChosen(
     if (!version.ok) {
       cb.onState(false,
         "Live Docker mode: docker compose is not available " +
-        `(${version.output.split("\n")[0] || "docker not found"}). ` +
+        `(${redactSecrets(version.output.split("\n")[0] || "docker not found")}). ` +
         "Install/start Docker, or use package/command/attach instead.");
       return;
     }
@@ -1080,7 +1149,7 @@ async function startLiveChosen(
     if (!up.ok) {
       cb.onState(false,
         `Live Docker: docker compose up failed for "${service.name}": ` +
-        `${up.output.split("\n").slice(0, 5).join(" | ")}`);
+        `${redactSecrets(up.output.split("\n").slice(0, 5).join(" | "))}`);
       return;
     }
     // Wait for the inspector, then attach like attach mode.
@@ -1218,6 +1287,15 @@ async function startLiveChosen(
   const runBrowser = async (
     cb: SideCallbacks, mode: "launch" | "attach" = "launch",
   ): Promise<void> => {
+    const validatedUrl = validateBrowserUrl(browserUrl);
+    if ("error" in validatedUrl) {
+      cb.onState(false,
+        `Live browser: ${validatedUrl.error}. Set ` +
+        "codecelotGraph.liveBrowserUrl to your app's http(s) " +
+        "URL, for example http://localhost:3000. Nothing was " +
+        "launched; the backend side is unaffected.");
+      return;
+    }
     if (!visualDebuggerEnabled()) {
       cb.onState(false,
         "Live browser: the visual debugger is off " +
@@ -1590,6 +1668,13 @@ async function startLiveChosen(
     }, mode === "attach" ? "browserAttach" : "browser");
   };
   const runBrowserCdp = async (cb: SideCallbacks): Promise<void> => {
+    const validatedUrl = validateBrowserUrl(browserUrl);
+    if ("error" in validatedUrl) {
+      cb.onState(false,
+        `Live browser CDP: ${validatedUrl.error}. Set ` +
+        "codecelotGraph.liveBrowserUrl to your app's http(s) URL.");
+      return;
+    }
     const preflight = await frontendPreflight();
     if (cb.isCancelled()) return;
     let warned = false;
@@ -1699,16 +1784,22 @@ async function startLiveChosen(
     preferredWhy = "configured liveMode";
   } else if (runSource === "compose") {
     const serviceName = stringSetting(config, "liveComposeService", "");
-    const service = composeServices.find((s) => s.name === serviceName)
-      ?? composeServices.find((s) => s.classification.status === "node")
-      ?? composeServices.find((s) => s.classification.status === "unknown")
-      ?? composeServices[0];
+    // A configured name that does not exist preselects
+    // nothing; the picker still lists every service, and the
+    // configured run reports the missing name plainly.
+    const service = serviceName
+      ? composeServices.find((s) => s.name === serviceName)
+      : composeServices.find((s) => s.classification.status === "node")
+        ?? composeServices.find(
+          (s) => s.classification.status === "unknown")
+        ?? composeServices[0];
     if (service) preferred = { kind: "compose", service: service.name };
     preferredWhy = "configured liveRunSource";
   } else if (runSource === "package") {
     const scriptName = stringSetting(config, "livePackageScript", "");
-    const script = packageScripts.find((s) => s.name === scriptName)
-      ?? packageScripts[0];
+    const script = scriptName
+      ? packageScripts.find((s) => s.name === scriptName)
+      : packageScripts[0];
     if (script) preferred = { kind: "package", script: script.name };
     preferredWhy = "configured liveRunSource";
   } else if (runSource === "command") {
@@ -1749,7 +1840,7 @@ async function startLiveChosen(
     description: listening
       ? "Inspector detected on 9229"
       : "Docker or already-running Node",
-    detail: `Connect to ${attachUrl}; the app keeps running when you stop live.`,
+    detail: `Connect to ${redactSecrets(attachUrl)}; the app keeps running when you stop live.`,
     choice: { kind: "attach" },
   };
   if (listening) items.push(attachItem);
@@ -1785,7 +1876,7 @@ async function startLiveChosen(
       for (const script of scripts) {
         items.push({
           label: `Package script: npm run ${script.name}`,
-          description: script.command,
+          description: redactSecrets(script.command),
           detail: "Runs the script as written (watch included) " +
             "with the inspector injected through NODE_OPTIONS.",
           choice: { kind: "package", script: script.name },
@@ -1794,7 +1885,7 @@ async function startLiveChosen(
     } else {
       items.push({
         label: "Spawn command",
-        description: command,
+        description: redactSecrets(command),
         detail: "Run codecelotGraph.liveCommand here with the inspector attached.",
         choice: { kind: "command" },
       });
@@ -1804,7 +1895,7 @@ async function startLiveChosen(
     index, browserWebRoot ?? "").length;
   items.push({
     label: `Browser (frontend): ${BROWSER_KIND_LABELS[settings.liveBrowserKind]} via VS Code debugger`,
-    description: `${browserUrl}` +
+    description: `${redactSecrets(browserUrl)}` +
       (browserWebRoot ? ` · web root ${browserWebRoot}/` : "") +
       ` · ${clientCount} client node(s)`,
     detail: "Launches your configured browser (Settings → " +
@@ -1818,7 +1909,7 @@ async function startLiveChosen(
   });
   items.push({
     label: `Browser attach (running instance): ${BROWSER_KIND_LABELS[settings.liveBrowserKind]}`,
-    description: `${browserUrl} · debugger port ` +
+    description: `${redactSecrets(browserUrl)} · debugger port ` +
       `${resolveBrowserAttachPort(settings.liveBrowserKind, settings.liveBrowserAttachPort)}` +
       ` · ${clientCount} client node(s)`,
     detail: "Attaches to the browser window you already have " +
@@ -1847,11 +1938,11 @@ async function startLiveChosen(
     switch (choice.kind) {
       case "compose": return `Docker ${choice.service}`;
       case "package": return `npm run ${choice.script}`;
-      case "command": return `command ${command}`;
-      case "attach": return `attach ${attachUrl}`;
-      case "browser": return `${BROWSER_KIND_LABELS[settings.liveBrowserKind]} ${browserUrl}`;
-      case "browserAttach": return `${BROWSER_KIND_LABELS[settings.liveBrowserKind]} attach ${browserUrl}`;
-      case "browserCdp": return `Browser CDP (Chromium) ${browserUrl}`;
+      case "command": return `command ${redactSecrets(command)}`;
+      case "attach": return `attach ${redactSecrets(attachUrl)}`;
+      case "browser": return `${BROWSER_KIND_LABELS[settings.liveBrowserKind]} ${redactSecrets(browserUrl)}`;
+      case "browserAttach": return `${BROWSER_KIND_LABELS[settings.liveBrowserKind]} attach ${redactSecrets(browserUrl)}`;
+      case "browserCdp": return `Browser CDP (Chromium) ${redactSecrets(browserUrl)}`;
       default: return choice.kind;
     }
   };
@@ -2335,8 +2426,8 @@ async function handleMessage(
   } catch (error) {
     post({
       type: "error",
-      message: `Codecelot Graph: ${
-        error instanceof Error ? error.message : String(error)}`,
+      message: redactSecrets(`Codecelot Graph: ${
+        error instanceof Error ? error.message : String(error)}`),
     });
   }
 }
@@ -2507,8 +2598,9 @@ export function activate(context: vscode.ExtensionContext): void {
       void refreshIndex(context).catch((error: unknown) => {
         post({
           type: "error",
-          message: `Codecelot Graph refresh failed: ${
-            error instanceof Error ? error.message : String(error)}`,
+          message: redactSecrets(
+            `Codecelot Graph refresh failed: ${
+              error instanceof Error ? error.message : String(error)}`),
         });
       });
     }),

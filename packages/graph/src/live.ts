@@ -25,6 +25,7 @@ import {
   clientArmableNodes, pickBrowserTarget, viteScriptMatchesFile,
 } from "../../shared/src/browserLive.ts";
 import { sanitizeTrackedValues } from "../../shared/src/timeline.ts";
+import { redactSecrets } from "../../shared/src/redact.ts";
 
 export interface LiveSession {
   stop: () => void;
@@ -146,7 +147,13 @@ function connectInspector(
   onClose: () => void,
   onNote: (note: string) => void,
   workspaceRoot?: string,
-  options: { frontendWebRoot?: string } = {},
+  options: {
+    frontendWebRoot?: string;
+    // Only our own --inspect-brk spawn may be released this
+    // way. On attach, runIfWaitingForDebugger would resume a
+    // process someone else deliberately paused at startup.
+    runIfWaitingForDebugger?: boolean;
+  } = {},
 ): { detach: () => void } {
   const socket = new WebSocket(wsUrl);
   let nextId = 1;
@@ -170,6 +177,11 @@ function connectInspector(
   const unarmedReasons = new Map<string, string>();
   let droppedBreakpoints = 0;
   let closed = false;
+  let handlingOurPause = false;
+  // Our own --inspect-brk spawn starts paused before user
+  // code; that first pause is ours to release. Later foreign
+  // pauses are not.
+  let initialPausePending = !!options.runIfWaitingForDebugger;
   let bannerTimer: ReturnType<typeof setTimeout> | undefined;
   let lastBanner = "";
   const lastLitAt = new Map<string, number>();
@@ -376,7 +388,9 @@ function connectInspector(
   socket.onopen = () => {
     send("Debugger.enable");
     send("Runtime.enable");
-    send("Runtime.runIfWaitingForDebugger");
+    if (options.runIfWaitingForDebugger) {
+      send("Runtime.runIfWaitingForDebugger");
+    }
     onOpen();
     scheduleBanner();
   };
@@ -385,6 +399,7 @@ function connectInspector(
   socket.onmessage = (event) => {
     let message: {
       id?: number;
+      error?: { message?: string };
       result?: Record<string, unknown> & {
         breakpointId?: string;
         actualLocation?: { lineNumber?: number; columnNumber?: number };
@@ -413,6 +428,27 @@ function connectInspector(
       return;
     }
     try {
+      if (message.id !== undefined && message.error) {
+        // A rejected setBreakpoint was never armed: uncount it
+        // so the banner does not claim nodes that cannot light.
+        const armed = pendingRequests.get(message.id);
+        pendingRequests.delete(message.id);
+        if (armed && armedNodeIds.has(armed.nodeId)
+          && !armed.breakpointId) {
+          armedNodeIds.delete(armed.nodeId);
+          viaCounts[armed.via] = Math.max(0, viaCounts[armed.via] - 1);
+          unarmedReasons.set(armed.nodeId,
+            "breakpoint rejected by the inspector" +
+            (message.error.message
+              ? `: ${redactSecrets(message.error.message)}` : ""));
+          scheduleBanner();
+        }
+        const callback = pendingCallbacks.get(message.id);
+        if (callback) {
+          pendingCallbacks.delete(message.id);
+          callback({});
+        }
+      }
       if (message.id !== undefined && message.result) {
         const callback = pendingCallbacks.get(message.id);
         if (callback) {
@@ -509,11 +545,29 @@ function connectInspector(
         }
       }
       if (message.method === "Debugger.paused") {
+        // Only pauses from our own breakpoints are ours to
+        // resume. A foreign pause (the user's breakpoint,
+        // debugger statement, exception, another client) stays
+        // paused exactly as its owner left it.
+        const hitIds = message.params?.hitBreakpoints ?? [];
+        // Resume only when every hit breakpoint is ours: a
+        // pause that also hit someone else's breakpoint (even
+        // at the same location) belongs to them.
+        if (!hitIds.length
+          || hitIds.some((id) => !breakpoints.has(id))) {
+          if (initialPausePending) {
+            initialPausePending = false;
+            send("Debugger.resume");
+          }
+          return;
+        }
+        initialPausePending = false;
+        handlingOurPause = true;
         const now = Date.now();
         const frame = message.params?.callFrames?.[0];
         const frameLine = frame?.location?.lineNumber;
         const validHits: ArmedBreakpoint[] = [];
-        for (const breakpointId of message.params?.hitBreakpoints ?? []) {
+        for (const breakpointId of hitIds) {
           const armed = breakpoints.get(breakpointId);
           if (!armed) continue;
           const node = nodeById.get(armed.nodeId);
@@ -605,12 +659,18 @@ function connectInspector(
           send("Debugger.resume");
           finishHits(undefined);
         }
+        handlingOurPause = false;
       }
     } catch {
-      try {
-        send("Debugger.resume");
-      } catch {
-        // Socket already gone.
+      // Resume only a pause we own; an error while handling a
+      // foreign pause or another event must not release it.
+      if (handlingOurPause) {
+        handlingOurPause = false;
+        try {
+          send("Debugger.resume");
+        } catch {
+          // Socket already gone.
+        }
       }
     }
   };
@@ -670,6 +730,10 @@ function killTree(child: ChildProcess): void {
 }
 
 export interface StartLiveOptions {
+  // Spawn this argv directly, no shell: package scripts pass
+  // ["npm", "run", scriptName] so a script name containing
+  // shell syntax is one argument, never shell code.
+  argv?: string[];
   // Inject the inspector through NODE_OPTIONS instead of rewriting
   // the command, so package scripts and watchers (tsx watch,
   // nodemon, vite) run exactly as written and restarts keep the
@@ -687,6 +751,8 @@ export function startLive(
   onState: OnState,
   options: StartLiveOptions = {},
 ): LiveSession {
+  const reportState = onState;
+  onState = (running, note) => reportState(running, redactSecrets(note));
   const parts = parseCommand(command);
   if (parts.length === 0) {
     onState(false,
@@ -715,7 +781,13 @@ export function startLive(
   const args = isNode && !options.nodeOptionsInspect
     ? ["--inspect-brk=127.0.0.1:0", ...parts.slice(1)]
     : parts.slice(1);
-  const child: ChildProcess = isNode && !options.nodeOptionsInspect
+  const child: ChildProcess = options.argv?.length
+    ? spawn(options.argv[0], options.argv.slice(1), {
+        cwd,
+        detached: process.platform !== "win32",
+        env,
+      })
+    : isNode && !options.nodeOptionsInspect
     ? spawn(parts[0], args, {
         cwd,
         detached: process.platform !== "win32",
@@ -758,7 +830,9 @@ export function startLive(
         () => onState(true,
           "Live: Node inspector attached, breakpoints armed."),
         () => {},
-        (note) => onState(true, note), cwd);
+        (note) => onState(true, note), cwd,
+        // This socket came from our own --inspect-brk spawn.
+        { runIfWaitingForDebugger: true });
     }
   });
   child.on("exit", (code) => {
@@ -796,9 +870,11 @@ export function startLive(
             `http://127.0.0.1:${inspectPort}/json/list`,
             { signal: AbortSignal.timeout(1000) });
           if (response.ok) {
-            const targets = await response.json() as Array<{
-              type?: string; webSocketDebuggerUrl?: string;
-            }>;
+            const payload: unknown = await response.json();
+            const targets = (Array.isArray(payload) ? payload : [])
+              .filter((target): target is {
+                type?: string; webSocketDebuggerUrl?: string;
+              } => target !== null && typeof target === "object");
             if (inspectorListHasTarget(targets)) {
               const target = targets.find((candidate) =>
                 candidate.webSocketDebuggerUrl
@@ -866,6 +942,8 @@ export function startLiveAttach(
   onNode: OnNode,
   onState: OnState,
 ): LiveSession {
+  const reportState = onState;
+  onState = (running, note) => reportState(running, redactSecrets(note));
   let session: { detach: () => void } | null = null;
   let stopped = false;
   const pathMap = parsePathMap(options.pathMap);
@@ -905,7 +983,10 @@ export function startLiveAttach(
           signal: AbortSignal.timeout(3000),
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        targets = await response.json() as typeof targets;
+        const payload: unknown = await response.json();
+        targets = (Array.isArray(payload) ? payload : [])
+          .filter((target): target is typeof targets[number] =>
+            target !== null && typeof target === "object");
       } catch (error) {
         if (!stopped) {
           onState(false, attachErrorNote(target.httpBase,
@@ -962,6 +1043,8 @@ export function startLiveBrowserAttach(
   onNode: OnNode,
   onState: OnState,
 ): LiveSession {
+  const reportState = onState;
+  onState = (running, note) => reportState(running, redactSecrets(note));
   let session: { detach: () => void } | null = null;
   let stopped = false;
   const target = parseAttachUrl(options.cdpUrl);

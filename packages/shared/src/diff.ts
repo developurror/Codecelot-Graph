@@ -51,6 +51,76 @@ function headerPath(raw: string): string {
   return path.replace(/^[ab]\//, "");
 }
 
+// rename from/to and copy from/to paths carry no a/ b/ prefix:
+// stripping one would turn a real folder named a/ (or b/) into
+// a different file. Only C-quoting is undone here.
+function renamePath(raw: string): string {
+  const path = raw.trim();
+  if (path.startsWith('"') && path.endsWith('"') && path.length >= 2) {
+    return unquoteGitPath(path.slice(1, -1));
+  }
+  return path;
+}
+
+// Paths from a "diff --git a/<old> b/<new>" line. Only needed
+// when no ---/+++ headers follow (mode-only changes, pure
+// renames, binary files). Quoted paths parse exactly; unquoted
+// paths with spaces are ambiguous, so prefer the split where
+// both sides agree (the mode-only case), else the first " b/".
+function diffGitPaths(line: string): [string, string] | undefined {
+  const rest = line.slice("diff --git ".length).trim();
+  const quoted = rest.match(/^"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"$/);
+  if (quoted) {
+    return [
+      unquoteGitPath(quoted[1]).replace(/^a\//, ""),
+      unquoteGitPath(quoted[2]).replace(/^b\//, ""),
+    ];
+  }
+  if (!rest.startsWith("a/")) return undefined;
+  const splits: Array<[string, string]> = [];
+  for (let at = rest.indexOf(" b/"); at >= 0;
+    at = rest.indexOf(" b/", at + 1)) {
+    splits.push([rest.slice(2, at), rest.slice(at + 3)]);
+  }
+  if (!splits.length) return undefined;
+  return splits.find(([oldPath, newPath]) => oldPath === newPath)
+    ?? splits[0];
+}
+
+// "Binary files a/<old> and b/<new> differ": the paths may
+// themselves contain " and ", so anchor on the " and b/" (or
+// " and /dev/null") separator instead of the first " and ".
+function binaryPaths(line: string): [string, string] | undefined {
+  const match = line.match(/^Binary files (.+) differ$/);
+  if (!match) return undefined;
+  const body = match[1];
+  const quoted = body.match(
+    /^"((?:[^"\\]|\\.)*)" and (?:"((?:[^"\\]|\\.)*)"|(\/dev\/null))$/);
+  if (quoted) {
+    return [
+      unquoteGitPath(quoted[1]).replace(/^a\//, ""),
+      quoted[3] ?? unquoteGitPath(quoted[2]).replace(/^b\//, ""),
+    ];
+  }
+  if (body.endsWith(" and /dev/null")) {
+    const oldRaw = body.slice(0, -" and /dev/null".length);
+    return [oldRaw.replace(/^a\//, ""), "/dev/null"];
+  }
+  const splits: Array<[string, string]> = [];
+  for (let at = body.indexOf(" and b/"); at >= 0;
+    at = body.indexOf(" and b/", at + 1)) {
+    splits.push([
+      body.slice(0, at).replace(/^a\//, ""),
+      body.slice(at + " and b/".length),
+    ]);
+  }
+  if (!splits.length) return undefined;
+  // A modified binary keeps its path, so equal sides identify
+  // the real separator even when the path contains " and b/".
+  return splits.find(([oldPath, newPath]) => oldPath === newPath)
+    ?? splits[0];
+}
+
 // Git C-quotes paths with special bytes: "b/src/caf\303\251.ts"
 // is UTF-8 bytes in octal. Decode escapes to bytes, then UTF-8.
 function unquoteGitPath(text: string): string {
@@ -113,7 +183,7 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
     current = undefined;
   };
 
-  const startFile = () => {
+  const startFile = (gitLine?: string) => {
     finishFile();
     oldPath = undefined;
     newPath = undefined;
@@ -125,6 +195,15 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
       file: "", added: 0, removed: 0, untracked: false,
       ranges: [], addedLines: [], removedAtLines: [], status: "modified",
     };
+    // Seed from the diff --git line so entries with no ---/+++
+    // headers (mode-only, pure rename, binary) still name their
+    // file; ---/+++ and rename lines refine it below.
+    const paths = gitLine ? diffGitPaths(gitLine) : undefined;
+    if (paths) {
+      [oldPath, newPath] = paths;
+      current.file = newPath;
+      if (oldPath !== newPath) current.oldFile = oldPath;
+    }
   };
 
   const allLines = text.split("\n");
@@ -161,7 +240,7 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
       continue;
     }
     if (line.startsWith("diff --git ")) {
-      startFile();
+      startFile(line);
       continue;
     }
     if (!current) {
@@ -171,19 +250,19 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
     }
     const file = current as FileDiff;
     if (line.startsWith("rename from ")) {
-      renameFrom = headerPath(line.slice("rename from ".length));
+      renameFrom = renamePath(line.slice("rename from ".length));
       continue;
     }
     if (line.startsWith("rename to ")) {
-      renameTo = headerPath(line.slice("rename to ".length));
+      renameTo = renamePath(line.slice("rename to ".length));
       continue;
     }
     if (line.startsWith("copy from ")) {
-      renameFrom = headerPath(line.slice("copy from ".length));
+      renameFrom = renamePath(line.slice("copy from ".length));
       continue;
     }
     if (line.startsWith("copy to ")) {
-      renameTo = headerPath(line.slice("copy to ".length));
+      renameTo = renamePath(line.slice("copy to ".length));
       continue;
     }
     if (line.startsWith("new file")) {
@@ -196,12 +275,12 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
     }
     if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
       file.status = "binary";
-      const binary = line.match(/^Binary files (?:a\/)?(.+?) and (?:b\/)?(.+?) differ$/);
+      const binary = binaryPaths(line);
       if (binary) {
-        if (binary[2] !== "/dev/null") file.file = binary[2];
-        else if (binary[1] !== "/dev/null") file.file = binary[1];
-        if (binary[1] !== "/dev/null" && binary[1] !== file.file) {
-          file.oldFile = binary[1];
+        if (binary[1] !== "/dev/null") file.file = binary[1];
+        else if (binary[0] !== "/dev/null") file.file = binary[0];
+        if (binary[0] !== "/dev/null" && binary[0] !== file.file) {
+          file.oldFile = binary[0];
         }
       }
       continue;
@@ -287,7 +366,13 @@ export function mergeFileDiffs(diffs: FileDiff[]): FileDiff[] {
   }
   for (const diff of byFile.values()) {
     diff.ranges = mergeRanges(diff.ranges);
-    diff.addedLines.sort((a, b) => a - b);
+    // The same working-tree line added in two merged diffs
+    // (staged plus unstaged in a repo with no commits) is one
+    // added line, not two.
+    diff.addedLines = [...new Set(diff.addedLines)].sort((a, b) => a - b);
+    if (diff.addedLines.length && diff.added > diff.addedLines.length) {
+      diff.added = diff.addedLines.length;
+    }
     diff.removedAtLines.sort((a, b) => a - b);
   }
   return [...byFile.values()];
